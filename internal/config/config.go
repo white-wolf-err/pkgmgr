@@ -58,6 +58,7 @@ type GeneralConfig struct {
 // PrioritiesConfig captures repository ordering preferences.
 type PrioritiesConfig struct {
 	PacmanRepoOrder    []string `toml:"pacman_repo_order"`
+	PreferredRepo      string   `toml:"preferred_repo"`
 	ExplicitRepoPrefix bool     `toml:"explicit_repo_prefix"`
 }
 
@@ -83,6 +84,7 @@ func Default() Config {
 		},
 		Priorities: PrioritiesConfig{
 			PacmanRepoOrder:    nil,
+			PreferredRepo:      "auto",
 			ExplicitRepoPrefix: true,
 		},
 	}
@@ -156,6 +158,9 @@ func (c *Config) Normalize() {
 
 	if c.General.CacheTTLSeconds <= 0 {
 		c.General.CacheTTLSeconds = 86400
+	}
+	if c.Priorities.PreferredRepo == "" {
+		c.Priorities.PreferredRepo = "auto"
 	}
 }
 

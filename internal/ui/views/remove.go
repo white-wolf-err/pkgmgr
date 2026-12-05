@@ -16,14 +16,14 @@ import (
 type RemoveFilterKind int
 
 const (
-	RemoveFilterExplicit RemoveFilterKind = iota
-	RemoveFilterAll
+	RemoveFilterAll RemoveFilterKind = iota
+	RemoveFilterExplicit
 	RemoveFilterDeps
 	RemoveFilterForeign
 	RemoveFilterOrphans
 )
 
-var RemoveFilterLabels = []string{"Explicit", "All", "Deps", "Foreign", "Orphans"}
+var RemoveFilterLabels = []string{"All", "Explicit", "Deps", "Foreign", "Orphans"}
 
 // RenderRemoveFilterBar renders the search box, filter pills, and active removal flags.
 func RenderRemoveFilterBar(

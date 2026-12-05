@@ -13,20 +13,22 @@ import (
 	"sync"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
+
 	"github.com/white-wolf-err/pkgmgr/internal/backend"
 	"github.com/white-wolf-err/pkgmgr/internal/history"
 )
 
 // TxResult captures the final outcome of a transaction execution.
 type TxResult struct {
-	Success           bool
-	UserAborted       bool
-	RetryInteractive  bool
-	ExitCode          int
-	Elapsed           time.Duration
-	Lines             []string
-	ErrorSummary      string
-	CommandsExecuted  []string
+	Success          bool
+	UserAborted      bool
+	RetryInteractive bool
+	ExitCode         int
+	Elapsed          time.Duration
+	Lines            []string
+	ErrorSummary     string
+	CommandsExecuted []string
 }
 
 // NeedsSudoPassword reports whether root elevation is needed and `sudo -n`
@@ -82,8 +84,8 @@ func BuildExecCmd(ctx context.Context, spec backend.CommandSpec, nonInteractive 
 	return cmd
 }
 
-// RunNonInteractive executes command specs sequentially while streaming normalized
-// ProgressEvents to emit.
+// RunNonInteractive executes command specs sequentially inside a pseudo-TTY when
+// available so package managers flush stdout lines immediately without pipe buffering.
 func RunNonInteractive(
 	ctx context.Context,
 	specs []backend.CommandSpec,
@@ -107,25 +109,38 @@ func RunNonInteractive(
 		}
 
 		cmd := BuildExecCmd(ctx, spec, true)
-		pr, pw := io.Pipe()
-		cmd.Stdout = pw
-		cmd.Stderr = pw
+		var reader io.ReadCloser
+		var closeAfterStart io.Closer
+
+		master, slave, ptyErr := openPTY()
+		if ptyErr == nil {
+			attachPTY(cmd, slave)
+			reader = master
+			closeAfterStart = slave
+		} else {
+			pr, pw := io.Pipe()
+			cmd.Stdout = pw
+			cmd.Stderr = pw
+			reader = pr
+			closeAfterStart = pw
+		}
 
 		if err := cmd.Start(); err != nil {
-			_ = pw.Close()
-			_ = pr.Close()
+			_ = closeAfterStart.Close()
+			_ = reader.Close()
 			res.ExitCode = -1
 			res.ErrorSummary = err.Error()
 			res.Elapsed = time.Since(start)
 			RecordHistory(store, "non_interactive", spec.CommandLine(), targets, res)
 			return res
 		}
+		_ = closeAfterStart.Close()
 
 		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			scanOutput(pr, func(line string) {
+			scanOutput(reader, func(line string) {
 				res.Lines = append(res.Lines, line)
 				if emit != nil {
 					ev := ParsePacmanLine(line)
@@ -137,9 +152,9 @@ func RunNonInteractive(
 		}()
 
 		waitErr := cmd.Wait()
-		_ = pw.Close()
+		// Close PTY master after child exits so Linux EIO/EOF unblocks scanner cleanly.
 		wg.Wait()
-		_ = pr.Close()
+		_ = reader.Close()
 
 		if waitErr != nil {
 			exitCode := 1
@@ -171,7 +186,7 @@ func scanOutput(r io.Reader, fn func(string)) {
 	buf := make([]byte, 0, 16*1024)
 	scanner.Buffer(buf, 256*1024)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		line := strings.TrimSpace(ansi.Strip(scanner.Text()))
 		if line != "" {
 			fn(line)
 		}

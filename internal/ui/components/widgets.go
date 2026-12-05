@@ -91,36 +91,52 @@ func RenderHeader(th theme.Theme, width int, st HeaderState) string {
 }
 
 // RenderDetailCard renders structured metadata for a selected package without spawning
-// external formatters.
+// external formatters, keeping wrapped continuation lines aligned to the value column.
 func RenderDetailCard(th theme.Theme, pkg *backend.Package, loading bool, width, height int) string {
 	if pkg == nil {
 		return th.Muted.Render("Select a package to inspect details.")
 	}
 
-	var b strings.Builder
+	const labelColW = 14
+	innerW := max(26, width-4)
+	valW := max(12, innerW-labelColW)
+	indentPad := strings.Repeat(" ", labelColW)
+
+	var lines []string
+	appendWrapped := func(s string) {
+		rendered := lipgloss.NewStyle().Width(innerW).Render(s)
+		lines = append(lines, strings.Split(rendered, "\n")...)
+	}
+
 	title := pkg.Key.Name
 	if pkg.Key.Repo != "" {
 		title = fmt.Sprintf("%s/%s", pkg.Key.Repo, pkg.Key.Name)
 	}
-	b.WriteString(th.Title.Render(title))
+	header := th.Title.Render(title)
 	if pkg.Protected {
-		b.WriteString("  " + th.BadgeDanger.Render(th.Icons.Protected+" Protected"))
+		header += "  " + th.BadgeDanger.Render(th.Icons.Protected+" Protected")
 	}
-	b.WriteByte('\n')
+	lines = append(lines, header)
 
 	if pkg.Description != "" {
-		b.WriteString(pkg.Description + "\n")
+		appendWrapped(pkg.Description)
 	}
-	b.WriteByte('\n')
+	lines = append(lines, "")
 
 	writeKV := func(label, val string) {
 		if val == "" {
 			return
 		}
-		b.WriteString(th.Muted.Render(fmt.Sprintf("%-13s", label+":")) + " " + val + "\n")
+		wrapped := lipgloss.NewStyle().Width(valW).Render(val)
+		parts := strings.Split(wrapped, "\n")
+		lbl := th.Muted.Render(fmt.Sprintf("%-13s", label+":")) + " "
+		lines = append(lines, lbl+parts[0])
+		for _, cont := range parts[1:] {
+			lines = append(lines, indentPad+cont)
+		}
 	}
 
-	writeKV("Version", pkg.Version)
+	writeKV("Version", th.RowNormal.Render(pkg.Version))
 	if pkg.Installed {
 		instStr := th.BadgeInstall.Render(th.Icons.Installed + " Installed (" + pkg.InstalledVersion + ")")
 		if pkg.Reason != backend.ReasonUnknown {
@@ -128,7 +144,7 @@ func RenderDetailCard(th theme.Theme, pkg *backend.Package, loading bool, width,
 		}
 		writeKV("Status", instStr)
 	} else {
-		writeKV("Status", th.Muted.Render("Not installed"))
+		writeKV("Status", th.RowNormal.Render("Not installed"))
 	}
 	if pkg.Upgradable {
 		writeKV("Upgrade", th.BadgeUpdate.Render(pkg.InstalledVersion+" -> "+pkg.Version))
@@ -140,40 +156,42 @@ func RenderDetailCard(th theme.Theme, pkg *backend.Package, loading bool, width,
 		writeKV("Protection", th.BadgeDanger.Render(pkg.ProtectReason))
 	}
 	if pkg.DownloadSize > 0 {
-		writeKV("Download", arch.FormatBytes(pkg.DownloadSize))
+		writeKV("Download", th.RowNormal.Render(arch.FormatBytes(pkg.DownloadSize)))
 	}
 	if pkg.InstalledSize > 0 {
-		writeKV("Installed Sz", arch.FormatBytes(pkg.InstalledSize))
+		writeKV("Installed Sz", th.RowNormal.Render(arch.FormatBytes(pkg.InstalledSize)))
 	}
 	if len(pkg.Licenses) > 0 {
-		writeKV("License", strings.Join(pkg.Licenses, ", "))
+		writeKV("License", th.RowNormal.Render(strings.Join(pkg.Licenses, ", ")))
 	}
 	if pkg.URL != "" {
 		writeKV("URL", th.BadgeInfo.Render(pkg.URL))
 	}
 	if len(pkg.DependsOn) > 0 {
-		writeKV("Depends On", strings.Join(pkg.DependsOn, ", "))
+		writeKV("Depends On", th.RowNormal.Render(strings.Join(pkg.DependsOn, ", ")))
 	}
 	if len(pkg.Conflicts) > 0 {
 		writeKV("Conflicts", th.BadgeWarn.Render(strings.Join(pkg.Conflicts, ", ")))
 	}
 	if len(pkg.OptionalDeps) > 0 {
-		b.WriteString(th.Muted.Render("Optional Deps:") + "\n")
+		lines = append(lines, th.Muted.Render("Optional Deps:"))
 		limit := min(6, len(pkg.OptionalDeps))
+		optW := max(10, innerW-4)
 		for i := 0; i < limit; i++ {
-			b.WriteString("  " + th.Muted.Render(th.Icons.Bullet) + " " + pkg.OptionalDeps[i] + "\n")
+			optWrapped := strings.Split(lipgloss.NewStyle().Width(optW).Render(pkg.OptionalDeps[i]), "\n")
+			lines = append(lines, "  "+th.Muted.Render(th.Icons.Bullet)+" "+optWrapped[0])
+			for _, cont := range optWrapped[1:] {
+				lines = append(lines, "    "+cont)
+			}
 		}
 		if len(pkg.OptionalDeps) > limit {
-			b.WriteString(th.Muted.Render(fmt.Sprintf("  ... +%d more", len(pkg.OptionalDeps)-limit)) + "\n")
+			lines = append(lines, th.Muted.Render(fmt.Sprintf("  ... +%d more", len(pkg.OptionalDeps)-limit)))
 		}
 	}
 	if loading && !pkg.DetailLoaded {
-		b.WriteString("\n" + th.Muted.Render("Loading full package details..."))
+		lines = append(lines, "", th.Muted.Render("Loading full package details..."))
 	}
 
-	innerW := max(10, width-4)
-	wrapped := lipgloss.NewStyle().Width(innerW).Render(strings.TrimRight(b.String(), "\n"))
-	lines := strings.Split(wrapped, "\n")
 	maxLines := max(1, height-2)
 	if len(lines) > maxLines {
 		lines = lines[:maxLines]
@@ -206,10 +224,10 @@ func RenderQueueFooter(
 	var queueLine string
 	if len(parts) > 0 {
 		left := th.QueueBar.Render("Queue: ") + strings.Join(parts, th.Muted.Render(" · "))
-		right := th.KeyName.Render("Enter") + th.Muted.Render(" review  ") + th.KeyName.Render("x") + th.Muted.Render(" clear")
+		right := th.KeyName.Render("Enter") + th.Muted.Render(" confirm  ") + th.KeyName.Render("x/u") + th.Muted.Render(" unselect all")
 		queueLine = joinSpaceBetween(left, right, width)
 	} else {
-		queueLine = th.Muted.Render("Queue empty — Space/Tab to select packages, U for full system update")
+		queueLine = th.Muted.Render("Queue empty — Space to select · Tab to switch tabs · U for system update")
 	}
 
 	hintLine := ansi.Truncate(th.FooterHint.Render(hints), width, "…")

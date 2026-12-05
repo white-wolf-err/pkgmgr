@@ -8,25 +8,47 @@ import (
 	"github.com/white-wolf-err/pkgmgr/internal/backend"
 )
 
-func TestIndexSearchPriorityAndFilters(t *testing.T) {
+func TestIndexSearchAlphabeticalAndPreferredRepo(t *testing.T) {
 	pkgs := []backend.Package{
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "neovim"}, RepoPriority: 2, Description: "Vim-fork editor"},
 		{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "firefox"}, RepoPriority: 2, Description: "Fast web browser"},
 		{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "firefox"}, RepoPriority: 0, Installed: true, Reason: backend.ReasonExplicit, Description: "Omarchy Firefox"},
-		{Key: backend.PkgKey{Backend: "pacman", Repo: "core", Scope: "system", Name: "neovim"}, RepoPriority: 1, Description: "Vim-fork editor"},
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "aether"}, RepoPriority: 0, Description: "Theme manager"},
 	}
 
 	idx := NewIndex(pkgs)
-	matches := idx.Search(context.Background(), "firefox", FilterOptions{})
-	if len(matches) != 2 {
-		t.Fatalf("expected 2 firefox matches, got %d", len(matches))
+
+	// Empty query must sort alphabetically (aether -> firefox -> neovim),
+	// with overlapping firefox ordered by RepoPriority (omarchy before extra).
+	all := idx.Search(context.Background(), "", FilterOptions{})
+	if len(all) != 4 {
+		t.Fatalf("expected 4 packages, got %d", len(all))
 	}
-	if pkgs[matches[0].Index].Key.Repo != "omarchy" {
-		t.Fatalf("expected higher-priority repo omarchy first, got %q", pkgs[matches[0].Index].Key.Repo)
+	if pkgs[all[0].Index].Key.Name != "aether" ||
+		pkgs[all[1].Index].Key.Name != "firefox" || pkgs[all[1].Index].Key.Repo != "omarchy" ||
+		pkgs[all[2].Index].Key.Name != "firefox" || pkgs[all[2].Index].Key.Repo != "extra" ||
+		pkgs[all[3].Index].Key.Name != "neovim" {
+		t.Fatalf("unexpected alphabetical/priority order: %+v", []string{
+			pkgs[all[0].Index].Key.String(),
+			pkgs[all[1].Index].Key.String(),
+			pkgs[all[2].Index].Key.String(),
+			pkgs[all[3].Index].Key.String(),
+		})
+	}
+
+	matches := idx.Search(context.Background(), "firefox", FilterOptions{})
+	if len(matches) != 2 || pkgs[matches[0].Index].Key.Repo != "omarchy" {
+		t.Fatalf("expected omarchy/firefox first on query, got %+v", matches)
+	}
+
+	onlyInst := idx.Search(context.Background(), "", FilterOptions{OnlyInstalled: true})
+	if len(onlyInst) != 1 || pkgs[onlyInst[0].Index].Key.Name != "firefox" {
+		t.Fatalf("expected 1 installed package, got %d", len(onlyInst))
 	}
 
 	notInst := idx.Search(context.Background(), "", FilterOptions{OnlyNotInst: true})
-	if len(notInst) != 2 {
-		t.Fatalf("expected 2 not-installed packages, got %d", len(notInst))
+	if len(notInst) != 3 {
+		t.Fatalf("expected 3 not-installed packages, got %d", len(notInst))
 	}
 
 	descMatch := idx.Search(context.Background(), "vim-fork", FilterOptions{})

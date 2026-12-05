@@ -4,38 +4,31 @@ import (
 	"fmt"
 	"strings"
 
-	"charm.land/bubbles/v2/progress"
 	"charm.land/bubbles/v2/spinner"
 
 	"github.com/white-wolf-err/pkgmgr/internal/runner"
 	"github.com/white-wolf-err/pkgmgr/internal/ui/theme"
 )
 
-// ProgressMilestone records one clean package step shown in the progress modal.
-type ProgressMilestone struct {
-	Label string
-	Done  bool
-}
-
-// ProgressState stores live non-interactive execution progress and output.
+// ProgressState stores live non-interactive execution counters and streaming stdout.
 type ProgressState struct {
 	Running       bool
 	Phase         string
-	CurrentStep   int
-	TotalSteps    int
-	Milestones    []ProgressMilestone
+	TotalPackages int
+	Downloaded    int
+	Processed     int
+	HookCurrent   int
+	HookTotal     int
 	RawLines      []string
-	ShowRawLog    bool
 	Spinner       spinner.Model
-	Bar           progress.Model
 	Result        *runner.TxResult
 	HistoryPath   string
 	DryRunPreview bool
 }
 
-// RenderProgress renders the structured non-interactive execution view.
+// RenderProgress renders real package counts (e.g. 3/5) and live streaming stdout.
 func RenderProgress(th theme.Theme, st ProgressState, width, height int) string {
-	maxW := min(max(52, width-6), 90)
+	maxW := min(max(56, width-6), 96)
 	var b strings.Builder
 
 	if st.Running {
@@ -55,29 +48,40 @@ func RenderProgress(th theme.Theme, st ProgressState, width, height int) string 
 	if st.Phase != "" {
 		b.WriteString(th.BadgeInfo.Render("Phase: ") + st.Phase + "\n")
 	}
-	st.Bar.SetWidth(max(20, maxW-8))
-	b.WriteString(st.Bar.View() + "\n\n")
 
-	if len(st.Milestones) > 0 {
-		maxItems := max(4, min(10, height-18))
+	// Show real counts instead of a fake byte-percentage bar.
+	var counts []string
+	if st.TotalPackages > 0 {
+		counts = append(counts, fmt.Sprintf("Processed: %d/%d", st.Processed, st.TotalPackages))
+		if st.Downloaded > 0 {
+			counts = append(counts, fmt.Sprintf("Downloaded: %d/%d", st.Downloaded, st.TotalPackages))
+		}
+	} else if st.Processed > 0 {
+		counts = append(counts, fmt.Sprintf("Processed: %d", st.Processed))
+	}
+	if st.HookTotal > 0 {
+		counts = append(counts, fmt.Sprintf("Hooks: %d/%d", st.HookCurrent, st.HookTotal))
+	}
+	if len(counts) > 0 {
+		b.WriteString(th.QueueBar.Render(strings.Join(counts, "   ·   ")) + "\n")
+	}
+
+	if len(st.RawLines) > 0 {
+		b.WriteString("\n" + th.Muted.Render("─── Output ───") + "\n")
+		maxLines := max(6, min(20, height-15))
 		start := 0
-		if len(st.Milestones) > maxItems {
-			start = len(st.Milestones) - maxItems
+		if len(st.RawLines) > maxLines {
+			start = len(st.RawLines) - maxLines
 		}
-		for i := start; i < len(st.Milestones); i++ {
-			m := st.Milestones[i]
-			if m.Done {
-				b.WriteString("  " + th.BadgeInstall.Render(th.Icons.Check) + " " + m.Label + "\n")
-			} else {
-				b.WriteString("  " + th.BadgeInfo.Render(st.Spinner.View()) + " " + m.Label + "\n")
-			}
+		for _, line := range st.RawLines[start:] {
+			b.WriteString(th.RowNormal.Render(line) + "\n")
 		}
-		b.WriteByte('\n')
 	}
 
 	if st.Result != nil {
+		b.WriteByte('\n')
 		if st.Result.Success {
-			b.WriteString(th.Muted.Render(fmt.Sprintf("Elapsed: %.1fs", st.Result.Elapsed.Seconds())) + "\n")
+			b.WriteString(th.BadgeInstall.Render(fmt.Sprintf("Elapsed: %.1fs", st.Result.Elapsed.Seconds())) + "\n")
 		} else {
 			if st.Result.ErrorSummary != "" {
 				b.WriteString(th.BadgeDanger.Render("Error: "+st.Result.ErrorSummary) + "\n")
@@ -89,28 +93,14 @@ func RenderProgress(th theme.Theme, st ProgressState, width, height int) string 
 		}
 	}
 
-	if st.ShowRawLog && len(st.RawLines) > 0 {
-		b.WriteString("\n" + th.Muted.Render("─── Raw Output ───") + "\n")
-		maxRaw := max(4, min(12, height-20))
-		start := 0
-		if len(st.RawLines) > maxRaw {
-			start = len(st.RawLines) - maxRaw
-		}
-		for _, line := range st.RawLines[start:] {
-			b.WriteString(th.Muted.Render(line) + "\n")
-		}
-	}
-
 	b.WriteByte('\n')
 	if st.Running {
-		b.WriteString(th.KeyName.Render("l") + th.Muted.Render(" toggle log   ") +
-			th.KeyName.Render("Ctrl-c") + th.Muted.Render(" abort"))
+		b.WriteString(th.KeyName.Render("Ctrl-c") + th.Muted.Render(" abort"))
 	} else {
 		var hints []string
 		if st.Result != nil && !st.Result.Success && st.Result.RetryInteractive {
 			hints = append(hints, th.KeyName.Render("r")+th.Muted.Render(" retry interactively (PTY)"))
 		}
-		hints = append(hints, th.KeyName.Render("l")+th.Muted.Render(" toggle raw log"))
 		hints = append(hints, th.KeyName.Render("Enter / Esc")+th.Muted.Render(" done"))
 		b.WriteString(strings.Join(hints, "   "))
 	}

@@ -15,9 +15,10 @@ import (
 
 // InstallFilterChip represents a filter tab on the Install screen.
 type InstallFilterChip struct {
-	Label string
-	Repo  string
-	NotIn bool
+	Label  string
+	Repo   string
+	OnlyIn bool
+	NotIn  bool
 }
 
 // RenderInstallFilterBar renders the search input and active repo/status filter chips.

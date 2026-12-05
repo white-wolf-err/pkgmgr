@@ -69,10 +69,11 @@ pkgmgr [flags]
 | `g` / `G` | Jump to first / last row |
 | `Ctrl-d` / `Ctrl-u` | Half-page down / up |
 | `h` / `l` or `←` / `→` | Switch filter chip / scroll preview |
-| `1`–`4`, `H` / `L`, `gt` / `gT` | Switch tabs (`Install`, `Remove`, `Updates`, `Repos`) |
-| `/` or `i` | Focus search filter |
-| `Space` / `Tab` | Toggle item in Transaction Queue |
-| `a` | Select / clear all visible items |
+| `Tab` / `Shift-Tab`, `1`–`4`, `H` / `L`, `gt` / `gT` | Switch tabs (`Install`, `Remove`, `Updates`, `Repos`) |
+| `/` or `i` | Focus search filter (beam cursor; `Esc` returns to Normal) |
+| `Space` | Select / toggle item in Transaction Queue |
+| `x` or `u` | Unselect all queued items |
+| `a` | Select / clear all updates |
 | `U` | Queue full System Update (`-Syu`) |
 | `J` / `K` | Move repo priority up / down (`Repos` tab) |
 | `Enter` | Review & confirm queue (or diff & apply on `Repos`) |
@@ -80,9 +81,10 @@ pkgmgr [flags]
 | `Ctrl-r` or `R` | Refresh catalog & update check |
 | `c` | Cleanup overlay (orphans / cache) |
 | `b` | Rollback repo backup (`Repos` tab) |
-| `s` | Open Settings overlay |
+| `s` | Open Settings overlay (Execution Mode, Preferred Repo, Theme, Icons) |
 | `?` | Toggle Help overlay |
-| `q` / `Ctrl-c` | Quit (`Esc` closes overlay / blurs search first) |
+| `Esc` | Exit search / reset filter / close overlay (never quits app) |
+| `q` / `Ctrl-c` | Quit application |
 
 ---
 
@@ -105,6 +107,7 @@ protected_packages = ["base", "base-devel", "pacman", "glibc", "systemd", "files
 
 [priorities]
 pacman_repo_order = []
+preferred_repo = "auto"
 explicit_repo_prefix = true
 ```
 

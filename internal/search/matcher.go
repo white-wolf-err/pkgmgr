@@ -18,13 +18,12 @@ import (
 
 // FilterOptions restricts search results by repository or installation state.
 type FilterOptions struct {
-	Repo          string
-	OnlyInstalled bool
-	OnlyAvailable bool
-	OnlyNotInst   bool
-	OnlyExplicit  bool
-	OnlyDeps      bool
-	OnlyForeign   bool
+	Repo           string
+	OnlyInstalled  bool
+	OnlyNotInst    bool
+	OnlyExplicit   bool
+	OnlyDeps       bool
+	OnlyForeign    bool
 	OnlyUpgradable bool
 }
 
@@ -37,6 +36,7 @@ type Match struct {
 
 type precomputedItem struct {
 	nameChars util.Chars
+	nameLower string
 	descLower string
 	nameLen   int
 	repoPrio  int
@@ -55,6 +55,7 @@ func NewIndex(pkgs []backend.Package) *Index {
 	for i, p := range pkgs {
 		items[i] = precomputedItem{
 			nameChars: util.ToChars([]byte(p.Key.Name)),
+			nameLower: strings.ToLower(p.Key.Name),
 			descLower: strings.ToLower(p.Description),
 			nameLen:   len(p.Key.Name),
 			repoPrio:  p.RepoPriority,
@@ -168,11 +169,17 @@ func (idx *Index) Search(ctx context.Context, query string, opts FilterOptions) 
 			return out[i].Score > out[j].Score
 		}
 		pi, pj := idx.items[out[i].Index], idx.items[out[j].Index]
-		if pi.repoPrio != pj.repoPrio {
+		if pi.nameLower == pj.nameLower && pi.repoPrio != pj.repoPrio {
 			return pi.repoPrio < pj.repoPrio
 		}
 		if pi.nameLen != pj.nameLen {
 			return pi.nameLen < pj.nameLen
+		}
+		if pi.nameLower != pj.nameLower {
+			return pi.nameLower < pj.nameLower
+		}
+		if pi.repoPrio != pj.repoPrio {
+			return pi.repoPrio < pj.repoPrio
 		}
 		return pi.name < pj.name
 	})
@@ -191,13 +198,13 @@ func (idx *Index) filterOnly(ctx context.Context, opts FilterOptions) []Match {
 	}
 	sort.Slice(out, func(i, j int) bool {
 		pi, pj := idx.items[out[i].Index], idx.items[out[j].Index]
-		if pi.repoPrio != pj.repoPrio {
-			return pi.repoPrio < pj.repoPrio
+		if pi.nameLower != pj.nameLower {
+			return pi.nameLower < pj.nameLower
 		}
-		if pi.nameLen != pj.nameLen {
-			return pi.nameLen < pj.nameLen
+		if pi.name != pj.name {
+			return pi.name < pj.name
 		}
-		return pi.name < pj.name
+		return pi.repoPrio < pj.repoPrio
 	})
 	return out
 }

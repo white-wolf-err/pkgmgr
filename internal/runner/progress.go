@@ -1,5 +1,5 @@
 // Package runner executes package transactions either non-interactively with
-// clean structured progress streaming or interactively via Bubble Tea PTY handoff.
+// live unbuffered PTY stdout streaming or interactively via Bubble Tea PTY handoff.
 package runner
 
 import (
@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 // EventKind identifies structured updates parsed from package manager output.
@@ -16,7 +18,10 @@ const (
 	EventLog EventKind = iota
 	EventPhase
 	EventStepStart
+	EventPackageTotal
+	EventDownload
 	EventPkgProgress
+	EventHookProgress
 	EventWarning
 	EventError
 )
@@ -32,18 +37,40 @@ type ProgressEvent struct {
 	Line      string
 }
 
-var rePkgStep = regexp.MustCompile(`^\((\d+)/(\d+)\)\s+(installing|upgrading|reinstalling|removing|downgrading)\s+([^\s.]+)\.{0,3}$`)
-var reHookStep = regexp.MustCompile(`^\((\d+)/(\d+)\)\s+(.+)$`)
+var (
+	rePkgTotal       = regexp.MustCompile(`^Packages?\s*\((\d+)\)`)
+	rePkgStepCounted = regexp.MustCompile(`^\((\d+)/(\d+)\)\s+(installing|upgrading|reinstalling|removing|downgrading)\s+([^\s.]+)\.{0,3}$`)
+	rePkgStepPlain   = regexp.MustCompile(`^(installing|upgrading|reinstalling|removing|downgrading)\s+([^\s.]+)\.{0,3}$`)
+	reHookStep       = regexp.MustCompile(`^\((\d+)/(\d+)\)\s+(.+)$`)
+	reDownloading    = regexp.MustCompile(`^([^\s]+)\s+downloading\.\.\.$`)
+)
 
-// ParsePacmanLine extracts structured progress phases and per-package milestones
-// from LC_ALL=C pacman stdout/stderr lines.
+// ParsePacmanLine strips ANSI escapes and extracts real milestones, package counts,
+// downloads, and phases from LC_ALL=C pacman stdout/stderr lines.
 func ParsePacmanLine(line string) ProgressEvent {
-	trimmed := strings.TrimSpace(line)
-	if trimmed == "" {
+	clean := strings.TrimSpace(ansi.Strip(line))
+	if clean == "" {
 		return ProgressEvent{}
 	}
 
-	if m := rePkgStep.FindStringSubmatch(trimmed); len(m) == 5 {
+	if m := rePkgTotal.FindStringSubmatch(clean); len(m) == 2 {
+		tot, _ := strconv.Atoi(m[1])
+		return ProgressEvent{
+			Kind:  EventPackageTotal,
+			Total: tot,
+			Line:  clean,
+		}
+	}
+
+	if m := reDownloading.FindStringSubmatch(clean); len(m) == 2 {
+		return ProgressEvent{
+			Kind:    EventDownload,
+			PkgName: m[1],
+			Line:    clean,
+		}
+	}
+
+	if m := rePkgStepCounted.FindStringSubmatch(clean); len(m) == 5 {
 		cur, _ := strconv.Atoi(m[1])
 		tot, _ := strconv.Atoi(m[2])
 		return ProgressEvent{
@@ -52,37 +79,50 @@ func ParsePacmanLine(line string) ProgressEvent {
 			PkgName:   m[4],
 			Current:   cur,
 			Total:     tot,
-			Line:      trimmed,
+			Line:      clean,
 		}
 	}
 
-	if m := reHookStep.FindStringSubmatch(trimmed); len(m) == 4 {
+	if m := rePkgStepPlain.FindStringSubmatch(clean); len(m) == 3 {
+		return ProgressEvent{
+			Kind:      EventPkgProgress,
+			PkgAction: m[1],
+			PkgName:   m[2],
+			Line:      clean,
+		}
+	}
+
+	if m := reHookStep.FindStringSubmatch(clean); len(m) == 4 {
 		cur, _ := strconv.Atoi(m[1])
 		tot, _ := strconv.Atoi(m[2])
 		return ProgressEvent{
-			Kind:    EventPkgProgress,
+			Kind:    EventHookProgress,
 			Phase:   strings.TrimSuffix(m[3], "..."),
 			Current: cur,
 			Total:   tot,
-			Line:    trimmed,
+			Line:    clean,
 		}
 	}
 
-	lower := strings.ToLower(trimmed)
+	lower := strings.ToLower(clean)
 	switch {
 	case strings.HasPrefix(lower, "error:"):
-		return ProgressEvent{Kind: EventError, Line: trimmed}
+		return ProgressEvent{Kind: EventError, Line: clean}
 	case strings.HasPrefix(lower, "warning:"):
-		return ProgressEvent{Kind: EventWarning, Line: trimmed}
-	case strings.HasPrefix(trimmed, ":: "):
-		phase := strings.TrimPrefix(trimmed, ":: ")
+		return ProgressEvent{Kind: EventWarning, Line: clean}
+	case strings.HasPrefix(clean, ":: "):
+		phase := strings.TrimPrefix(clean, ":: ")
 		phase = strings.TrimSuffix(phase, "...")
-		return ProgressEvent{Kind: EventPhase, Phase: phase, Line: trimmed}
+		return ProgressEvent{Kind: EventPhase, Phase: phase, Line: clean}
 	case strings.HasPrefix(lower, "resolving dependencies"),
-		strings.HasPrefix(lower, "looking for conflicting packages"):
-		return ProgressEvent{Kind: EventPhase, Phase: strings.TrimSuffix(trimmed, "..."), Line: trimmed}
+		strings.HasPrefix(lower, "looking for conflicting packages"),
+		strings.HasPrefix(lower, "checking keyring"),
+		strings.HasPrefix(lower, "checking package integrity"),
+		strings.HasPrefix(lower, "loading package files"),
+		strings.HasPrefix(lower, "checking for file conflicts"):
+		return ProgressEvent{Kind: EventPhase, Phase: strings.TrimSuffix(clean, "..."), Line: clean}
 	default:
-		return ProgressEvent{Kind: EventLog, Line: trimmed}
+		return ProgressEvent{Kind: EventLog, Line: clean}
 	}
 }
 

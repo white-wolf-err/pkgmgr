@@ -4,7 +4,6 @@ import (
 	"context"
 	"strings"
 
-	"charm.land/bubbles/v2/progress"
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
@@ -134,33 +133,25 @@ func NewModel(opts Options) Model {
 
 	th := theme.New(cfg.General.ThemeMode, cfg.General.IconMode, true)
 
-	instIn := textinput.New()
-	instIn.Placeholder = "press / to search packages..."
-	instIn.SetStyles(textinput.DefaultStyles(true))
-	instIn.SetWidth(28)
+	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
 
-	remIn := textinput.New()
-	remIn.Placeholder = "press / to filter installed..."
-	remIn.SetStyles(textinput.DefaultStyles(true))
-	remIn.SetWidth(26)
-
+	instIn := newBeamInput("press / to search...", 28, false, true)
+	remIn := newBeamInput("press / to filter...", 26, false, true)
 	protIn := textinput.New()
 	protIn.Placeholder = "CONFIRM"
-	protIn.SetStyles(textinput.DefaultStyles(true))
 	protIn.SetWidth(14)
+	protIn.SetStyles(textinput.DefaultStyles(true))
 
 	sudoIn := textinput.New()
 	sudoIn.Placeholder = "sudo password"
 	sudoIn.EchoMode = textinput.EchoPassword
 	sudoIn.EchoCharacter = '•'
-	sudoIn.SetStyles(textinput.DefaultStyles(true))
 	sudoIn.SetWidth(28)
-
-	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
-	pb := progress.New(progress.WithDefaultBlend())
+	sudoIn.SetStyles(textinput.DefaultStyles(true))
 
 	chips := []views.InstallFilterChip{
 		{Label: "All"},
+		{Label: "Installed", OnlyIn: true},
 		{Label: "Not Installed", NotIn: true},
 	}
 
@@ -191,7 +182,6 @@ func NewModel(opts Options) Model {
 		},
 		progress: modals.ProgressState{
 			Spinner: sp,
-			Bar:     pb,
 		},
 		sudoInput: sudoIn,
 	}
@@ -217,13 +207,35 @@ func (m Model) isInteractiveDefault() bool {
 	return m.cfg.General.ExecutionMode == config.ExecInteractive
 }
 
+func newBeamInput(placeholder string, width int, password bool, isDark bool) textinput.Model {
+	in := textinput.New()
+	in.Placeholder = placeholder
+	in.SetWidth(width)
+	in.SetVirtualCursor(false)
+	if password {
+		in.EchoMode = textinput.EchoPassword
+		in.EchoCharacter = '•'
+	}
+	st := beamStyles(isDark)
+	in.SetStyles(st)
+	return in
+}
+
+func beamStyles(isDark bool) textinput.Styles {
+	st := textinput.DefaultStyles(isDark)
+	st.Cursor.Shape = tea.CursorBar
+	st.Cursor.Blink = true
+	return st
+}
+
 func (m *Model) rebuildTheme() {
 	m.theme = theme.New(m.cfg.General.ThemeMode, m.cfg.General.IconMode, m.isDark)
-	st := textinput.DefaultStyles(m.isDark)
+	st := beamStyles(m.isDark)
 	m.installInput.SetStyles(st)
 	m.removeInput.SetStyles(st)
-	m.confirm.ProtectedInput.SetStyles(st)
-	m.sudoInput.SetStyles(st)
+	modalSt := textinput.DefaultStyles(m.isDark)
+	m.confirm.ProtectedInput.SetStyles(modalSt)
+	m.sudoInput.SetStyles(modalSt)
 }
 
 func (m *Model) queueCounts() (ins, rem, upg int) {
@@ -314,6 +326,7 @@ func mergePkgDetail(base, detail backend.Package) backend.Package {
 func (m *Model) rebuildInstallChips(repos []backend.RepoInfo) {
 	chips := []views.InstallFilterChip{
 		{Label: "All"},
+		{Label: "Installed", OnlyIn: true},
 		{Label: "Not Installed", NotIn: true},
 	}
 	for _, r := range repos {
@@ -334,13 +347,16 @@ func (m *Model) syncInstallOpts() search.FilterOptions {
 	}
 	c := m.installChips[m.installChipIdx]
 	return search.FilterOptions{
-		Repo:        c.Repo,
-		OnlyNotInst: c.NotIn,
+		Repo:          c.Repo,
+		OnlyInstalled: c.OnlyIn,
+		OnlyNotInst:   c.NotIn,
 	}
 }
 
 func (m *Model) syncRemoveOpts() search.FilterOptions {
 	switch views.RemoveFilterKind(m.removeFilter) {
+	case views.RemoveFilterAll:
+		return search.FilterOptions{}
 	case views.RemoveFilterExplicit:
 		return search.FilterOptions{OnlyExplicit: true}
 	case views.RemoveFilterDeps:
@@ -353,6 +369,35 @@ func (m *Model) syncRemoveOpts() search.FilterOptions {
 	default:
 		return search.FilterOptions{}
 	}
+}
+
+func (m *Model) applyPreferredRepoPriority() {
+	base := make(map[string]int, len(m.repos))
+	for i, r := range m.repos {
+		base[r.ID] = i + 1
+	}
+	pref := m.cfg.Priorities.PreferredRepo
+	apply := func(list []backend.Package) []backend.Package {
+		out := make([]backend.Package, len(list))
+		copy(out, list)
+		for i := range out {
+			repo := out[i].Key.Repo
+			if pref != "" && pref != "auto" && repo == pref {
+				out[i].RepoPriority = 0
+			} else if len(base) > 0 {
+				if p, ok := base[repo]; ok {
+					out[i].RepoPriority = p
+				} else {
+					out[i].RepoPriority = 999
+				}
+			} else if pref != "" && pref != "auto" && out[i].RepoPriority == 0 {
+				out[i].RepoPriority = 1
+			}
+		}
+		return out
+	}
+	m.available = apply(m.available)
+	m.installed = apply(m.installed)
 }
 
 func (m *Model) updateListLengthsAndClamp() {

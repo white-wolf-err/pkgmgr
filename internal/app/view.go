@@ -27,7 +27,29 @@ func (m Model) View() tea.View {
 
 	v := tea.NewView(content)
 	v.AltScreen = true
+	if m.modal == ModalNone && m.isSearchActive() {
+		v.Cursor = m.searchBeamCursor()
+	}
 	return v
+}
+
+func (m Model) searchBeamCursor() *tea.Cursor {
+	var c *tea.Cursor
+	switch m.activeTab {
+	case components.TabInstall:
+		c = m.installInput.Cursor()
+	case components.TabRemove:
+		c = m.removeInput.Cursor()
+	}
+	if c == nil {
+		return nil
+	}
+	// Header occupies 2 rows (brand/status row + tabs row); "INSERT " is 7 columns.
+	c.Position.X += 7
+	c.Position.Y += 2
+	c.Shape = tea.CursorBar
+	c.Blink = true
+	return c
 }
 
 func (m Model) renderMainLayout(w, h int) string {
@@ -167,17 +189,17 @@ func (m Model) renderActiveModal(w, h int) string {
 
 func (m Model) contextualHints() string {
 	if m.isSearchActive() {
-		return "type to filter · ↑/↓ or Ctrl-j/k move · Tab queue · Enter/Esc finish search"
+		return "type to filter · ↑/↓ or Ctrl-j/k move · Tab switch tab · Enter/Esc exit search"
 	}
 	switch m.activeTab {
 	case components.TabInstall:
-		return "j/k move · gg/G jump · / search · h/l filter · Space queue · Enter install · U sys-update · s settings · ? help · q quit"
+		return "j/k move · gg/G jump · / search · h/l filter · Space select · Tab tab · U update · s settings · q quit"
 	case components.TabRemove:
-		return fmt.Sprintf("j/k move · / search · h/l filter · Space queue (%s) · c cleanup · Enter remove · ? help · q quit", m.cfg.General.RemoveFlags)
+		return fmt.Sprintf("j/k move · / search · h/l filter · Space select (%s) · Tab tab · c cleanup · q quit", m.cfg.General.RemoveFlags)
 	case components.TabUpdates:
-		return "j/k move · Space select · a all · U full system update (-Syu) · R refresh · c clean cache · ? help · q quit"
+		return "j/k move · Space select · a all · U full system update (-Syu) · Tab tab · R refresh · c clean cache · q quit"
 	case components.TabRepos:
-		return "j/k select · K/J move priority up/down · Enter preview diff & apply · b backups · r reset · ? help · q quit"
+		return "j/k select · K/J move priority · Enter preview diff & apply · Tab tab · b backups · r reset · q quit"
 	default:
 		return "? help · q quit"
 	}

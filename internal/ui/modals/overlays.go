@@ -82,6 +82,10 @@ func RenderSettings(th theme.Theme, cfg config.Config, cursor int, width int) st
 	var b strings.Builder
 	b.WriteString(th.Title.Render("Settings") + "\n\n")
 
+	prefRepo := cfg.Priorities.PreferredRepo
+	if prefRepo == "" {
+		prefRepo = "auto"
+	}
 	rows := []struct {
 		label string
 		val   string
@@ -90,6 +94,7 @@ func RenderSettings(th theme.Theme, cfg config.Config, cursor int, width int) st
 		{"Remove Flags", cfg.General.RemoveFlags},
 		{"Theme Mode", string(cfg.General.ThemeMode)},
 		{"Icon Set", string(cfg.General.IconMode)},
+		{"Preferred Repo", prefRepo},
 		{"Explicit repo/pkg", fmt.Sprintf("%v", cfg.Priorities.ExplicitRepoPrefix)},
 	}
 	for i, r := range rows {
@@ -157,18 +162,20 @@ func RenderHelp(th theme.Theme, width int) string {
 		{"gg / G", "Jump to top / bottom"},
 		{"Ctrl-d / Ctrl-u", "Half-page down / up"},
 		{"h / l / ← / →", "Cycle filter chip"},
-		{"1-4 / H / L / gt / gT", "Switch tabs"},
-		{"/ or i", "Focus search filter (Esc to navigate)"},
-		{"Space / Tab", "Toggle package in Transaction Queue"},
-		{"a / x", "Select all (Updates) / Clear queue"},
+		{"Tab / Shift-Tab", "Cycle main tabs (1-4, H/L, gt/gT also work)"},
+		{"/ or i", "Search mode (beam cursor; Esc returns to Normal)"},
+		{"Space", "Select / toggle package in Transaction Queue"},
+		{"x or u", "Unselect all queued packages"},
+		{"a", "Select / unselect all pending updates"},
 		{"U", "Queue Full System Update (pacman -Syu)"},
 		{"J / K", "Reorder repository priority (Repos tab)"},
 		{"Enter", "Confirm queue / Preview repo diff"},
 		{"p / Ctrl-/", "Toggle detail preview pane"},
 		{"Ctrl-r / R", "Refresh package catalog & updates"},
 		{"c / b", "Cleanup menu / Restore repo backups"},
-		{"s / ?", "Settings / Toggle this Help"},
-		{"q / Ctrl-c", "Quit cleanly"},
+		{"s / ?", "Settings (incl. Preferred Repo) / Help"},
+		{"Esc", "Exit active mode, overlay, or filter (never quits)"},
+		{"q / Ctrl-c", "Quit application"},
 	}
 
 	for _, p := range pairs {

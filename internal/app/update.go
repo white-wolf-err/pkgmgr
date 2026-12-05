@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"charm.land/bubbles/v2/progress"
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 
@@ -108,14 +107,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(cmds...)
 
-	case progress.FrameMsg:
-		if m.modal == ModalProgress {
-			pModel, cmd := m.progress.Bar.Update(msg)
-			m.progress.Bar = pModel
-			return m, cmd
-		}
-		return m, nil
-
 	case cacheLoadedMsg:
 		if msg.ok {
 			m.applySnapshot(msg.snap.Available, msg.snap.Installed, msg.snap.Updates)
@@ -193,9 +184,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		res := msg.res
 		m.progress.Result = &res
 		if res.Success {
-			_ = m.progress.Bar.SetPercent(1.0)
-			for i := range m.progress.Milestones {
-				m.progress.Milestones[i].Done = true
+			if m.progress.TotalPackages > 0 && m.progress.Processed < m.progress.TotalPackages {
+				m.progress.Processed = m.progress.TotalPackages
 			}
 			if !m.opts.DryRun {
 				m.queue = make(map[string]backend.TxAction)
@@ -317,15 +307,31 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "q":
 		return m, tea.Quit
 	case "esc":
-		if m.activeTab == components.TabInstall && m.installInput.Value() != "" {
-			m.installInput.SetValue("")
-			return m, m.runInstallSearchCmd()
+		if m.pendingG {
+			m.pendingG = false
+			return m, nil
 		}
-		if m.activeTab == components.TabRemove && m.removeInput.Value() != "" {
-			m.removeInput.SetValue("")
-			return m, m.runRemoveSearchCmd()
+		if m.activeTab == components.TabInstall {
+			if m.installInput.Value() != "" {
+				m.installInput.SetValue("")
+				return m, m.runInstallSearchCmd()
+			}
+			if m.installChipIdx != 0 {
+				m.installChipIdx = 0
+				return m, m.runInstallSearchCmd()
+			}
 		}
-		return m, tea.Quit
+		if m.activeTab == components.TabRemove {
+			if m.removeInput.Value() != "" {
+				m.removeInput.SetValue("")
+				return m, m.runRemoveSearchCmd()
+			}
+			if m.removeFilter != 0 {
+				m.removeFilter = 0
+				return m, m.runRemoveSearchCmd()
+			}
+		}
+		return m, nil
 	case "?":
 		m.modal = ModalHelp
 		return m, nil
@@ -346,24 +352,34 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.switchTab(components.TabUpdates)
 	case "4":
 		return m.switchTab(components.TabRepos)
-	case "H":
+	case "H", "shift+tab":
 		return m.switchTab(components.TabID((int(m.activeTab) + 3) % 4))
-	case "L":
+	case "L", "tab":
 		return m.switchTab(components.TabID((int(m.activeTab) + 1) % 4))
-	case "x":
+	case "x", "u":
+		n := len(m.queue)
+		if m.sysUpgrade {
+			n++
+		}
 		m.queue = make(map[string]backend.TxAction)
 		m.sysUpgrade = false
-		m.statusMsg = "Queue cleared"
+		if n > 0 {
+			m.statusMsg = fmt.Sprintf("Unselected %d queued item(s)", n)
+		} else {
+			m.statusMsg = "Queue is already empty"
+		}
 		return m, nil
 	case "U":
 		return m.openSystemUpgradeConfirm()
 	case "/", "i":
 		if m.activeTab == components.TabInstall {
 			m.installSearch = true
+			m.installInput.Placeholder = "type to filter..."
 			return m, m.installInput.Focus()
 		}
 		if m.activeTab == components.TabRemove {
 			m.removeSearch = true
+			m.removeInput.Placeholder = "type to filter..."
 			return m, m.removeInput.Focus()
 		}
 		return m, nil
@@ -386,8 +402,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.cycleFilter(-1)
 	case "l", "right":
 		return m.cycleFilter(1)
-	case "space", "tab":
-		return m.toggleCurrentSelection(key == "space")
+	case "space":
+		return m.toggleCurrentSelection(true)
 	case "a":
 		return m.toggleSelectAllUpdates()
 	case "J":
@@ -433,12 +449,20 @@ func (m Model) handleSearchInputKey(msg tea.KeyPressMsg, key string) (tea.Model,
 	case "esc":
 		m.installSearch = false
 		m.removeSearch = false
+		m.installInput.Placeholder = "press / to search..."
+		m.removeInput.Placeholder = "press / to filter..."
 		m.installInput.Blur()
 		m.removeInput.Blur()
 		return m, nil
+	case "tab":
+		return m.switchTab(components.TabID((int(m.activeTab) + 1) % 4))
+	case "shift+tab":
+		return m.switchTab(components.TabID((int(m.activeTab) + 3) % 4))
 	case "enter":
 		m.installSearch = false
 		m.removeSearch = false
+		m.installInput.Placeholder = "press / to search..."
+		m.removeInput.Placeholder = "press / to filter..."
 		m.installInput.Blur()
 		m.removeInput.Blur()
 		if len(m.queue) > 0 {
@@ -451,8 +475,6 @@ func (m Model) handleSearchInputKey(msg tea.KeyPressMsg, key string) (tea.Model,
 	case "down", "ctrl+j":
 		m.moveCursor(1)
 		return m, m.inspectSelectedCmd()
-	case "tab":
-		return m.toggleCurrentSelection(false)
 	}
 
 	if m.activeTab == components.TabInstall {
@@ -523,10 +545,6 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.C
 		return m.handleConfirmKey(msg, key)
 
 	case ModalProgress:
-		if key == "l" {
-			m.progress.ShowRawLog = !m.progress.ShowRawLog
-			return m, nil
-		}
 		if m.progress.Running {
 			return m, nil
 		}
@@ -576,7 +594,7 @@ func (m Model) handleConfirmKey(msg tea.KeyPressMsg, key string) (tea.Model, tea
 }
 
 func (m Model) handleSettingsKey(key string) (tea.Model, tea.Cmd) {
-	const numRows = 5
+	const numRows = 6
 	switch key {
 	case "esc", "s", "q":
 		m.modal = ModalNone
@@ -591,13 +609,19 @@ func (m Model) handleSettingsKey(key string) (tea.Model, tea.Cmd) {
 		if key == "h" || key == "left" {
 			delta = -1
 		}
-		m.cycleSetting(m.settingsCur, delta)
+		needResort := m.cycleSetting(m.settingsCur, delta)
 		_ = config.Save(m.configPath, m.cfg)
+		if needResort {
+			m.applyPreferredRepoPriority()
+			m.availIdx = search.NewIndex(m.available)
+			m.instIdx = search.NewIndex(m.installed)
+			return m, tea.Batch(m.runInstallSearchCmd(), m.runRemoveSearchCmd())
+		}
 	}
 	return m, nil
 }
 
-func (m *Model) cycleSetting(row, delta int) {
+func (m *Model) cycleSetting(row, delta int) bool {
 	switch row {
 	case 0:
 		if m.cfg.General.ExecutionMode == config.ExecNonInteractive {
@@ -635,8 +659,22 @@ func (m *Model) cycleSetting(row, delta int) {
 		m.cfg.General.IconMode = icons[(idx+delta+len(icons))%len(icons)]
 		m.rebuildTheme()
 	case 4:
+		choices := []string{"auto"}
+		for _, r := range m.repos {
+			choices = append(choices, r.ID)
+		}
+		idx := 0
+		for i, c := range choices {
+			if c == m.cfg.Priorities.PreferredRepo {
+				idx = i
+			}
+		}
+		m.cfg.Priorities.PreferredRepo = choices[(idx+delta+len(choices))%len(choices)]
+		return true
+	case 5:
 		m.cfg.Priorities.ExplicitRepoPrefix = !m.cfg.Priorities.ExplicitRepoPrefix
 	}
+	return false
 }
 
 func (m Model) handleCleanupKey(key string) (tea.Model, tea.Cmd) {
@@ -703,6 +741,8 @@ func (m Model) switchTab(tab components.TabID) (tea.Model, tea.Cmd) {
 	m.activeTab = tab
 	m.installSearch = false
 	m.removeSearch = false
+	m.installInput.Placeholder = "press / to search..."
+	m.removeInput.Placeholder = "press / to filter..."
 	m.installInput.Blur()
 	m.removeInput.Blur()
 	return m, m.inspectSelectedCmd()
@@ -1020,24 +1060,23 @@ func (m Model) rollbackBackupCmd(id string) tea.Cmd {
 
 func (m Model) beginNonInteractiveOrSudo(specs []backend.CommandSpec, targets []string, action string) (tea.Model, tea.Cmd) {
 	if m.opts.DryRun {
+		lines := make([]string, 0, len(specs))
+		for _, s := range specs {
+			lines = append(lines, "[DRY-RUN] "+s.CommandLine())
+		}
 		m.progress = modals.ProgressState{
 			Running:       false,
 			Phase:         "Simulated dry-run",
+			TotalPackages: len(specs),
+			Processed:     len(specs),
+			RawLines:      lines,
 			DryRunPreview: true,
 			Spinner:       m.progress.Spinner,
-			Bar:           m.progress.Bar,
 			Result: &runner.TxResult{
 				Success: true,
 				Elapsed: 50 * time.Millisecond,
 			},
 		}
-		for _, s := range specs {
-			m.progress.Milestones = append(m.progress.Milestones, modals.ProgressMilestone{
-				Label: "[DRY-RUN] " + s.CommandLine(),
-				Done:  true,
-			})
-		}
-		_ = m.progress.Bar.SetPercent(1.0)
 		m.modal = ModalProgress
 		return m, nil
 	}
@@ -1065,14 +1104,19 @@ func (m Model) launchNonInteractive(specs []backend.CommandSpec, targets []strin
 	m.pendingSpecs = specs
 	m.pendingTarget = targets
 
-	ch := make(chan tea.Msg, 128)
+	totalPkgs := len(m.confirm.DryRun.Items)
+	if totalPkgs == 0 {
+		totalPkgs = len(targets)
+	}
+
+	ch := make(chan tea.Msg, 256)
 	m.progressCh = ch
 	m.progress = modals.ProgressState{
-		Running:     true,
-		Phase:       "Preparing transaction",
-		Spinner:     m.progress.Spinner,
-		Bar:         progress.New(progress.WithDefaultBlend()),
-		HistoryPath: m.progress.HistoryPath,
+		Running:       true,
+		Phase:         "Preparing transaction",
+		TotalPackages: totalPkgs,
+		Spinner:       m.progress.Spinner,
+		HistoryPath:   m.progress.HistoryPath,
 	}
 	m.modal = ModalProgress
 
@@ -1118,24 +1162,32 @@ func (m *Model) applyProgressEvent(ev runner.ProgressEvent) {
 		if ev.Phase != "" {
 			m.progress.Phase = ev.Phase
 		}
-	case runner.EventPkgProgress:
-		label := ev.Line
-		if ev.PkgName != "" {
-			label = fmt.Sprintf("(%d/%d) %s %s", ev.Current, ev.Total, ev.PkgAction, ev.PkgName)
-		}
-		for i := range m.progress.Milestones {
-			m.progress.Milestones[i].Done = true
-		}
-		m.progress.Milestones = append(m.progress.Milestones, modals.ProgressMilestone{
-			Label: label,
-			Done:  false,
-		})
+	case runner.EventPackageTotal:
 		if ev.Total > 0 {
-			pct := float64(ev.Current) / float64(ev.Total)
-			if pct > 0.98 {
-				pct = 0.98
-			}
-			_ = m.progress.Bar.SetPercent(pct)
+			m.progress.TotalPackages = ev.Total
+		}
+	case runner.EventDownload:
+		m.progress.Downloaded++
+		if m.progress.TotalPackages > 0 && m.progress.Downloaded > m.progress.TotalPackages {
+			m.progress.Downloaded = m.progress.TotalPackages
+		}
+	case runner.EventPkgProgress:
+		if ev.Total > 0 {
+			m.progress.TotalPackages = ev.Total
+		}
+		if ev.Current > 0 {
+			m.progress.Processed = ev.Current
+		} else {
+			m.progress.Processed++
+		}
+		if ev.PkgAction != "" && ev.PkgName != "" {
+			m.progress.Phase = ev.PkgAction + " " + ev.PkgName
+		}
+	case runner.EventHookProgress:
+		m.progress.HookCurrent = ev.Current
+		m.progress.HookTotal = ev.Total
+		if ev.Phase != "" {
+			m.progress.Phase = ev.Phase
 		}
 	}
 }
@@ -1208,8 +1260,9 @@ func (m *Model) applySnapshot(avail, inst []backend.Package, updates []backend.U
 	m.available = avail
 	m.installed = inst
 	m.updates = updates
-	m.availIdx = search.NewIndex(avail)
-	m.instIdx = search.NewIndex(inst)
+	m.applyPreferredRepoPriority()
+	m.availIdx = search.NewIndex(m.available)
+	m.instIdx = search.NewIndex(m.installed)
 	m.availMatches = m.availIdx.Search(context.Background(), m.installInput.Value(), m.syncInstallOpts())
 	m.instMatches = m.filterRemoveMatches(context.Background(), m.removeInput.Value())
 }

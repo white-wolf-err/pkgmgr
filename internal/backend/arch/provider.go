@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/white-wolf-err/pkgmgr/internal/backend"
@@ -269,7 +270,11 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 		out, _, code, _ := p.runCmd(ctx, env, "checkupdates", "--nocolor")
 		switch code {
 		case 0:
-			return parseUpdatesOutput(out, repoByPkg), nil
+			updates := parseUpdatesOutput(out, repoByPkg)
+			sort.Slice(updates, func(i, j int) bool {
+				return strings.ToLower(updates[i].Key.Name) < strings.ToLower(updates[j].Key.Name)
+			})
+			return updates, nil
 		case 2:
 			return nil, nil
 		}
@@ -283,7 +288,11 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 	if err != nil && code != 0 {
 		return nil, fmt.Errorf("pacman -Qu failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
-	return parseUpdatesOutput(out, repoByPkg), nil
+	updates := parseUpdatesOutput(out, repoByPkg)
+	sort.Slice(updates, func(i, j int) bool {
+		return strings.ToLower(updates[i].Key.Name) < strings.ToLower(updates[j].Key.Name)
+	})
+	return updates, nil
 }
 
 // Inspect loads detailed metadata for a package via `pacman -Si` / `-Qi`.
@@ -416,7 +425,7 @@ func (p *Provider) BuildTx(actions []backend.TxAction, interactive bool, explici
 	if len(removeTargets) > 0 {
 		args := p.confArgs(removeFlag)
 		if !interactive {
-			args = append(args, "--noconfirm")
+			args = append(args, "--noconfirm", "--noprogressbar")
 		}
 		args = append(args, removeTargets...)
 		cmds = append(cmds, backend.CommandSpec{
@@ -433,7 +442,7 @@ func (p *Provider) BuildTx(actions []backend.TxAction, interactive bool, explici
 	if hasSysUpgrade || len(upgradeTargets) > 0 {
 		args := p.confArgs("-Syu", "--needed")
 		if !interactive {
-			args = append(args, "--noconfirm")
+			args = append(args, "--noconfirm", "--noprogressbar")
 		}
 		args = append(args, installTargets...)
 		cmds = append(cmds, backend.CommandSpec{
@@ -450,7 +459,7 @@ func (p *Provider) BuildTx(actions []backend.TxAction, interactive bool, explici
 	if len(installTargets) > 0 {
 		args := p.confArgs("-S", "--needed")
 		if !interactive {
-			args = append(args, "--noconfirm")
+			args = append(args, "--noconfirm", "--noprogressbar")
 		}
 		args = append(args, installTargets...)
 		cmds = append(cmds, backend.CommandSpec{
@@ -468,7 +477,7 @@ func (p *Provider) BuildTx(actions []backend.TxAction, interactive bool, explici
 func (p *Provider) BuildSystemUpgrade(interactive bool) ([]backend.CommandSpec, error) {
 	args := p.confArgs("-Syu")
 	if !interactive {
-		args = append(args, "--noconfirm")
+		args = append(args, "--noconfirm", "--noprogressbar")
 	}
 	return []backend.CommandSpec{{
 		Name:        "pacman",
@@ -486,7 +495,7 @@ func (p *Provider) BuildCleanupOrphans(pkgs []string, interactive bool) ([]backe
 	}
 	args := p.confArgs("-Rns")
 	if !interactive {
-		args = append(args, "--noconfirm")
+		args = append(args, "--noconfirm", "--noprogressbar")
 	}
 	args = append(args, pkgs...)
 	return []backend.CommandSpec{{

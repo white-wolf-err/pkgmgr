@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/white-wolf-err/pkgmgr/internal/config"
 	"github.com/white-wolf-err/pkgmgr/internal/history"
 	"github.com/white-wolf-err/pkgmgr/internal/ui/components"
+	"github.com/white-wolf-err/pkgmgr/internal/ui/theme"
 )
 
 type fakeBackend struct {
@@ -46,7 +48,7 @@ func (f *fakeBackend) Inspect(_ context.Context, key backend.PkgKey) (backend.Pa
 		Version:      "1.2.3-1",
 		Description:  "Mocked package details for " + key.Name,
 		URL:          "https://example.org/" + key.Name,
-		DependsOn:    []string{"glibc"},
+		DependsOn:    []string{"alsa-lib", "cairo", "gcc-libs", "gdk-pixbuf2", "glib2", "glibc", "gtk3", "webkit2gtk-4.1"},
 		DetailLoaded: true,
 	}, nil
 }
@@ -69,24 +71,24 @@ func (f *fakeBackend) BuildTx(actions []backend.TxAction, interactive bool, expl
 	var targets []string
 	for _, a := range actions {
 		if a.Op == backend.OpSystemUpgrade {
-			return []backend.CommandSpec{{Name: "pacman", Args: []string{"-Syu", "--noconfirm"}}}, nil
+			return []backend.CommandSpec{{Name: "pacman", Args: []string{"-Syu", "--noconfirm", "--noprogressbar"}}}, nil
 		}
 		targets = append(targets, a.Pkg.Key.Target(explicitPrefix))
 	}
 	args := []string{"-S", "--needed"}
 	if !interactive {
-		args = append(args, "--noconfirm")
+		args = append(args, "--noconfirm", "--noprogressbar")
 	}
 	args = append(args, targets...)
 	return []backend.CommandSpec{{Name: "pacman", Args: args}}, nil
 }
 
-func (f *fakeBackend) BuildSystemUpgrade(interactive bool) ([]backend.CommandSpec, error) {
-	return []backend.CommandSpec{{Name: "pacman", Args: []string{"-Syu", "--noconfirm"}}}, nil
+func (f *fakeBackend) BuildSystemUpgrade(bool) ([]backend.CommandSpec, error) {
+	return []backend.CommandSpec{{Name: "pacman", Args: []string{"-Syu", "--noconfirm", "--noprogressbar"}}}, nil
 }
 
 func (f *fakeBackend) BuildCleanupOrphans(pkgs []string, _ bool) ([]backend.CommandSpec, error) {
-	return []backend.CommandSpec{{Name: "pacman", Args: append([]string{"-Rns", "--noconfirm"}, pkgs...)}}, nil
+	return []backend.CommandSpec{{Name: "pacman", Args: append([]string{"-Rns", "--noconfirm", "--noprogressbar"}, pkgs...)}}, nil
 }
 
 func (f *fakeBackend) BuildCleanupCache(bool) ([]backend.CommandSpec, error) {
@@ -122,10 +124,10 @@ func newTestModel(t *testing.T, dryRun bool) Model {
 	t.Helper()
 	fb := &fakeBackend{
 		available: []backend.Package{
-			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "firefox"}, Version: "161.0.1-1", RepoPriority: 0, Installed: true, InstalledVersion: "161.0.1-1"},
-			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "firefox"}, Version: "158.0.1-1", RepoPriority: 2},
-			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "jq"}, Version: "1.7.1-2", RepoPriority: 2, Description: "CLI JSON processor"},
-			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "neovim"}, Version: "0.11.0-1", RepoPriority: 2},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "firefox"}, Version: "161.0.1-1", RepoPriority: 1, Installed: true, InstalledVersion: "161.0.1-1"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "firefox"}, Version: "158.0.1-1", RepoPriority: 3},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "jq"}, Version: "1.7.1-2", RepoPriority: 3, Description: "CLI JSON processor"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "neovim"}, Version: "0.11.0-1", RepoPriority: 3},
 		},
 		installed: []backend.Package{
 			{Key: backend.PkgKey{Backend: "pacman", Repo: "core", Scope: "system", Name: "pacman"}, Version: "7.1.0-1", Installed: true, Protected: true, ProtectReason: "HoldPkg", Reason: backend.ReasonExplicit},
@@ -176,30 +178,39 @@ func TestTUIQuitAndResponsiveLayouts(t *testing.T) {
 		tm := teatest.NewTestModel(t, m, teatest.WithInitialTermSize(sz[0], sz[1]))
 		waitOutputContains(t, tm, "1 Install")
 		waitOutputContains(t, tm, "neovim")
+		// Esc at root must NOT quit; only 'q' quits.
+		tm.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
 		tm.Type("q")
 		tm.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 	}
 }
 
-func TestVimNavigationMultiSelectAndDryRun(t *testing.T) {
+func TestVimNavigationTabCycleUnselectAndDryRun(t *testing.T) {
 	m := newTestModel(t, true)
 	tm := teatest.NewTestModel(t, m, teatest.WithInitialTermSize(120, 36))
 
 	waitOutputContains(t, tm, "neovim")
 
-	// Move down with Vim 'j' and select with space, then search with '/'.
-	tm.Type("j")
+	// Space selects current item; x unselects all.
 	tm.Send(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
+	waitOutputContains(t, tm, "+1 install")
+	tm.Type("x")
+	waitOutputContains(t, tm, "Unselected 1")
+
+	// Search with '/' (beam cursor), type 'jq', Esc exits search, Space selects.
 	tm.Type("/")
 	tm.Type("jq")
 	waitOutputContains(t, tm, "Mocked package details for jq")
-
 	tm.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
 	tm.Send(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
 
-	// Switch to Updates tab via '3', queue system update via 'U', confirm with Enter.
-	tm.Type("3")
+	// Tab cycles Install -> Remove -> Updates.
+	tm.Send(tea.KeyPressMsg{Code: tea.KeyTab})
+	waitOutputContains(t, tm, "ripgrep")
+	tm.Send(tea.KeyPressMsg{Code: tea.KeyTab})
 	waitOutputContains(t, tm, "chromium")
+
+	// System Update 'U' -> Enter executes dry-run cleanly.
 	tm.Type("U")
 	waitOutputContains(t, tm, "Confirm Transaction")
 	tm.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -210,34 +221,39 @@ func TestVimNavigationMultiSelectAndDryRun(t *testing.T) {
 	tm.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 }
 
-func TestReposReorderAndSettingsOverlays(t *testing.T) {
+func TestPreferredRepoSettingAndDetailHangingIndent(t *testing.T) {
+	th := theme.New(config.ThemeTerminal, config.IconUnicode, true)
+	card := components.RenderDetailCard(th, &backend.Package{
+		Key:       backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "buzz"},
+		Version:   "0.5.30-1",
+		DependsOn: []string{"alsa-lib", "cairo", "gcc-libs", "gdk-pixbuf2", "glib2", "glibc", "gtk3", "webkit2gtk-4.1"},
+	}, false, 60, 24)
+	for _, line := range strings.Split(card, "\n") {
+		if strings.Contains(line, "webkit2gtk-4.1") && !strings.HasPrefix(line, "              ") {
+			t.Fatalf("wrapped Depends On line missing 14-space hanging indent: %q", line)
+		}
+	}
+
 	m := newTestModel(t, true)
 	tm := teatest.NewTestModel(t, m, teatest.WithInitialTermSize(120, 36))
-
 	waitOutputContains(t, tm, "1 Install")
 
-	// Open Settings via 's', toggle Execution Mode, close with Esc.
+	// Open Settings, navigate to row 4 (Preferred Repo), cycle to 'extra' via 'l'.
 	tm.Type("s")
-	waitOutputContains(t, tm, "Settings")
-	tm.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
-	tm.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
-
-	// Jump to Repos tab via '4', reorder with J, preview diff with Enter.
-	tm.Type("4")
-	waitOutputContains(t, tm, "[omarchy]")
-	tm.Type("J")
-	tm.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
-	waitOutputContains(t, tm, "Apply Repository Priority Order")
-	tm.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
-
-	// Open Help with '?' and verify Vim shortcut table renders.
-	tm.Type("?")
-	waitOutputContains(t, tm, "Keyboard Shortcuts")
+	waitOutputContains(t, tm, "Preferred Repo")
+	tm.Type("jjjj")
+	tm.Type("l") // auto -> omarchy
+	tm.Type("l") // omarchy -> core
+	tm.Type("l") // core -> extra
 	tm.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
 
 	tm.Type("q")
 	finalModel := tm.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(Model)
-	if finalModel.cfg.General.ExecutionMode != config.ExecInteractive {
-		t.Fatalf("expected execution mode toggled to interactive, got %q", finalModel.cfg.General.ExecutionMode)
+	if finalModel.cfg.Priorities.PreferredRepo != "extra" {
+		t.Fatalf("expected preferred_repo 'extra', got %q", finalModel.cfg.Priorities.PreferredRepo)
+	}
+	// First firefox entry in sorted list should now be extra/firefox!
+	if finalModel.available[finalModel.availMatches[0].Index].Key.Repo != "extra" {
+		t.Fatalf("expected extra/firefox sorted first, got %s", finalModel.available[finalModel.availMatches[0].Index].Key.String())
 	}
 }
