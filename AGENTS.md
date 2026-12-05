@@ -4,12 +4,14 @@ This file documents the architecture, invariants, testing workflow, and extensio
 
 ---
 
-## 1. Current Scope vs. Planned Scope
+## 1. Current Scope vs. Non-Scope
 
-- **Implemented in Phase 1**:
-  - Core cross-distro interfaces (`internal/backend`), XDG TOML config (`internal/config`), atomic GOB cache (`internal/cache`), history/backups (`internal/history`), sharded `fzf/src/algo` search (`internal/search`), dual execution engine (`internal/runner`), Arch/Pacman backend (`internal/backend/arch`), and Bubble Tea v2 4-tab TUI (`internal/app`, `internal/ui`).
-- **Planned for Phase 2** (not yet implemented; add behind `internal/backend/<name>`):
-  - `aur` (`paru`/`yay` + `packages-meta-ext-v1.json.gz`), `flatpak`, `apt` (Debian/Ubuntu/Mint), `dnf` (Fedora/RHEL), `zypper` (openSUSE), `snap` (Ubuntu), and `apk` (Alpine).
+- **Implemented Core & Backends**:
+  - Cross-distro interfaces & multiplexer (`internal/backend`: `MultiProvider`, `MultiRepoManager`), XDG TOML config (`internal/config`), distro-keyed atomic GOB cache (`internal/cache`), JSONL/text audit history + backups + crash recovery (`internal/history`), sharded `fzf/src/algo` search with primary-repo tiering (`internal/search`), dual non-interactive/PTY execution engine with `sudo`/`doas` support (`internal/runner`), and Bubble Tea v2 4-tab TUI (`internal/app`, `internal/ui`).
+  - **Arch/Pacman & AUR**: `internal/backend/arch` (with `pacman.conf` section reorderer) and `internal/backend/aur` (`paru`/`yay` + `packages-meta-ext-v1.json.gz` ETag cache + AUR RPC v5).
+  - **Universal Layers**: `internal/backend/flatpak` (user & system scopes, `--prio=` reordering) and `internal/backend/snap`.
+  - **Additional Distros**: `internal/backend/apt` (Debian/Ubuntu/Mint + `99-<app>.pref`), `internal/backend/dnf` (Fedora/RHEL DNF4 & DNF5 `repos.override.d`), `internal/backend/zypper` (openSUSE XML + `mr -p`), and `internal/backend/apk` (Alpine + `/etc/apk/repositories`).
+- **Explicit Non-Scope**:
   - Do **not** add Void (`xbps`), other non-systemd distros beyond Alpine, or atomic OS layers (`rpm-ostree`, `nix`).
 
 ---
@@ -42,13 +44,22 @@ internal/
     types.go          PkgKey, Package, RepoInfo, TxPlan, PackageProvider, RepoManager
     detect.go         /etc/os-release + available binary probing
     lock.go           System lockfile & /proc PID inspection
+    helpers.go        Shared locale-safe runner, unit parsers, atomic config writer
+    registry.go       MultiProvider & MultiRepoManager cross-backend orchestrator
     arch/             Arch/Pacman backend + pacman.conf section reorderer
-  runner/             Non-interactive streamed runner + tea.ExecProcess PTY + sudo helper
+    aur/              AUR helper backend (yay/paru) + ETag gzip meta + RPC v5
+    flatpak/          Flatpak remotes/apps/updates + remote priority manager
+    apt/              Debian/Ubuntu APT/dpkg backend + preferences.d pin manager
+    dnf/              Fedora/RHEL DNF4/DNF5/RPM backend + repo/override priority manager
+    zypper/           openSUSE Zypper XML/RPM backend + mr priority manager
+    snap/             Ubuntu Snapd backend
+    apk/              Alpine APK backend + /etc/apk/repositories reorderer
+  runner/             Non-interactive streamed runner + tea.ExecProcess/cvt PTY + sudo/doas helper
   ui/
     theme/            ANSI-16 terminal-adaptive styles + dark/light + Nerd/Unicode/ASCII
     components/       Reusable widgets (tabbar, pkglist, detailcard, queuebar)
     views/            4 core tabs (install, remove, updates, repos)
-    modals/           Overlays (confirm, progress, repodiff, settings, cleanup, sudoprompt, help)
+    modals/           Overlays (confirm, progress, pty, repodiff, settings, cleanup, sudoprompt, history, help)
   app/                Root Bubble Tea v2 model, Vim key router, async Update loop, 4 layout variants (`layout_variants.go`)
 ```
 
@@ -96,9 +107,13 @@ go test -race ./...
 # Verify static binary linkage (must report "not a dynamic executable" or static)
 ldd ./bin/pkgmgr
 
-# Run isolated rootless Podman Arch Linux integration tests
+# Run isolated rootless Podman multi-distro integration tests (Arch/AUR, Alpine, Debian, Fedora, openSUSE)
 ./scripts/test-podman.sh
+
+# Run isolated non-root Distrobox E2E tests (Alpine, Debian)
+./scripts/test-distrobox.sh
 
 # Safe host read-only verification (never modifies host state)
 ./bin/pkgmgr --dry-run
+PKGMGR_ALLOW_LIVE_HOST_READONLY=1 go test -count=1 -tags integration -v ./internal/backend/aur ./internal/backend/flatpak
 ```

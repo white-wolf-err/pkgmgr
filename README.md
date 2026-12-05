@@ -1,122 +1,85 @@
-# `pkgmgr` *(working placeholder name)*
+# `pkgmgr` — Fast Cross-Distro Terminal Package Manager
 
-A fast, clutter-free, Vim-first terminal UI (TUI) for managing system packages, updates, and repository priorities across Linux distributions—built in Go with [Bubble Tea v2](https://charm.land/bubbletea/v2) as a single static binary (`CGO_ENABLED=0`) with zero external runtime dependencies.
+> **Working placeholder name**: The binary and module currently use **`pkgmgr`**; see [`AGENTS.md`](AGENTS.md#2-placeholder-naming--rename-guide) for the 5-step rename checklist once finalized.
 
-> **Status**: **Phase 1** delivers the core cross-distro architecture, complete **Arch / Pacman** support (`pacman`, `pacman-conf`, optional `expac` / `checkupdates` fast paths), multi-select queue, System Update (`U` / `--update`), non-interactive clean progress output, optional interactive PTY fallback, and safe `/etc/pacman.conf` priority reordering.
-> **Phase 2** will plug into the same backend interfaces to add AUR (`paru`/`yay`), Flatpak, APT (Debian/Ubuntu), DNF (Fedora/RHEL), Zypper (openSUSE), Snap (Ubuntu), and APK (Alpine).
+`pkgmgr` is a single static Go binary built with [Bubble Tea v2](https://charm.land/bubbletea/v2) and [Lip Gloss v2](https://charm.land/lipgloss/v2), designed to provide a fast, terminal-adaptive, Vim-first interface across native Linux package managers, AUR helpers, Flatpak remotes, and Snap.
 
----
+## Supported Ecosystems
 
-## Features
+- **Arch / Omarchy / CachyOS / EndeavourOS / Manjaro**: `pacman` + AUR (`yay` / `paru` + cached AUR metadata + AUR RPC v5 inspect) + `/etc/pacman.conf` repository priority reordering
+- **Debian / Ubuntu / Mint**: `apt` + `dpkg-query` + `apt-mark` + `/etc/apt/preferences.d/99-pkgmgr.pref` `Pin-Priority` management
+- **Fedora / RHEL**: `dnf` & `dnf5` + `rpm` + `/etc/yum.repos.d/*.repo` / DNF5 `/etc/dnf/repos.override.d/` priority overrides
+- **openSUSE**: `zypper` XML search/updates + `rpm` + `zypper mr -p` priority reordering
+- **Alpine Linux**: `apk` + `/etc/apk/repositories` ordering
+- **Universal Layers**: `flatpak` (user & system remotes + remote priority) and `snap`
 
-- **4 Clean Tabs**: `1 Install` · `2 Remove` · `3 Updates` · `4 Repos`
-- **4 Live-Switchable UI Variations (`[v]` or `--variant`)**: `modern` (titled split panels), `minimal` (borderless editorial hairlines), `workbench` (3-pane cockpit with source counts & live basket), and `compact` (full-width table with inline descriptions)
-- **Vim-First Ergonomics**: Dual-mode navigation (`j`/`k`, `g`/`G`, `Ctrl-d`/`Ctrl-u`, `h`/`l`, `H`/`L`, `/`, `Esc`) + standard arrow keys
-- **Follows Your Terminal Theme**: Uses ANSI 16 semantic colors + `NoColor` backgrounds + live dark/light background detection (`NO_COLOR` supported)
-- **Non-Interactive by Default**: Runs `--noconfirm` inside a structured in-TUI progress screen (phase bar, package checklist, collapsible raw log `[l]`, and `[r] Retry Interactively` on conflicts)
-- **Optional Interactive PTY Mode**: Toggle per-transaction (`[i]`) or globally in Settings (`s`) for full terminal control via `tea.ExecProcess`
-- **Configured Repos Only**: Never installs third-party repos or missing helper packages; discovers only existing repos and lets you reorder priorities safely with unified diff previews, atomic backups, and one-key rollback
-- **Full System Update**: Press `U` (or run `pkgmgr --update`) to review outdated packages and apply an atomic full system upgrade (`pacman -Syu`)
-- **Safety Guards**: Active `db.lck` PID inspection, `HoldPkg` + running kernel protection, dry-run dependency cascades (`pacman -Rs --print-format`), and partial-upgrade prevention (`pacman -Sy <pkg>` is never executed)
+## Key Features
 
----
+- **4 Focused Screens (`1`–`4` / `Tab`)**:
+  - `1 Install` — Instant sharded parallel `fzf` fuzzy search across 145k+ packages, primary repo tiering, filter chips (`All`, `Installed`, `Updates`, `Not Installed`, per-repo, `aur`, `flathub`), live `●` / `↑` status column, multi-select queue, and full `Package Info` card.
+  - `2 Remove` — Scope filters (`All`, `Explicit`, `Deps`, `Foreign`, `Orphans`), configurable flags (`-Rs` / `-Rns` / `-R`), orphan cleanup, and `CONFIRM` safety lock for protected system/kernel packages.
+  - `3 Updates` — Split pending updates view showing `Current -> New`, sizes, one-key `U` full multi-backend system update, and `a` select-all.
+  - `4 Repos` — Reorder repository/remote priorities (`K`/`J`), inspect unified diffs (`Enter`), validate natively (`pacman-conf`, etc.), save automatic backups, and roll back in one keypress (`b`).
+- **4 Switchable Layout Variations (`v`)**: `modern` (rounded panels + responsive side/stacked tiling), `minimal` (borderless hairline rules), `workbench` (3-column source/count cockpit), and `compact` (dense full-width list).
+- **Dual Execution Modes**: Clean non-interactive progress streaming by default, or press `i` at confirmation to run in an embedded interactive PTY (`cvt`) — plus automatic `sudo` / `doas` prompt fallback when needed.
+- **Audit Logs & Crash Recovery (`o`)**: Append-only JSONL (`history.log`), readable text log (`operations.log`), signal tracking (`SIGTERM`/`SIGHUP`/`SIGQUIT`/`SIGINT`), stale PID reconciliation, and in-TUI history viewer with `All | Transactions | Issues` filters.
 
-## Install
-
-### Option 1: Prebuilt Static Binary (GitHub Releases)
-
-```bash
-curl -fsSL https://github.com/white-wolf-err/pkgmgr/releases/latest/download/pkgmgr-linux-amd64 \
-  -o ~/.local/bin/pkgmgr
-chmod +x ~/.local/bin/pkgmgr
-```
-
-### Option 2: Build From Source (`./scripts/build.sh`)
+## Build & Run
 
 ```bash
-git clone https://github.com/white-wolf-err/pkgmgr.git
-cd pkgmgr
-./scripts/build.sh --test --install
+# Build static binary (CGO_ENABLED=0) to ./bin/pkgmgr
+./scripts/build.sh
+
+# Read-only safe host inspection (makes no system modifications)
+./bin/pkgmgr --dry-run
+
+# Useful flags
+./bin/pkgmgr --tab updates --variant workbench
+./bin/pkgmgr --update        # Start on Updates ready to confirm
+./bin/pkgmgr --sync          # Bypass cached snapshot and force live sync
+./bin/pkgmgr --interactive   # Default to embedded interactive PTY execution
 ```
 
-Requirements for manual builds: Go `>= 1.25` (`go mod download` pulls all Go dependencies automatically).
-
----
-
-## Usage & CLI Flags
-
-```text
-pkgmgr [flags]
-
-  --tab <install|remove|updates|repos>   Initial active tab (default: install)
-  --variant <modern|minimal|workbench|compact>  UI layout variation
-  --update                               Open directly in Updates tab ready for system update
-  --interactive                          Default to Interactive PTY mode for this session
-  --dry-run                              Preview transactions without modifying the system
-  --sync                                 Refresh package catalog on startup
-  --config <path>                        Custom config TOML path
-  --allow-root                           Allow running directly as UID 0 (containers/CI)
-  --version                              Print version and exit
-```
-
----
-
-## Keybindings (Vim-First)
-
-### Navigation Mode (default on `Remove`, `Updates`, `Repos`; `Esc` enters from `Install` search)
+## Essential Shortcuts
 
 | Key | Action |
-| --- | --- |
-| `j` / `k` or `↓` / `↑` | Move cursor down / up |
-| `g` / `G` | Jump to first / last row |
-| `Ctrl-d` / `Ctrl-u` | Half-page down / up |
-| `h` / `l` or `←` / `→` | Switch filter chip / scroll preview |
-| `Tab` / `Shift-Tab`, `1`–`4`, `H` / `L`, `gt` / `gT` | Switch tabs (`Install`, `Remove`, `Updates`, `Repos`) |
-| `/` or `i` | Focus search filter (beam cursor; `Esc` returns to Normal) |
-| `Space` | Select / toggle item in Transaction Queue |
-| `x` or `u` | Unselect all queued items |
-| `a` | Select / clear all updates |
-| `U` | Queue full System Update (`-Syu`) |
-| `J` / `K` | Move repo priority up / down (`Repos` tab) |
-| `Enter` | Review & confirm queue (or diff & apply on `Repos`) |
-| `Ctrl-/` or `p` | Toggle detail preview pane |
-| `Ctrl-r` or `R` | Refresh catalog & update check |
-| `c` | Cleanup overlay (orphans / cache) |
-| `b` | Rollback repo backup (`Repos` tab) |
-| `v` | Cycle UI layout variation (`modern`, `minimal`, `workbench`, `compact`) |
-| `s` | Open Settings overlay (Execution Mode, Preferred Repo, Layout, Theme, Icons) |
-| `?` | Toggle Help overlay |
-| `Esc` | Exit search / reset filter / close overlay (never quits app) |
-| `q` / `Ctrl-c` | Quit application |
+|---|---|
+| `j` / `k` / `↑` / `↓`, `gg` / `G`, `Ctrl-d` / `Ctrl-u` | Navigate lists & jump |
+| `/` or `i` | Enter incremental fuzzy search (`Esc`/`Enter` locks, `Esc` again clears) |
+| `h` / `l` / `←` / `→` | Cycle filter chips |
+| `1`–`4`, `Tab` / `Shift-Tab` | Switch screens (`Install`, `Remove`, `Updates`, `Repos`) |
+| `Space` / `x` / `a` / `U` | Toggle queue, clear queue, toggle all updates, queue full update |
+| `J` / `K` | Scroll `Package Info` (or reorder repos on tab `4`) |
+| `Enter` | Review dry-run transaction / preview repo diff |
+| `v` / `p` / `s` | Cycle UI layout, toggle preview pane, open Settings |
+| `o` / `c` / `b` / `?` | Open History Log, Cleanup, Repo Backups, Help |
+| `Esc` / `q` | Close overlay/filter (`Esc` never exits TUI) / Quit app (`q`) |
 
----
+## XDG Files
 
-## Configuration & State (XDG Paths)
+| Path | Purpose |
+|---|---|
+| `$XDG_CONFIG_HOME/pkgmgr/config.toml` | Execution mode, remove flags, AUR helper, layout variant, theme/icons, preferred repo |
+| `$XDG_CACHE_HOME/pkgmgr/catalog-<distro>.gob` | Distro-isolated atomic GOB catalog snapshot (avoids cross-distro poisoning in Distrobox) |
+| `$XDG_STATE_HOME/pkgmgr/history.log` | Structured JSONL audit history |
+| `$XDG_STATE_HOME/pkgmgr/operations.log` | Human-readable transaction & signal log |
+| `$XDG_STATE_HOME/pkgmgr/backups/` | Timestamped repo config backups + manifests for rollback |
 
-- Config: `~/.config/pkgmgr/config.toml`
-- Cache: `~/.cache/pkgmgr/` (atomic GOB catalog cache + `checkup-db` temp sync)
-- History & Backups: `~/.local/state/pkgmgr/history.log` and `~/.local/state/pkgmgr/backups/`
+## Testing & Verification
 
-Example `config.toml`:
+```bash
+# Full Go unit & bubbletea/teatest suite with race detector
+go test -race ./...
 
-```toml
-[general]
-execution_mode = "non_interactive" # non_interactive | interactive
-remove_flags = "-Rs"               # -Rs | -Rns | -R
-ui_variant = "modern"              # modern | minimal | workbench | compact
-icon_mode = "auto"                 # auto | nerd | unicode | ascii
-theme_mode = "terminal"            # terminal | high_contrast | mono
-cache_ttl_seconds = 86400
-protected_packages = ["base", "base-devel", "pacman", "glibc", "systemd", "filesystem", "bash", "sudo"]
+# Ephemeral rootless Podman live integration + PTY smoke tests
+# across Arch (+AUR), Alpine, Debian, Fedora (DNF5), and openSUSE Tumbleweed
+./scripts/test-podman.sh
 
-[priorities]
-pacman_repo_order = []
-preferred_repo = "auto"
-explicit_repo_prefix = true
+# Ephemeral non-root Distrobox end-to-end TUI tests (Alpine & Debian)
+./scripts/test-distrobox.sh
+
+# Optional read-only host live verification (Arch/AUR + Flatpak)
+PKGMGR_ALLOW_LIVE_HOST_READONLY=1 go test -count=1 -tags integration -v ./internal/backend/aur ./internal/backend/flatpak
 ```
 
----
-
-## Architecture & Development
-
-See [AGENTS.md](AGENTS.md) for package boundaries, backend extension guides, and Podman integration tests (`./scripts/test-podman.sh`).
+More architectural and backend notes live in [`docs/architecture.md`](docs/architecture.md) and [`docs/backends.md`](docs/backends.md).
