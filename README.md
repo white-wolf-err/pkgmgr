@@ -10,6 +10,7 @@ A fast, clutter-free, Vim-first terminal UI (TUI) for managing system packages, 
 ## Features
 
 - **4 Clean Tabs**: `1 Install` · `2 Remove` · `3 Updates` · `4 Repos`
+- **4 Live-Switchable UI Variations (`[v]` or `--variant`)**: `modern` (titled split panels), `minimal` (borderless editorial hairlines), `workbench` (3-pane cockpit with source counts & live basket), and `compact` (full-width table with inline descriptions)
 - **Vim-First Ergonomics**: Dual-mode navigation (`j`/`k`, `g`/`G`, `Ctrl-d`/`Ctrl-u`, `h`/`l`, `H`/`L`, `/`, `Esc`) + standard arrow keys
 - **Follows Your Terminal Theme**: Uses ANSI 16 semantic colors + `NoColor` backgrounds + live dark/light background detection (`NO_COLOR` supported)
 - **Non-Interactive by Default**: Runs `--noconfirm` inside a structured in-TUI progress screen (phase bar, package checklist, collapsible raw log `[l]`, and `[r] Retry Interactively` on conflicts)
@@ -48,6 +49,7 @@ Requirements for manual builds: Go `>= 1.25` (`go mod download` pulls all Go dep
 pkgmgr [flags]
 
   --tab <install|remove|updates|repos>   Initial active tab (default: install)
+  --variant <modern|minimal|workbench|compact>  UI layout variation
   --update                               Open directly in Updates tab ready for system update
   --interactive                          Default to Interactive PTY mode for this session
   --dry-run                              Preview transactions without modifying the system
@@ -81,7 +83,8 @@ pkgmgr [flags]
 | `Ctrl-r` or `R` | Refresh catalog & update check |
 | `c` | Cleanup overlay (orphans / cache) |
 | `b` | Rollback repo backup (`Repos` tab) |
-| `s` | Open Settings overlay (Execution Mode, Preferred Repo, Theme, Icons) |
+| `v` | Cycle UI layout variation (`modern`, `minimal`, `workbench`, `compact`) |
+| `s` | Open Settings overlay (Execution Mode, Preferred Repo, Layout, Theme, Icons) |
 | `?` | Toggle Help overlay |
 | `Esc` | Exit search / reset filter / close overlay (never quits app) |
 | `q` / `Ctrl-c` | Quit application |
@@ -100,6 +103,7 @@ Example `config.toml`:
 [general]
 execution_mode = "non_interactive" # non_interactive | interactive
 remove_flags = "-Rs"               # -Rs | -Rns | -R
+ui_variant = "modern"              # modern | minimal | workbench | compact
 icon_mode = "auto"                 # auto | nerd | unicode | ascii
 theme_mode = "terminal"            # terminal | high_contrast | mono
 cache_ttl_seconds = 86400

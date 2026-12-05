@@ -11,13 +11,13 @@ import (
 
 // RenderReposBar renders status and priority-reorder controls for the Repos tab.
 func RenderReposBar(th theme.Theme, dirty bool, backupCount int) string {
-	base := th.Muted.Render("Configured system repositories (#1 wins when multiple repos ship the same package)")
+	base := th.Subtitle.Render("Configured system repositories (#1 wins when multiple repos ship the same package)")
 	if dirty {
 		return th.BadgeWarn.Render("* Priority order modified — Enter to preview diff & apply") +
-			"  " + th.Muted.Render("[r] reset")
+			"  " + th.Keycap.Render("[r]") + " " + th.Muted.Render("reset")
 	}
 	if backupCount > 0 {
-		return base + "  " + th.KeyName.Render("b") + th.Muted.Render(fmt.Sprintf(" backups (%d)", backupCount))
+		return base + "  " + th.Keycap.Render("[b]") + " " + th.Subtitle.Render(fmt.Sprintf("backups (%d)", backupCount))
 	}
 	return base
 }
@@ -36,7 +36,7 @@ func RenderReposList(
 	}
 
 	off, end, cur := components.ClampWindow(len(repos), cursor, offset, height)
-	innerW := max(24, width)
+	innerW := max(24, width-2)
 
 	prioW := 4
 	nameW := 16
@@ -50,7 +50,7 @@ func RenderReposList(
 
 		cursorGlyph := " "
 		if isCursor {
-			cursorGlyph = th.Icons.Cursor
+			cursorGlyph = th.RowRail.Render(th.Icons.Rail)
 		}
 
 		prioStr := components.PadRight(fmt.Sprintf("#%d", rowIdx+1), prioW)
@@ -58,21 +58,21 @@ func RenderReposList(
 		countStr := components.PadRight(fmt.Sprintf("%d pkgs", repo.PackageCount), countW)
 		detailStr := components.PadRight(repo.Detail, detailW)
 
+		repoStyled := th.BadgeRepo.Render(nameStr)
 		if isCursor {
-			raw := fmt.Sprintf("%s %s %s %s %s", cursorGlyph, prioStr, nameStr, countStr, detailStr)
-			lines = append(lines, th.RowCursor.Render(components.PadRight(raw, innerW)))
-			continue
+			repoStyled = th.RowActiveName.Render(nameStr)
 		}
 
 		lines = append(lines, fmt.Sprintf("%s %s %s %s %s",
 			cursorGlyph,
 			th.BadgeInfo.Render(prioStr),
-			th.BadgeRepo.Render(nameStr),
-			th.RowDim.Render(countStr),
-			th.RowDim.Render(detailStr),
+			repoStyled,
+			th.Subtitle.Render(countStr),
+			th.Muted.Render(detailStr),
 		))
 	}
-	return strings.Join(lines, "\n"), off, cur
+	body := components.AttachScrollbar(th, strings.Join(lines, "\n"), len(repos), off, height, width)
+	return body, off, cur
 }
 
 // RenderRepoDetail renders details for the highlighted repository and priority tips.
@@ -89,10 +89,10 @@ func RenderRepoDetail(th theme.Theme, repo *backend.RepoInfo, rank int, total in
 	if repo.Detail != "" {
 		b.WriteString(fmt.Sprintf("%-14s %s\n", "Directives:", repo.Detail))
 	}
-	b.WriteString("\n" + th.Muted.Render("Priority Controls:\n"))
-	b.WriteString("  " + th.KeyName.Render("K / J") + "      Move repository higher / lower\n")
-	b.WriteString("  " + th.KeyName.Render("Enter") + "      Preview diff, validate & apply\n")
-	b.WriteString("  " + th.KeyName.Render("b") + "          View & restore config backups\n")
-	b.WriteString("  " + th.KeyName.Render("r") + "          Reset unsaved order changes\n")
+	b.WriteString("\n" + th.Subtitle.Render("Priority Controls:") + "\n")
+	b.WriteString("  " + th.Keycap.Render("[K / J]") + "    Move repository higher / lower\n")
+	b.WriteString("  " + th.Keycap.Render("[Enter]") + "    Preview diff, validate & apply\n")
+	b.WriteString("  " + th.Keycap.Render("[b]") + "        View & restore config backups\n")
+	b.WriteString("  " + th.Keycap.Render("[r]") + "        Reset unsaved order changes\n")
 	return b.String()
 }

@@ -1,13 +1,13 @@
 package app
 
 import (
-	"fmt"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
 	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/pkgmgr/internal/config"
 	"github.com/white-wolf-err/pkgmgr/internal/ui/components"
 	"github.com/white-wolf-err/pkgmgr/internal/ui/modals"
 	"github.com/white-wolf-err/pkgmgr/internal/ui/views"
@@ -19,40 +19,24 @@ func (m Model) View() tea.View {
 	h := max(14, m.height)
 
 	var content string
+	var cursor *tea.Cursor
 	if m.modal != ModalNone {
 		content = m.renderActiveModal(w, h)
 	} else {
-		content = m.renderMainLayout(w, h)
+		var headerLines int
+		content, headerLines = m.renderMainLayout(w, h)
+		if m.isSearchActive() {
+			cursor = m.searchBeamCursor(headerLines)
+		}
 	}
 
 	v := tea.NewView(content)
 	v.AltScreen = true
-	if m.modal == ModalNone && m.isSearchActive() {
-		v.Cursor = m.searchBeamCursor()
-	}
+	v.Cursor = cursor
 	return v
 }
 
-func (m Model) searchBeamCursor() *tea.Cursor {
-	var c *tea.Cursor
-	switch m.activeTab {
-	case components.TabInstall:
-		c = m.installInput.Cursor()
-	case components.TabRemove:
-		c = m.removeInput.Cursor()
-	}
-	if c == nil {
-		return nil
-	}
-	// Header occupies 2 rows (brand/status row + tabs row); "INSERT " is 7 columns.
-	c.Position.X += 7
-	c.Position.Y += 2
-	c.Shape = tea.CursorBar
-	c.Blink = true
-	return c
-}
-
-func (m Model) renderMainLayout(w, h int) string {
+func (m Model) renderMainLayout(w, h int) (string, int) {
 	totalShown := 0
 	switch m.activeTab {
 	case components.TabInstall:
@@ -67,6 +51,7 @@ func (m Model) renderMainLayout(w, h int) string {
 
 	header := components.RenderHeader(m.theme, w, components.HeaderState{
 		DistroLabel: m.caps.OS.PrettyName,
+		Variant:     m.cfg.General.UIVariant,
 		ActiveTab:   m.activeTab,
 		UpdateCount: len(m.updates),
 		Interactive: m.isInteractiveDefault(),
@@ -77,12 +62,15 @@ func (m Model) renderMainLayout(w, h int) string {
 		TotalShown:  totalShown,
 	})
 
+	// Workbench wide mode displays filter chips in the left Sources rail instead of top bar.
+	showTopChips := !(m.cfg.General.UIVariant == config.VariantWorkbench && w >= 115)
+
 	var filterBar string
 	switch m.activeTab {
 	case components.TabInstall:
-		filterBar = views.RenderInstallFilterBar(m.theme, m.installInput, m.installSearch, m.installChips, m.installChipIdx, w)
+		filterBar = views.RenderInstallFilterBar(m.theme, m.installInput, m.installSearch, m.installChips, m.installChipIdx, w, showTopChips)
 	case components.TabRemove:
-		filterBar = views.RenderRemoveFilterBar(m.theme, m.removeInput, m.removeSearch, m.removeFilter, m.cfg.General.RemoveFlags, w)
+		filterBar = views.RenderRemoveFilterBar(m.theme, m.removeInput, m.removeSearch, m.removeFilter, m.cfg.General.RemoveFlags, w, showTopChips)
 	case components.TabUpdates:
 		filterBar = views.RenderUpdatesBar(m.theme, m.updates, m.sysUpgrade)
 	case components.TabRepos:
@@ -92,46 +80,42 @@ func (m Model) renderMainLayout(w, h int) string {
 	headerLines := strings.Count(header, "\n") + 1
 	filterLines := strings.Count(filterBar, "\n") + 1
 	footerLines := 2
-	bodyH := max(6, h-headerLines-filterLines-footerLines-2)
+	bodyH := max(6, h-headerLines-filterLines-footerLines)
 
 	body := m.renderResponsiveBody(w, bodyH)
 
 	ins, rem, upg := m.queueCounts()
 	footer := components.RenderQueueFooter(m.theme, w, ins, rem, upg, m.sysUpgrade, m.contextualHints())
 
-	return lipgloss.JoinVertical(lipgloss.Left, header, filterBar, body, footer)
+	return lipgloss.JoinVertical(lipgloss.Left, header, filterBar, body, footer), headerLines
 }
 
-func (m Model) renderResponsiveBody(w, bodyH int) string {
-	// Wide split (>= 110 cols): side-by-side list + detail card.
-	if w >= 110 && m.showPreview {
-		leftW := (w * 54) / 100
-		rightW := w - leftW
-		listBox := m.theme.PaneActive.Width(leftW).Height(bodyH).Render(m.renderActiveList(leftW-4, bodyH-2))
-		detailBox := m.theme.PaneBorder.Width(rightW).Height(bodyH).Render(m.renderActiveDetail(rightW-4, bodyH-2))
-		return lipgloss.JoinHorizontal(lipgloss.Top, listBox, detailBox)
-	}
-
-	// Medium stacked (80..109 cols): top list + bottom detail card.
-	if w >= 80 && m.showPreview {
-		topH := max(5, (bodyH*56)/100)
-		botH := max(4, bodyH-topH)
-		listBox := m.theme.PaneActive.Width(w).Height(topH).Render(m.renderActiveList(w-4, topH-2))
-		detailBox := m.theme.PaneBorder.Width(w).Height(botH).Render(m.renderActiveDetail(w-4, botH-2))
-		return lipgloss.JoinVertical(lipgloss.Left, listBox, detailBox)
-	}
-
-	// Compact (< 80 cols or preview hidden): single full-width pane.
-	return m.theme.PaneActive.Width(w).Height(bodyH).Render(m.renderActiveList(w-4, bodyH-2))
-}
-
-func (m Model) renderActiveList(innerW, innerH int) string {
+func (m Model) searchBeamCursor(headerLines int) *tea.Cursor {
+	var c *tea.Cursor
 	switch m.activeTab {
 	case components.TabInstall:
-		out, _, _ := views.RenderInstallList(m.theme, m.available, m.availMatches, m.installCursor, m.installOffset, innerH, innerW, m.isQueued)
+		c = m.installInput.Cursor()
+	case components.TabRemove:
+		c = m.removeInput.Cursor()
+	}
+	if c == nil {
+		return nil
+	}
+	// "INSERT " prefix is 7 columns wide.
+	c.Position.X += 7
+	c.Position.Y += headerLines
+	c.Shape = tea.CursorBar
+	c.Blink = true
+	return c
+}
+
+func (m Model) renderActiveList(innerW, innerH int, showDesc bool) string {
+	switch m.activeTab {
+	case components.TabInstall:
+		out, _, _ := views.RenderInstallList(m.theme, m.available, m.availMatches, m.installCursor, m.installOffset, innerH, innerW, showDesc, m.queuedOp)
 		return out
 	case components.TabRemove:
-		out, _, _ := views.RenderRemoveList(m.theme, m.installed, m.instMatches, m.removeCursor, m.removeOffset, innerH, innerW, m.isQueued)
+		out, _, _ := views.RenderRemoveList(m.theme, m.installed, m.instMatches, m.removeCursor, m.removeOffset, innerH, innerW, showDesc, m.queuedOp)
 		return out
 	case components.TabUpdates:
 		out, _, _ := views.RenderUpdatesList(m.theme, m.updates, m.updatesCursor, m.updatesOffset, innerH, innerW, m.isQueued)
@@ -144,14 +128,14 @@ func (m Model) renderActiveList(innerW, innerH int) string {
 	}
 }
 
-func (m Model) renderActiveDetail(innerW, innerH int) string {
+func (m Model) renderActiveDetail(innerW, innerH int, compact bool) string {
 	switch m.activeTab {
 	case components.TabInstall:
-		return components.RenderDetailCard(m.theme, m.selectedInstallPkg(), m.detailLoading, innerW, innerH)
+		return components.RenderDetailCard(m.theme, m.selectedInstallPkg(), m.detailLoading, innerW, innerH, compact)
 	case components.TabRemove:
-		return components.RenderDetailCard(m.theme, m.selectedRemovePkg(), m.detailLoading, innerW, innerH)
+		return components.RenderDetailCard(m.theme, m.selectedRemovePkg(), m.detailLoading, innerW, innerH, compact)
 	case components.TabUpdates:
-		return components.RenderDetailCard(m.theme, m.selectedUpdatePkg(), m.detailLoading, innerW, innerH)
+		return components.RenderDetailCard(m.theme, m.selectedUpdatePkg(), m.detailLoading, innerW, innerH, compact)
 	case components.TabRepos:
 		var repo *backend.RepoInfo
 		if m.reposCursor >= 0 && m.reposCursor < len(m.repos) {
@@ -187,20 +171,62 @@ func (m Model) renderActiveModal(w, h int) string {
 	return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, box)
 }
 
-func (m Model) contextualHints() string {
+func (m Model) contextualHints() [][2]string {
 	if m.isSearchActive() {
-		return "type to filter · ↑/↓ or Ctrl-j/k move · Tab switch tab · Enter/Esc exit search"
+		return [][2]string{
+			{"Type", "filter"},
+			{"↑/↓", "move"},
+			{"Tab", "switch tab"},
+			{"Esc", "normal mode"},
+		}
 	}
 	switch m.activeTab {
 	case components.TabInstall:
-		return "j/k move · gg/G jump · / search · h/l filter · Space select · Tab tab · U update · s settings · q quit"
+		return [][2]string{
+			{"j/k", "move"},
+			{"/", "search"},
+			{"h/l", "filter"},
+			{"Space", "select"},
+			{"Tab", "tab"},
+			{"U", "sys-update"},
+			{"v", "layout"},
+			{"s", "settings"},
+			{"?", "help"},
+			{"q", "quit"},
+		}
 	case components.TabRemove:
-		return fmt.Sprintf("j/k move · / search · h/l filter · Space select (%s) · Tab tab · c cleanup · q quit", m.cfg.General.RemoveFlags)
+		return [][2]string{
+			{"j/k", "move"},
+			{"/", "search"},
+			{"h/l", "filter"},
+			{"Space", "select (" + m.cfg.General.RemoveFlags + ")"},
+			{"c", "cleanup"},
+			{"Tab", "tab"},
+			{"v", "layout"},
+			{"q", "quit"},
+		}
 	case components.TabUpdates:
-		return "j/k move · Space select · a all · U full system update (-Syu) · Tab tab · R refresh · c clean cache · q quit"
+		return [][2]string{
+			{"j/k", "move"},
+			{"Space", "select"},
+			{"a", "all"},
+			{"U", "system update"},
+			{"R", "refresh"},
+			{"c", "cache"},
+			{"v", "layout"},
+			{"q", "quit"},
+		}
 	case components.TabRepos:
-		return "j/k select · K/J move priority · Enter preview diff & apply · Tab tab · b backups · r reset · q quit"
+		return [][2]string{
+			{"j/k", "select"},
+			{"K/J", "priority"},
+			{"Enter", "apply diff"},
+			{"b", "backups"},
+			{"r", "reset"},
+			{"v", "layout"},
+			{"q", "quit"},
+		}
 	default:
-		return "? help · q quit"
+		return [][2]string{{"?", "help"}, {"q", "quit"}}
 	}
 }

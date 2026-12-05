@@ -22,6 +22,7 @@ import (
 
 func main() {
 	tabFlag := flag.String("tab", "install", "Initial tab: install, remove, updates, or repos")
+	variantFlag := flag.String("variant", "", "UI layout variation: modern, minimal, workbench, or compact")
 	updateFlag := flag.Bool("update", false, "Open Updates tab ready for system update")
 	interactiveFlag := flag.Bool("interactive", false, "Use Interactive PTY mode by default for this session")
 	dryRunFlag := flag.Bool("dry-run", false, "Preview actions without modifying the system")
@@ -89,6 +90,7 @@ func main() {
 		CacheStore:  cacheStore,
 		History:     historyStore,
 		InitialTab:  app.TabFromString(*tabFlag),
+		Variant:     config.UIVariant(*variantFlag),
 		DryRun:      *dryRunFlag,
 		ForceSync:   *syncFlag,
 		Interactive: *interactiveFlag,

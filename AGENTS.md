@@ -49,7 +49,7 @@ internal/
     components/       Reusable widgets (tabbar, pkglist, detailcard, queuebar)
     views/            4 core tabs (install, remove, updates, repos)
     modals/           Overlays (confirm, progress, repodiff, settings, cleanup, sudoprompt, help)
-  app/                Root Bubble Tea v2 model, Vim key router, async Update loop, responsive View
+  app/                Root Bubble Tea v2 model, Vim key router, async Update loop, 4 layout variants (`layout_variants.go`)
 ```
 
 ### Non-Negotiable Engineering Invariants

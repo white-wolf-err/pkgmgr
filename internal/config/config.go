@@ -39,6 +39,19 @@ const (
 	IconAscii   IconMode = "ascii"
 )
 
+// UIVariant selects one of the built-in TUI layout & visual styles.
+type UIVariant string
+
+const (
+	VariantModern    UIVariant = "modern"
+	VariantMinimal   UIVariant = "minimal"
+	VariantWorkbench UIVariant = "workbench"
+	VariantCompact   UIVariant = "compact"
+)
+
+// UIVariants lists all supported layout presets in cycle order.
+var UIVariants = []UIVariant{VariantModern, VariantMinimal, VariantWorkbench, VariantCompact}
+
 // Config represents persisted user preferences stored in config.toml.
 type Config struct {
 	General    GeneralConfig    `toml:"general"`
@@ -51,6 +64,7 @@ type GeneralConfig struct {
 	RemoveFlags       string        `toml:"remove_flags"`
 	IconMode          IconMode      `toml:"icon_mode"`
 	ThemeMode         ThemeMode     `toml:"theme_mode"`
+	UIVariant         UIVariant     `toml:"ui_variant"`
 	CacheTTLSeconds   int           `toml:"cache_ttl_seconds"`
 	ProtectedPackages []string      `toml:"protected_packages"`
 }
@@ -70,6 +84,7 @@ func Default() Config {
 			RemoveFlags:     "-Rs",
 			IconMode:        IconAuto,
 			ThemeMode:       ThemeTerminal,
+			UIVariant:       VariantModern,
 			CacheTTLSeconds: 86400,
 			ProtectedPackages: []string{
 				"base",
@@ -154,6 +169,12 @@ func (c *Config) Normalize() {
 	case ThemeTerminal, ThemeHighContrast, ThemeMono:
 	default:
 		c.General.ThemeMode = ThemeTerminal
+	}
+
+	switch c.General.UIVariant {
+	case VariantModern, VariantMinimal, VariantWorkbench, VariantCompact:
+	default:
+		c.General.UIVariant = VariantModern
 	}
 
 	if c.General.CacheTTLSeconds <= 0 {

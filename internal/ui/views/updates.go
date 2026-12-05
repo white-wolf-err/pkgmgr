@@ -13,15 +13,17 @@ import (
 func RenderUpdatesBar(th theme.Theme, updates []backend.UpdateItem, sysUpgradeQueued bool) string {
 	if len(updates) == 0 {
 		return th.BadgeInstall.Render(th.Icons.Check+" System is up to date") +
-			"   " + th.Muted.Render("[R] Check again · [U] Force -Syu · [c] Clean cache")
+			"   " + th.Keycap.Render("[R]") + " " + th.Muted.Render("Check again") +
+			"  " + th.Keycap.Render("[U]") + " " + th.Muted.Render("Force -Syu") +
+			"  " + th.Keycap.Render("[c]") + " " + th.Muted.Render("Clean cache")
 	}
 	status := th.BadgeUpdate.Render(fmt.Sprintf("%d package update(s) available", len(updates)))
 	if sysUpgradeQueued {
 		status += "  " + th.BadgeInstall.Render("[Full System Update Queued]")
 	}
-	return status + "   " + th.KeyName.Render("U") + th.Muted.Render(" Full System Update  ") +
-		th.KeyName.Render("a") + th.Muted.Render(" Select all  ") +
-		th.KeyName.Render("c") + th.Muted.Render(" Clean cache")
+	return status + "   " + th.Keycap.Render("[U]") + " " + th.Subtitle.Render("System Update") + "  " +
+		th.Keycap.Render("[a]") + " " + th.Subtitle.Render("Select all") + "  " +
+		th.Keycap.Render("[c]") + " " + th.Subtitle.Render("Clean cache")
 }
 
 // RenderUpdatesList renders pending package updates with old -> new version deltas.
@@ -39,12 +41,12 @@ func RenderUpdatesList(
 	}
 
 	off, end, cur := components.ClampWindow(len(updates), cursor, offset, height)
-	innerW := max(24, width)
+	innerW := max(26, width-2)
 
-	repoW := 10
-	deltaW := 26
+	repoW := 11
+	deltaW := min(30, max(18, (innerW*35)/100))
 	if innerW < 60 {
-		repoW = 8
+		repoW = 9
 		deltaW = 18
 	}
 	nameW := max(10, innerW-4-repoW-deltaW-3)
@@ -56,11 +58,11 @@ func RenderUpdatesList(
 
 		cursorGlyph := " "
 		if isCursor {
-			cursorGlyph = th.Icons.Cursor
+			cursorGlyph = th.RowRail.Render(th.Icons.Rail)
 		}
 		mark := " "
 		if queued(u.Key) {
-			mark = "~"
+			mark = th.BadgeUpdate.Render("~")
 		}
 
 		repo := u.Key.Repo
@@ -75,23 +77,19 @@ func RenderUpdatesList(
 		}
 		deltaStr := components.PadRight(delta, deltaW)
 
+		nameStyled := th.RowNormal.Render(nameStr)
 		if isCursor {
-			raw := fmt.Sprintf("%s%s %s %s %s", cursorGlyph, mark, repoStr, nameStr, deltaStr)
-			lines = append(lines, th.RowCursor.Render(components.PadRight(raw, innerW)))
-			continue
+			nameStyled = th.RowActiveName.Render(nameStr)
 		}
 
-		markStyled := " "
-		if mark == "~" {
-			markStyled = th.BadgeUpdate.Render("~")
-		}
 		lines = append(lines, fmt.Sprintf("%s%s %s %s %s",
 			cursorGlyph,
-			markStyled,
+			mark,
 			th.BadgeRepo.Render(repoStr),
-			th.RowNormal.Render(nameStr),
+			nameStyled,
 			th.BadgeUpdate.Render(deltaStr),
 		))
 	}
-	return strings.Join(lines, "\n"), off, cur
+	body := components.AttachScrollbar(th, strings.Join(lines, "\n"), len(updates), off, height, width)
+	return body, off, cur
 }

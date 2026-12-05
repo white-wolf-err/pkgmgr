@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"charm.land/bubbles/v2/textinput"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/white-wolf-err/pkgmgr/internal/backend"
 	"github.com/white-wolf-err/pkgmgr/internal/search"
@@ -29,12 +31,16 @@ func RenderInstallFilterBar(
 	chips []InstallFilterChip,
 	activeChip int,
 	width int,
+	showChips bool,
 ) string {
-	promptPrefix := "/"
+	promptPrefix := th.Muted.Render("/") + " "
 	if searchFocused {
-		promptPrefix = th.KeyName.Render("INSERT") + " "
+		promptPrefix = th.Keycap.Render("INSERT") + " "
 	}
 	searchBox := promptPrefix + input.View()
+	if !showChips {
+		return ansi.Truncate(searchBox, width, "…")
+	}
 
 	var chipParts []string
 	for i, c := range chips {
@@ -45,13 +51,16 @@ func RenderInstallFilterBar(
 		}
 	}
 	chipsLine := strings.Join(chipParts, " ")
-	if width < 80 {
-		return searchBox + "\n" + chipsLine
+	combined := searchBox + "   " + chipsLine
+	if lipgloss.Width(combined) > width {
+		return ansi.Truncate(searchBox, width, "…") + "\n" + ansi.Truncate(chipsLine, width, "…")
 	}
-	return searchBox + "   " + chipsLine
+	return combined
 }
 
-// RenderInstallList renders the virtualized rows for the Install catalog.
+// RenderInstallList renders virtualized rows for the Install catalog with proportional
+// columns, optional inline descriptions (compact layout), preserved semantic colors on
+// the active rail, and a right-edge scrollbar.
 func RenderInstallList(
 	th theme.Theme,
 	pkgs []backend.Package,
@@ -60,23 +69,30 @@ func RenderInstallList(
 	offset int,
 	height int,
 	width int,
-	queued func(backend.PkgKey) bool,
+	showDesc bool,
+	queuedOp func(backend.PkgKey) (backend.TxOp, bool),
 ) (string, int, int) {
 	if len(matches) == 0 {
 		return th.Muted.Render("No matching packages found."), 0, 0
 	}
 
 	off, end, cur := components.ClampWindow(len(matches), cursor, offset, height)
-	innerW := max(24, width)
+	innerW := max(26, width-2) // reserve 2 cols for scrollbar track
 
-	repoW := 10
-	verW := 14
-	badgeW := 3
-	if innerW < 52 {
-		repoW = 8
-		verW = 10
+	repoW := 11
+	verW := min(18, max(12, innerW/4))
+	if innerW < 54 {
+		repoW = 9
+		verW = 11
 	}
-	nameW := max(10, innerW-4-repoW-verW-badgeW-4)
+
+	var nameW, descW int
+	if showDesc && innerW >= 82 {
+		nameW = min(28, max(16, innerW/4))
+		descW = max(12, innerW-4-repoW-nameW-verW-6)
+	} else {
+		nameW = max(12, innerW-4-repoW-verW-5)
+	}
 
 	var lines []string
 	for rowIdx := off; rowIdx < end; rowIdx++ {
@@ -85,11 +101,18 @@ func RenderInstallList(
 
 		cursorGlyph := " "
 		if isCursor {
-			cursorGlyph = th.Icons.Cursor
+			cursorGlyph = th.RowRail.Render(th.Icons.Rail)
 		}
 		mark := " "
-		if queued(pkg.Key) {
-			mark = "+"
+		if op, ok := queuedOp(pkg.Key); ok {
+			switch op {
+			case backend.OpRemove:
+				mark = th.BadgeRemove.Render("-")
+			case backend.OpUpgrade:
+				mark = th.BadgeUpdate.Render("~")
+			default:
+				mark = th.BadgeInstall.Render("+")
+			}
 		}
 
 		repoStr := components.PadRight("["+pkg.Key.Repo+"]", repoW)
@@ -98,38 +121,42 @@ func RenderInstallList(
 
 		badge := " "
 		if pkg.Upgradable {
-			badge = th.Icons.Update
+			badge = th.BadgeUpdate.Render(th.Icons.Update)
 		} else if pkg.Installed {
-			badge = th.Icons.Installed
+			badge = th.BadgeInstall.Render(th.Icons.Installed)
 		}
 
+		nameStyled := th.RowNormal.Render(nameStr)
 		if isCursor {
-			rawLine := fmt.Sprintf("%s%s %s %s %s %s", cursorGlyph, mark, repoStr, nameStr, verStr, badge)
-			lines = append(lines, th.RowCursor.Render(components.PadRight(rawLine, innerW)))
-			continue
+			nameStyled = th.RowActiveName.Render(nameStr)
 		}
 
-		markStyled := " "
-		if mark == "+" {
-			markStyled = th.BadgeInstall.Render("+")
-		}
-		badgeStyled := " "
-		switch badge {
-		case th.Icons.Update:
-			badgeStyled = th.BadgeUpdate.Render(badge)
-		case th.Icons.Installed:
-			badgeStyled = th.BadgeInstall.Render(badge)
+		if showDesc && descW > 0 {
+			descStr := components.PadRight(pkg.Description, descW)
+			line := fmt.Sprintf("%s%s %s %s %s %s %s",
+				cursorGlyph,
+				mark,
+				th.BadgeRepo.Render(repoStr),
+				nameStyled,
+				th.Subtitle.Render(verStr),
+				badge,
+				th.Muted.Render(descStr),
+			)
+			lines = append(lines, line)
+			continue
 		}
 
 		line := fmt.Sprintf("%s%s %s %s %s %s",
 			cursorGlyph,
-			markStyled,
+			mark,
 			th.BadgeRepo.Render(repoStr),
-			th.RowNormal.Render(nameStr),
-			th.RowDim.Render(verStr),
-			badgeStyled,
+			nameStyled,
+			th.Subtitle.Render(verStr),
+			badge,
 		)
 		lines = append(lines, line)
 	}
-	return strings.Join(lines, "\n"), off, cur
+
+	body := components.AttachScrollbar(th, strings.Join(lines, "\n"), len(matches), off, height, width)
+	return body, off, cur
 }

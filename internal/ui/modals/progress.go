@@ -26,7 +26,7 @@ type ProgressState struct {
 	DryRunPreview bool
 }
 
-// RenderProgress renders real package counts (e.g. 3/5) and live streaming stdout.
+// RenderProgress renders real package counts (e.g. 3/5) and syntax-colored live stdout.
 func RenderProgress(th theme.Theme, st ProgressState, width, height int) string {
 	maxW := min(max(56, width-6), 96)
 	var b strings.Builder
@@ -46,7 +46,7 @@ func RenderProgress(th theme.Theme, st ProgressState, width, height int) string 
 	}
 
 	if st.Phase != "" {
-		b.WriteString(th.BadgeInfo.Render("Phase: ") + st.Phase + "\n")
+		b.WriteString(th.BadgeInfo.Render("Phase: ") + th.RowNormal.Render(st.Phase) + "\n")
 	}
 
 	// Show real counts instead of a fake byte-percentage bar.
@@ -67,14 +67,14 @@ func RenderProgress(th theme.Theme, st ProgressState, width, height int) string 
 	}
 
 	if len(st.RawLines) > 0 {
-		b.WriteString("\n" + th.Muted.Render("─── Output ───") + "\n")
+		b.WriteString("\n" + th.Rule.Render("─── Output ───") + "\n")
 		maxLines := max(6, min(20, height-15))
 		start := 0
 		if len(st.RawLines) > maxLines {
 			start = len(st.RawLines) - maxLines
 		}
 		for _, line := range st.RawLines[start:] {
-			b.WriteString(th.RowNormal.Render(line) + "\n")
+			b.WriteString(styleOutputLine(th, line) + "\n")
 		}
 	}
 
@@ -86,7 +86,7 @@ func RenderProgress(th theme.Theme, st ProgressState, width, height int) string 
 			if st.Result.ErrorSummary != "" {
 				b.WriteString(th.BadgeDanger.Render("Error: "+st.Result.ErrorSummary) + "\n")
 			}
-			b.WriteString(th.Muted.Render(fmt.Sprintf("Exit code %d after %.1fs", st.Result.ExitCode, st.Result.Elapsed.Seconds())) + "\n")
+			b.WriteString(th.Subtitle.Render(fmt.Sprintf("Exit code %d after %.1fs", st.Result.ExitCode, st.Result.Elapsed.Seconds())) + "\n")
 		}
 		if st.HistoryPath != "" && !st.DryRunPreview {
 			b.WriteString(th.Muted.Render("Log: "+st.HistoryPath) + "\n")
@@ -95,15 +95,35 @@ func RenderProgress(th theme.Theme, st ProgressState, width, height int) string 
 
 	b.WriteByte('\n')
 	if st.Running {
-		b.WriteString(th.KeyName.Render("Ctrl-c") + th.Muted.Render(" abort"))
+		b.WriteString(th.Keycap.Render("[Ctrl-c]") + " " + th.Muted.Render("abort"))
 	} else {
 		var hints []string
 		if st.Result != nil && !st.Result.Success && st.Result.RetryInteractive {
-			hints = append(hints, th.KeyName.Render("r")+th.Muted.Render(" retry interactively (PTY)"))
+			hints = append(hints, th.Keycap.Render("[r]")+" "+th.Subtitle.Render("retry interactively (PTY)"))
 		}
-		hints = append(hints, th.KeyName.Render("Enter / Esc")+th.Muted.Render(" done"))
+		hints = append(hints, th.Keycap.Render("[Enter / Esc]")+" "+th.Subtitle.Render("done"))
 		b.WriteString(strings.Join(hints, "   "))
 	}
 
 	return th.ModalBox.Width(maxW).Render(b.String())
+}
+
+func styleOutputLine(th theme.Theme, line string) string {
+	lower := strings.ToLower(line)
+	switch {
+	case strings.HasPrefix(lower, "error:"):
+		return th.BadgeDanger.Render(line)
+	case strings.HasPrefix(lower, "warning:"):
+		return th.BadgeWarn.Render(line)
+	case strings.HasPrefix(line, ":: "):
+		return th.Title.Render(line)
+	case strings.HasSuffix(lower, "downloading..."):
+		return th.BadgeInfo.Render(line)
+	case strings.HasPrefix(lower, "installing ") || strings.HasPrefix(lower, "upgrading "):
+		return th.BadgeInstall.Render(line)
+	case strings.HasPrefix(lower, "removing "):
+		return th.BadgeRemove.Render(line)
+	default:
+		return th.RowNormal.Render(line)
+	}
 }

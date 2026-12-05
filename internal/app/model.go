@@ -29,6 +29,7 @@ type Options struct {
 	CacheStore  *cache.Store
 	History     *history.Store
 	InitialTab  components.TabID
+	Variant     config.UIVariant
 	DryRun      bool
 	ForceSync   bool
 	Interactive bool
@@ -130,6 +131,10 @@ func NewModel(opts Options) Model {
 	if opts.Interactive {
 		cfg.General.ExecutionMode = config.ExecInteractive
 	}
+	if opts.Variant != "" {
+		cfg.General.UIVariant = opts.Variant
+		cfg.Normalize()
+	}
 
 	th := theme.New(cfg.General.ThemeMode, cfg.General.IconMode, true)
 
@@ -209,6 +214,7 @@ func (m Model) isInteractiveDefault() bool {
 
 func newBeamInput(placeholder string, width int, password bool, isDark bool) textinput.Model {
 	in := textinput.New()
+	in.Prompt = ""
 	in.Placeholder = placeholder
 	in.SetWidth(width)
 	in.SetVirtualCursor(false)
@@ -250,6 +256,11 @@ func (m *Model) queueCounts() (ins, rem, upg int) {
 		}
 	}
 	return ins, rem, upg
+}
+
+func (m *Model) queuedOp(key backend.PkgKey) (backend.TxOp, bool) {
+	act, ok := m.queue[key.String()]
+	return act.Op, ok
 }
 
 func (m *Model) isQueued(key backend.PkgKey) bool {
@@ -408,10 +419,31 @@ func (m *Model) updateListLengthsAndClamp() {
 	m.reposOffset, _, m.reposCursor = components.ClampWindow(len(m.repos), m.reposCursor, m.reposOffset, listH)
 }
 
+func (m Model) bodyHeight(w, h int) int {
+	headerLines := 2
+	if m.cfg.General.UIVariant == config.VariantCompact && w >= 100 {
+		headerLines = 1
+	}
+	filterLines := 1
+	showTopChips := !(m.cfg.General.UIVariant == config.VariantWorkbench && w >= 115)
+	if showTopChips && (m.activeTab == components.TabInstall || m.activeTab == components.TabRemove) {
+		if w < 105 {
+			filterLines = 2
+		}
+	}
+	footerLines := 2
+	return max(6, h-headerLines-filterLines-footerLines)
+}
+
 func (m Model) listHeight() int {
-	bodyH := max(6, m.height-7)
-	if m.width < 110 && m.width >= 80 && m.showPreview {
-		return max(5, (bodyH*55)/100-2)
+	w := max(40, m.width)
+	h := max(14, m.height)
+	bodyH := m.bodyHeight(w, h)
+	if m.cfg.General.UIVariant == config.VariantCompact && m.showPreview && bodyH >= 12 {
+		return max(5, (bodyH*60)/100-2)
+	}
+	if w < 110 && w >= 80 && m.showPreview {
+		return max(5, (bodyH*56)/100-2)
 	}
 	return max(5, bodyH-2)
 }

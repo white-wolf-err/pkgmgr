@@ -339,6 +339,12 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.settingsCur = 0
 		m.modal = ModalSettings
 		return m, nil
+	case "v":
+		m.cycleVariant(1)
+		_ = config.Save(m.configPath, m.cfg)
+		m.updateListLengthsAndClamp()
+		m.statusMsg = "Layout: " + string(m.cfg.General.UIVariant)
+		return m, nil
 	case "p", "ctrl+/":
 		m.showPreview = !m.showPreview
 		return m, nil
@@ -594,7 +600,7 @@ func (m Model) handleConfirmKey(msg tea.KeyPressMsg, key string) (tea.Model, tea
 }
 
 func (m Model) handleSettingsKey(key string) (tea.Model, tea.Cmd) {
-	const numRows = 6
+	const numRows = 7
 	switch key {
 	case "esc", "s", "q":
 		m.modal = ModalNone
@@ -621,6 +627,16 @@ func (m Model) handleSettingsKey(key string) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) cycleVariant(delta int) {
+	idx := 0
+	for i, v := range config.UIVariants {
+		if v == m.cfg.General.UIVariant {
+			idx = i
+		}
+	}
+	m.cfg.General.UIVariant = config.UIVariants[(idx+delta+len(config.UIVariants))%len(config.UIVariants)]
+}
+
 func (m *Model) cycleSetting(row, delta int) bool {
 	switch row {
 	case 0:
@@ -639,6 +655,9 @@ func (m *Model) cycleSetting(row, delta int) bool {
 		}
 		m.cfg.General.RemoveFlags = flags[(idx+delta+len(flags))%len(flags)]
 	case 2:
+		m.cycleVariant(delta)
+		m.updateListLengthsAndClamp()
+	case 3:
 		modes := []config.ThemeMode{config.ThemeTerminal, config.ThemeHighContrast, config.ThemeMono}
 		idx := 0
 		for i, tm := range modes {
@@ -648,7 +667,7 @@ func (m *Model) cycleSetting(row, delta int) bool {
 		}
 		m.cfg.General.ThemeMode = modes[(idx+delta+len(modes))%len(modes)]
 		m.rebuildTheme()
-	case 3:
+	case 4:
 		icons := []config.IconMode{config.IconAuto, config.IconUnicode, config.IconNerd, config.IconAscii}
 		idx := 0
 		for i, im := range icons {
@@ -658,7 +677,7 @@ func (m *Model) cycleSetting(row, delta int) bool {
 		}
 		m.cfg.General.IconMode = icons[(idx+delta+len(icons))%len(icons)]
 		m.rebuildTheme()
-	case 4:
+	case 5:
 		choices := []string{"auto"}
 		for _, r := range m.repos {
 			choices = append(choices, r.ID)
@@ -671,7 +690,7 @@ func (m *Model) cycleSetting(row, delta int) bool {
 		}
 		m.cfg.Priorities.PreferredRepo = choices[(idx+delta+len(choices))%len(choices)]
 		return true
-	case 5:
+	case 6:
 		m.cfg.Priorities.ExplicitRepoPrefix = !m.cfg.Priorities.ExplicitRepoPrefix
 	}
 	return false

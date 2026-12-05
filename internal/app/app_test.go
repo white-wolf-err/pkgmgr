@@ -3,11 +3,14 @@ package app
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/exp/teatest/v2"
 
 	"github.com/white-wolf-err/pkgmgr/internal/backend"
@@ -222,12 +225,16 @@ func TestVimNavigationTabCycleUnselectAndDryRun(t *testing.T) {
 }
 
 func TestPreferredRepoSettingAndDetailHangingIndent(t *testing.T) {
+	// Test DetailCard hanging indent and bright "Not installed" styling.
 	th := theme.New(config.ThemeTerminal, config.IconUnicode, true)
 	card := components.RenderDetailCard(th, &backend.Package{
 		Key:       backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "buzz"},
 		Version:   "0.5.30-1",
 		DependsOn: []string{"alsa-lib", "cairo", "gcc-libs", "gdk-pixbuf2", "glib2", "glibc", "gtk3", "webkit2gtk-4.1"},
-	}, false, 60, 24)
+	}, false, 60, 24, false)
+	if !strings.Contains(card, "Not installed") {
+		t.Fatalf("expected Not installed status in detail card")
+	}
 	for _, line := range strings.Split(card, "\n") {
 		if strings.Contains(line, "webkit2gtk-4.1") && !strings.HasPrefix(line, "              ") {
 			t.Fatalf("wrapped Depends On line missing 14-space hanging indent: %q", line)
@@ -238,10 +245,10 @@ func TestPreferredRepoSettingAndDetailHangingIndent(t *testing.T) {
 	tm := teatest.NewTestModel(t, m, teatest.WithInitialTermSize(120, 36))
 	waitOutputContains(t, tm, "1 Install")
 
-	// Open Settings, navigate to row 4 (Preferred Repo), cycle to 'extra' via 'l'.
+	// Open Settings, navigate to row 5 (Preferred Repo), cycle to 'extra' via 'l'.
 	tm.Type("s")
 	waitOutputContains(t, tm, "Preferred Repo")
-	tm.Type("jjjj")
+	tm.Type("jjjjj")
 	tm.Type("l") // auto -> omarchy
 	tm.Type("l") // omarchy -> core
 	tm.Type("l") // core -> extra
@@ -255,5 +262,111 @@ func TestPreferredRepoSettingAndDetailHangingIndent(t *testing.T) {
 	// First firefox entry in sorted list should now be extra/firefox!
 	if finalModel.available[finalModel.availMatches[0].Index].Key.Repo != "extra" {
 		t.Fatalf("expected extra/firefox sorted first, got %s", finalModel.available[finalModel.availMatches[0].Index].Key.String())
+	}
+}
+
+func TestUIVariationsRenderAndCycle(t *testing.T) {
+	m := newTestModel(t, true)
+	tm := teatest.NewTestModel(t, m, teatest.WithInitialTermSize(136, 36))
+	waitOutputContains(t, tm, "1 Install")
+
+	// modern -> minimal
+	tm.Type("v")
+	waitOutputContains(t, tm, "[minimal]")
+	// minimal -> workbench (3-pane cockpit with Sources & Basket)
+	tm.Type("v")
+	waitOutputContains(t, tm, "Basket")
+	// workbench -> compact (inline descriptions)
+	tm.Type("v")
+	waitOutputContains(t, tm, "CLI JSON processor")
+	// compact -> modern
+	tm.Type("v")
+	waitOutputContains(t, tm, "[modern]")
+
+	tm.Type("q")
+	finalModel := tm.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(Model)
+	if finalModel.cfg.General.UIVariant != config.VariantModern {
+		t.Fatalf("expected full cycle back to modern, got %q", finalModel.cfg.General.UIVariant)
+	}
+}
+
+func TestLayoutDimensionsInvariant(t *testing.T) {
+	fb := &fakeBackend{
+		available: []backend.Package{
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "aether"}, Version: "4.33.0-1", RepoPriority: 1, Installed: true, InstalledVersion: "4.33.0-1", Description: "Theme manager for Omarchy desktop"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "buzz"}, Version: "0.5.30-1", RepoPriority: 1, Description: "Workspace where humans and AI agents build together"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "chromium"}, Version: "158.0.8127.107-2", RepoPriority: 1, Installed: true, InstalledVersion: "158.0.8127.88-3", Upgradable: true, Description: "Chromium browser built for Omarchy"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "firefox"}, Version: "161.0.1-1", RepoPriority: 1, Installed: true, InstalledVersion: "161.0.1-1", Description: "Omarchy customized Firefox browser"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "firefox"}, Version: "158.0.1-1", RepoPriority: 3, Description: "Fast, Private & Safe Web Browser"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "jq"}, Version: "1.8.2-1", RepoPriority: 3, Description: "Command-line JSON processor"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "neovim"}, Version: "0.11.0-1", RepoPriority: 3, Installed: true, InstalledVersion: "0.11.0-1", Description: "Fork of Vim aiming to improve user experience"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "core", Scope: "system", Name: "pacman"}, Version: "7.1.0-1", RepoPriority: 2, Installed: true, InstalledVersion: "7.1.0-1", Protected: true, ProtectReason: "HoldPkg", Description: "A library-based package manager with dependency support"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "ripgrep"}, Version: "14.1.1-1", RepoPriority: 3, Installed: true, InstalledVersion: "14.1.1-1", Description: "Search tool combining usability of ag with speed of ack"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "vi"}, Version: "1:070224-9", RepoPriority: 1, Installed: true, InstalledVersion: "1:070224-9", Description: "The original ex/vi text editor"},
+		},
+		installed: []backend.Package{
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "core", Scope: "system", Name: "pacman"}, Version: "7.1.0-1", Installed: true, Protected: true, ProtectReason: "HoldPkg", Reason: backend.ReasonExplicit},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "ripgrep"}, Version: "14.1.1-1", Installed: true, Reason: backend.ReasonExplicit},
+		},
+		updates: []backend.UpdateItem{
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "chromium"}, CurrentVersion: "158.0-1", NewVersion: "158.1-1"},
+		},
+		repos: []backend.RepoInfo{
+			{ID: "omarchy", Backend: "pacman", Source: "/etc/pacman.conf", Priority: 1, PackageCount: 399},
+			{ID: "core", Backend: "pacman", Source: "/etc/pacman.conf", Priority: 2, PackageCount: 272},
+			{ID: "extra", Backend: "pacman", Source: "/etc/pacman.conf", Priority: 3, PackageCount: 14953},
+			{ID: "multilib", Backend: "pacman", Source: "/etc/pacman.conf", Priority: 4, PackageCount: 296},
+		},
+	}
+
+	dumpDir := os.Getenv("PKGMGR_DUMP_DIR")
+	for _, variant := range config.UIVariants {
+		for _, sz := range [][2]int{{130, 30}, {96, 26}} {
+			cfg := config.Default()
+			cfg.General.UIVariant = variant
+			m := NewModel(Options{
+				Provider:    fb,
+				RepoManager: fb,
+				Caps:        backend.SystemCapabilities{OS: backend.OSRelease{ID: "omarchy", PrettyName: "Omarchy"}, HasPacman: true},
+				Config:      cfg,
+				ConfigPath:  filepath.Join(t.TempDir(), "config.toml"),
+				InitialTab:  components.TabInstall,
+			})
+			m.width = sz[0]
+			m.height = sz[1]
+			m.repos = fb.repos
+			m.rebuildInstallChips(fb.repos)
+			m.applySnapshot(fb.available, fb.installed, fb.updates)
+			m.installCursor = 1 // buzz
+			m.detailCache[fb.available[1].Key.String()] = backend.Package{
+				Key:          fb.available[1].Key,
+				Version:      "0.5.30-1",
+				Description:  "Workspace where humans and AI agents build together, on a Nostr relay you own",
+				URL:          "https://github.com/block/buzz",
+				Licenses:     []string{"Apache-2.0"},
+				DependsOn:    []string{"alsa-lib", "cairo", "gcc-libs", "gdk-pixbuf2", "glib2", "glibc", "gst-plugins-good", "gtk3", "hicolor-icon-theme", "opus", "webkit2gtk-4.1"},
+				Conflicts:    []string{"buzz-appimage", "buzz-bin"},
+				DownloadSize: 97 * 1024 * 1024,
+				DetailLoaded: true,
+			}
+			m.queue[fb.available[5].Key.String()] = backend.TxAction{Op: backend.OpInstall, Pkg: fb.available[5]}
+			m.queue[fb.available[8].Key.String()] = backend.TxAction{Op: backend.OpRemove, Pkg: fb.available[8], RemoveFlags: "-Rs"}
+
+			view := m.View().Content
+			lines := strings.Split(view, "\n")
+			if len(lines) > sz[1] {
+				t.Fatalf("variant %s (%dx%d): rendered %d lines exceeding height %d", variant, sz[0], sz[1], len(lines), sz[1])
+			}
+			for idx, ln := range lines {
+				if w := lipgloss.Width(ln); w > sz[0] {
+					t.Fatalf("variant %s (%dx%d) line %d exceeded width %d (got %d): %q", variant, sz[0], sz[1], idx, sz[0], w, ln)
+				}
+			}
+
+			if dumpDir != "" && sz[0] == 130 {
+				_ = os.MkdirAll(dumpDir, 0o755)
+				_ = os.WriteFile(filepath.Join(dumpDir, string(variant)+".ansi"), []byte(view), 0o644)
+			}
+		}
 	}
 }

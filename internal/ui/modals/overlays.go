@@ -92,6 +92,7 @@ func RenderSettings(th theme.Theme, cfg config.Config, cursor int, width int) st
 	}{
 		{"Execution Mode", string(cfg.General.ExecutionMode)},
 		{"Remove Flags", cfg.General.RemoveFlags},
+		{"UI Layout", string(cfg.General.UIVariant)},
 		{"Theme Mode", string(cfg.General.ThemeMode)},
 		{"Icon Set", string(cfg.General.IconMode)},
 		{"Preferred Repo", prefRepo},
@@ -173,6 +174,7 @@ func RenderHelp(th theme.Theme, width int) string {
 		{"p / Ctrl-/", "Toggle detail preview pane"},
 		{"Ctrl-r / R", "Refresh package catalog & updates"},
 		{"c / b", "Cleanup menu / Restore repo backups"},
+		{"v", "Cycle UI layout variation (modern/minimal/workbench/compact)"},
 		{"s / ?", "Settings (incl. Preferred Repo) / Help"},
 		{"Esc", "Exit active mode, overlay, or filter (never quits)"},
 		{"q / Ctrl-c", "Quit application"},
