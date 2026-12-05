@@ -51,6 +51,23 @@ func TestIndexSearchAlphabeticalAndPreferredRepo(t *testing.T) {
 		t.Fatalf("expected 3 not-installed packages, got %d", len(notInst))
 	}
 
+	// Secondary catalogs (prio >= 900, e.g. AUR) appear after primary repos when
+	// browsing All without a query, but still sort alphabetically under Repo="aur".
+	withAUR := append(pkgs, backend.Package{
+		Key:          backend.PkgKey{Backend: "aur", Repo: "aur", Scope: "system", Name: "010editor"},
+		RepoPriority: 1000,
+	})
+	idx2 := NewIndex(withAUR)
+	allWithAUR := idx2.Search(context.Background(), "", FilterOptions{})
+	if withAUR[allWithAUR[0].Index].Key.Name != "aether" || withAUR[allWithAUR[len(allWithAUR)-1].Index].Key.Name != "010editor" {
+		t.Fatalf("expected primary OS repo first and AUR after in All view, got first=%s last=%s",
+			withAUR[allWithAUR[0].Index].Key.Name, withAUR[allWithAUR[len(allWithAUR)-1].Index].Key.Name)
+	}
+	onlyAUR := idx2.Search(context.Background(), "", FilterOptions{Repo: "aur"})
+	if len(onlyAUR) != 1 || withAUR[onlyAUR[0].Index].Key.Name != "010editor" {
+		t.Fatalf("expected explicit aur repo filter to return 010editor, got %+v", onlyAUR)
+	}
+
 	descMatch := idx.Search(context.Background(), "vim-fork", FilterOptions{})
 	if len(descMatch) != 1 || pkgs[descMatch[0].Index].Key.Name != "neovim" {
 		t.Fatalf("expected description match for neovim, got %#v", descMatch)

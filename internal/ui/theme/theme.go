@@ -16,6 +16,7 @@ import (
 type Icons struct {
 	Cursor     string
 	Rail       string
+	Prompt     string
 	Selected   string
 	Unselect   string
 	Installed  string
@@ -49,8 +50,9 @@ func ResolveIcons(mode config.IconMode) Icons {
 
 func unicodeIcons() Icons {
 	return Icons{
-		Cursor:     "▶",
-		Rail:       "▎",
+		Cursor:     "▸",
+		Rail:       "▸",
+		Prompt:     "❯",
 		Selected:   "✓",
 		Unselect:   "·",
 		Installed:  "●",
@@ -67,8 +69,9 @@ func unicodeIcons() Icons {
 
 func nerdIcons() Icons {
 	return Icons{
-		Cursor:     "▶",
-		Rail:       "▎",
+		Cursor:     "▸",
+		Rail:       "▸",
+		Prompt:     "❯",
 		Selected:   "✔",
 		Unselect:   "·",
 		Installed:  "󰄬",
@@ -86,12 +89,13 @@ func nerdIcons() Icons {
 func asciiIcons() Icons {
 	return Icons{
 		Cursor:     ">",
-		Rail:       "|",
+		Rail:       ">",
+		Prompt:     ">",
 		Selected:   "[x]",
 		Unselect:   "[ ]",
 		Installed:  "*",
 		Update:     "^",
-		Protected:  "[!]",
+		Protected:  "!",
 		Orphan:     "~",
 		Bullet:     "-",
 		Check:      "OK",
@@ -127,9 +131,11 @@ type Theme struct {
 	PaneActive      lipgloss.Style
 	RowCursor       lipgloss.Style
 	RowActiveName   lipgloss.Style
+	RowActiveRow    lipgloss.Style
 	RowRail         lipgloss.Style
 	RowNormal       lipgloss.Style
 	RowDim          lipgloss.Style
+	TableHeader     lipgloss.Style
 	BadgeInstall    lipgloss.Style
 	BadgeRemove     lipgloss.Style
 	BadgeUpdate     lipgloss.Style
@@ -230,12 +236,19 @@ func New(mode config.ThemeMode, iconMode config.IconMode, isDark bool) Theme {
 		RowActiveName: lipgloss.NewStyle().
 			Bold(true).
 			Foreground(accent),
+		RowActiveRow: lipgloss.NewStyle().
+			Bold(true).
+			Background(accent).
+			Foreground(pillFg),
 		RowRail: lipgloss.NewStyle().
 			Bold(true).
 			Foreground(accent),
 		RowNormal: lipgloss.NewStyle().
 			Foreground(textDefault),
 		RowDim: lipgloss.NewStyle().
+			Foreground(mutedCol),
+		TableHeader: lipgloss.NewStyle().
+			Bold(true).
 			Foreground(mutedCol),
 
 		BadgeInstall: lipgloss.NewStyle().Bold(true).Foreground(cGreen),
@@ -296,9 +309,11 @@ func newMonoTheme(isDark bool, icons Icons) Theme {
 		PaneActive:      plain.Border(lipgloss.RoundedBorder()).Padding(0, 1),
 		RowCursor:       plain.Bold(true).Reverse(true),
 		RowActiveName:   plain.Bold(true).Underline(true),
+		RowActiveRow:    plain.Bold(true).Reverse(true),
 		RowRail:         plain.Bold(true),
 		RowNormal:       plain,
 		RowDim:          plain.Faint(true),
+		TableHeader:     plain.Bold(true).Faint(true),
 		BadgeInstall:    plain.Bold(true),
 		BadgeRemove:     plain.Bold(true),
 		BadgeUpdate:     plain.Bold(true),

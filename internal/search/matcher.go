@@ -198,6 +198,16 @@ func (idx *Index) filterOnly(ctx context.Context, opts FilterOptions) []Match {
 	}
 	sort.Slice(out, func(i, j int) bool {
 		pi, pj := idx.items[out[i].Index], idx.items[out[j].Index]
+		// When browsing all sources without an explicit repo filter, show primary OS
+		// repository packages before secondary catalogs (AUR/Flatpak/Snap, prio >= 900)
+		// so installed and core distro packages are immediately visible at the top.
+		if opts.Repo == "" {
+			secI := pi.repoPrio >= 900
+			secJ := pj.repoPrio >= 900
+			if secI != secJ {
+				return !secI
+			}
+		}
 		if pi.nameLower != pj.nameLower {
 			return pi.nameLower < pj.nameLower
 		}

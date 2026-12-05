@@ -95,7 +95,7 @@ func RenderProgress(th theme.Theme, st ProgressState, width, height int) string 
 
 	b.WriteByte('\n')
 	if st.Running {
-		b.WriteString(th.Keycap.Render("[Ctrl-c]") + " " + th.Muted.Render("abort"))
+		b.WriteString(th.Keycap.Render("[Ctrl-c]") + " " + th.Muted.Render("interrupt transaction cleanly (twice to exit)"))
 	} else {
 		var hints []string
 		if st.Result != nil && !st.Result.Success && st.Result.RetryInteractive {

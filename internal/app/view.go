@@ -1,6 +1,7 @@
 package app
 
 import (
+	"strconv"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -22,6 +23,10 @@ func (m Model) View() tea.View {
 	var cursor *tea.Cursor
 	if m.modal != ModalNone {
 		content = m.renderActiveModal(w, h)
+		if m.modal == ModalInteractivePTY && m.interactiveSess != nil {
+			vp := m.interactiveSess.Viewport(m.ptyScroll)
+			cursor = modals.InteractiveScreenCursor(w, h, vp, m.interactiveSess.IsRunning(), m.ptyScroll)
+		}
 	} else {
 		var headerLines int
 		content, headerLines = m.renderMainLayout(w, h)
@@ -64,33 +69,39 @@ func (m Model) renderMainLayout(w, h int) (string, int) {
 
 	// Workbench wide mode displays filter chips in the left Sources rail instead of top bar.
 	showTopChips := !(m.cfg.General.UIVariant == config.VariantWorkbench && w >= 115)
+	compactChrome := m.cfg.General.UIVariant == config.VariantMinimal || m.cfg.General.UIVariant == config.VariantCompact
 
 	var filterBar string
+	var cursorX, cursorY int
 	switch m.activeTab {
 	case components.TabInstall:
-		filterBar = views.RenderInstallFilterBar(m.theme, m.installInput, m.installSearch, m.installChips, m.installChipIdx, w, showTopChips)
+		filterBar, cursorX, cursorY = views.RenderInstallFilterBar(m.theme, m.installInput, m.installSearch, m.installChips, m.installChipIdx, w, h, showTopChips, compactChrome)
 	case components.TabRemove:
-		filterBar = views.RenderRemoveFilterBar(m.theme, m.removeInput, m.removeSearch, m.removeFilter, m.cfg.General.RemoveFlags, w, showTopChips)
+		filterBar, cursorX, cursorY = views.RenderRemoveFilterBar(m.theme, m.removeInput, m.removeSearch, m.removeFilter, m.cfg.General.RemoveFlags, w, h, showTopChips, compactChrome)
 	case components.TabUpdates:
-		filterBar = views.RenderUpdatesBar(m.theme, m.updates, m.sysUpgrade)
+		filterBar = views.RenderUpdatesBar(m.theme, m.updates, m.sysUpgrade, w, h, compactChrome)
 	case components.TabRepos:
-		filterBar = views.RenderReposBar(m.theme, m.reposDirty, len(m.backups))
+		filterBar = views.RenderReposBar(m.theme, m.reposDirty, len(m.backups), w, h, compactChrome)
 	}
 
 	headerLines := strings.Count(header, "\n") + 1
+	spacerLines := m.chromeSpacingLines(h)
 	filterLines := strings.Count(filterBar, "\n") + 1
 	footerLines := 2
-	bodyH := max(6, h-headerLines-filterLines-footerLines)
+	bodyH := max(6, h-headerLines-spacerLines-filterLines-footerLines)
 
 	body := m.renderResponsiveBody(w, bodyH)
 
 	ins, rem, upg := m.queueCounts()
 	footer := components.RenderQueueFooter(m.theme, w, ins, rem, upg, m.sysUpgrade, m.contextualHints())
 
-	return lipgloss.JoinVertical(lipgloss.Left, header, filterBar, body, footer), headerLines
+	if spacerLines > 0 {
+		return lipgloss.JoinVertical(lipgloss.Left, header, "", filterBar, body, footer), headerLines + spacerLines + cursorY + (cursorX << 16)
+	}
+	return lipgloss.JoinVertical(lipgloss.Left, header, filterBar, body, footer), headerLines + cursorY + (cursorX << 16)
 }
 
-func (m Model) searchBeamCursor(headerLines int) *tea.Cursor {
+func (m Model) searchBeamCursor(packedOffset int) *tea.Cursor {
 	var c *tea.Cursor
 	switch m.activeTab {
 	case components.TabInstall:
@@ -101,9 +112,10 @@ func (m Model) searchBeamCursor(headerLines int) *tea.Cursor {
 	if c == nil {
 		return nil
 	}
-	// "INSERT " prefix is 7 columns wide.
-	c.Position.X += 7
-	c.Position.Y += headerLines
+	cursorX := packedOffset >> 16
+	cursorY := packedOffset & 0xffff
+	c.Position.X += cursorX
+	c.Position.Y += cursorY
 	c.Shape = tea.CursorBar
 	c.Blink = true
 	return c
@@ -118,7 +130,7 @@ func (m Model) renderActiveList(innerW, innerH int, showDesc bool) string {
 		out, _, _ := views.RenderRemoveList(m.theme, m.installed, m.instMatches, m.removeCursor, m.removeOffset, innerH, innerW, showDesc, m.queuedOp)
 		return out
 	case components.TabUpdates:
-		out, _, _ := views.RenderUpdatesList(m.theme, m.updates, m.updatesCursor, m.updatesOffset, innerH, innerW, m.isQueued)
+		out, _, _ := views.RenderUpdatesList(m.theme, m.updates, m.updatesCursor, m.updatesOffset, innerH, innerW, showDesc, m.isQueued)
 		return out
 	case components.TabRepos:
 		out, _, _ := views.RenderReposList(m.theme, m.repos, m.reposCursor, m.reposOffset, innerH, innerW)
@@ -129,13 +141,14 @@ func (m Model) renderActiveList(innerW, innerH int, showDesc bool) string {
 }
 
 func (m Model) renderActiveDetail(innerW, innerH int, compact bool) string {
+	var pkg *backend.Package
 	switch m.activeTab {
 	case components.TabInstall:
-		return components.RenderDetailCard(m.theme, m.selectedInstallPkg(), m.detailLoading, innerW, innerH, compact)
+		pkg = m.selectedInstallPkg()
 	case components.TabRemove:
-		return components.RenderDetailCard(m.theme, m.selectedRemovePkg(), m.detailLoading, innerW, innerH, compact)
+		pkg = m.selectedRemovePkg()
 	case components.TabUpdates:
-		return components.RenderDetailCard(m.theme, m.selectedUpdatePkg(), m.detailLoading, innerW, innerH, compact)
+		pkg = m.selectedUpdatePkg()
 	case components.TabRepos:
 		var repo *backend.RepoInfo
 		if m.reposCursor >= 0 && m.reposCursor < len(m.repos) {
@@ -146,6 +159,56 @@ func (m Model) renderActiveDetail(innerW, innerH int, compact bool) string {
 	default:
 		return ""
 	}
+	var opts components.DetailCardOpts
+	opts = components.DetailCardOpts{
+		Loading:      m.detailLoading,
+		Width:        innerW,
+		Height:       innerH,
+		Compact:      compact,
+		ScrollOffset: m.detailScroll,
+	}
+	if pkg != nil {
+		if op, ok := m.queuedOp(pkg.Key); ok {
+			opts.IsQueued = true
+			opts.QueuedOp = op
+		}
+	}
+	out, _ := components.RenderDetailCardView(m.theme, pkg, opts)
+	return out
+}
+
+func (m Model) renderSelectedPanelBody(innerW, innerH int) string {
+	return components.RenderSelectedPackages(m.theme, m.sortedQueueActions(), m.sysUpgrade, innerW, innerH)
+}
+
+func (m Model) selectedQueueCount() int {
+	n := len(m.queue)
+	if m.sysUpgrade {
+		n++
+	}
+	return n
+}
+
+func (m Model) selectedPanelMeta() string {
+	ins, rem, upg := m.queueCounts()
+	if ins == 0 && rem == 0 && upg == 0 && !m.sysUpgrade {
+		return "empty"
+	}
+	var parts []string
+	if ins > 0 {
+		parts = append(parts, "+"+strconv.Itoa(ins))
+	}
+	if rem > 0 {
+		parts = append(parts, "-"+strconv.Itoa(rem))
+	}
+	if upg > 0 || m.sysUpgrade {
+		u := upg
+		if m.sysUpgrade {
+			u++
+		}
+		parts = append(parts, m.theme.Icons.Update+strconv.Itoa(u))
+	}
+	return strings.Join(parts, " ")
 }
 
 func (m Model) renderActiveModal(w, h int) string {
@@ -167,8 +230,38 @@ func (m Model) renderActiveModal(w, h int) string {
 		box = modals.RenderConfirm(m.theme, m.confirm, w, h)
 	case ModalProgress:
 		box = modals.RenderProgress(m.theme, m.progress, w, h)
+	case ModalInteractivePTY:
+		if m.interactiveSess != nil {
+			vp := m.interactiveSess.Viewport(m.ptyScroll)
+			box = modals.RenderInteractivePTY(m.theme, modals.InteractiveModalState{
+				Viewport:     vp,
+				Running:      m.interactiveSess.IsRunning(),
+				Result:       m.ptyResult,
+				SpinnerView:  m.progress.Spinner.View(),
+				ScrollOffset: m.ptyScroll,
+				StepSummary:  m.ptySummary,
+			}, w, h)
+		}
+	case ModalHistory:
+		var jsonLog, textLog string
+		if m.history != nil {
+			jsonLog = m.history.LogPath()
+			textLog = m.history.HumanLogPath()
+		}
+		box = modals.RenderHistory(m.theme, m.historyEntries, m.historyCursor, m.historyFilter, jsonLog, textLog, w, h)
 	}
 	return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, box)
+}
+
+func (m Model) activeQuery() string {
+	switch m.activeTab {
+	case components.TabInstall:
+		return m.installInput.Value()
+	case components.TabRemove:
+		return m.removeInput.Value()
+	default:
+		return ""
+	}
 }
 
 func (m Model) contextualHints() [][2]string {
@@ -176,44 +269,61 @@ func (m Model) contextualHints() [][2]string {
 		return [][2]string{
 			{"Type", "filter"},
 			{"↑/↓", "move"},
+			{"Space", "select(↑/↓)"},
+			{"Enter/Esc", "lock results"},
 			{"Tab", "switch tab"},
-			{"Esc", "normal mode"},
 		}
 	}
+	hasQuery := m.activeQuery() != ""
 	switch m.activeTab {
 	case components.TabInstall:
-		return [][2]string{
+		hints := [][2]string{
 			{"j/k", "move"},
 			{"/", "search"},
-			{"h/l", "filter"},
-			{"Space", "select"},
-			{"Tab", "tab"},
-			{"U", "sys-update"},
-			{"v", "layout"},
-			{"s", "settings"},
-			{"?", "help"},
-			{"q", "quit"},
 		}
+		if hasQuery {
+			hints = append(hints, [2]string{"Esc", "clear filter"})
+		}
+		return append(hints,
+			[2]string{"h/l", "filter"},
+			[2]string{"Space", "select"},
+			[2]string{"J/K", "scroll info"},
+			[2]string{"Tab", "tab"},
+			[2]string{"U", "sys-update"},
+			[2]string{"v", "layout"},
+			[2]string{"o", "logs"},
+			[2]string{"?", "help"},
+			[2]string{"q", "quit"},
+		)
 	case components.TabRemove:
-		return [][2]string{
+		hints := [][2]string{
 			{"j/k", "move"},
 			{"/", "search"},
-			{"h/l", "filter"},
-			{"Space", "select (" + m.cfg.General.RemoveFlags + ")"},
-			{"c", "cleanup"},
-			{"Tab", "tab"},
-			{"v", "layout"},
-			{"q", "quit"},
 		}
+		if hasQuery {
+			hints = append(hints, [2]string{"Esc", "clear filter"})
+		}
+		return append(hints,
+			[2]string{"h/l", "filter"},
+			[2]string{"Space", "select (" + m.cfg.General.RemoveFlags + ")"},
+			[2]string{"J/K", "scroll info"},
+			[2]string{"c", "cleanup"},
+			[2]string{"Tab", "tab"},
+			[2]string{"v", "layout"},
+			[2]string{"o", "logs"},
+			[2]string{"q", "quit"},
+		)
 	case components.TabUpdates:
 		return [][2]string{
 			{"j/k", "move"},
 			{"Space", "select"},
 			{"a", "all"},
 			{"U", "system update"},
+			{"J/K", "scroll info"},
 			{"R", "refresh"},
 			{"c", "cache"},
 			{"v", "layout"},
+			{"o", "logs"},
 			{"q", "quit"},
 		}
 	case components.TabRepos:
@@ -224,6 +334,7 @@ func (m Model) contextualHints() [][2]string {
 			{"b", "backups"},
 			{"r", "reset"},
 			{"v", "layout"},
+			{"o", "logs"},
 			{"q", "quit"},
 		}
 	default:

@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/exp/teatest/v2"
 
 	"github.com/white-wolf-err/pkgmgr/internal/backend"
@@ -170,8 +172,19 @@ func newTestModel(t *testing.T, dryRun bool) Model {
 
 func waitOutputContains(t *testing.T, tm *teatest.TestModel, substr string) {
 	t.Helper()
+	waitOutputContainsAll(t, tm, substr)
+}
+
+func waitOutputContainsAll(t *testing.T, tm *teatest.TestModel, substrs ...string) {
+	t.Helper()
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
-		return bytes.Contains(bts, []byte(substr))
+		plain := ansi.Strip(string(bts))
+		for _, sub := range substrs {
+			if !bytes.Contains(bts, []byte(sub)) && !strings.Contains(plain, sub) {
+				return false
+			}
+		}
+		return true
 	}, teatest.WithDuration(4*time.Second), teatest.WithCheckInterval(25*time.Millisecond))
 }
 
@@ -179,8 +192,7 @@ func TestTUIQuitAndResponsiveLayouts(t *testing.T) {
 	for _, sz := range [][2]int{{140, 40}, {95, 30}, {72, 24}} {
 		m := newTestModel(t, true)
 		tm := teatest.NewTestModel(t, m, teatest.WithInitialTermSize(sz[0], sz[1]))
-		waitOutputContains(t, tm, "1 Install")
-		waitOutputContains(t, tm, "neovim")
+		waitOutputContainsAll(t, tm, "1 Install", "neovim")
 		// Esc at root must NOT quit; only 'q' quits.
 		tm.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
 		tm.Type("q")
@@ -245,10 +257,10 @@ func TestPreferredRepoSettingAndDetailHangingIndent(t *testing.T) {
 	tm := teatest.NewTestModel(t, m, teatest.WithInitialTermSize(120, 36))
 	waitOutputContains(t, tm, "1 Install")
 
-	// Open Settings, navigate to row 5 (Preferred Repo), cycle to 'extra' via 'l'.
+	// Open Settings, navigate to row 6 (Preferred Repo), cycle to 'extra' via 'l'.
 	tm.Type("s")
 	waitOutputContains(t, tm, "Preferred Repo")
-	tm.Type("jjjjj")
+	tm.Type("jjjjjj")
 	tm.Type("l") // auto -> omarchy
 	tm.Type("l") // omarchy -> core
 	tm.Type("l") // core -> extra
@@ -293,16 +305,16 @@ func TestUIVariationsRenderAndCycle(t *testing.T) {
 func TestLayoutDimensionsInvariant(t *testing.T) {
 	fb := &fakeBackend{
 		available: []backend.Package{
-			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "aether"}, Version: "4.33.0-1", RepoPriority: 1, Installed: true, InstalledVersion: "4.33.0-1", Description: "Theme manager for Omarchy desktop"},
-			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "buzz"}, Version: "0.5.30-1", RepoPriority: 1, Description: "Workspace where humans and AI agents build together"},
-			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "chromium"}, Version: "158.0.8127.107-2", RepoPriority: 1, Installed: true, InstalledVersion: "158.0.8127.88-3", Upgradable: true, Description: "Chromium browser built for Omarchy"},
-			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "firefox"}, Version: "161.0.1-1", RepoPriority: 1, Installed: true, InstalledVersion: "161.0.1-1", Description: "Omarchy customized Firefox browser"},
-			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "firefox"}, Version: "158.0.1-1", RepoPriority: 3, Description: "Fast, Private & Safe Web Browser"},
-			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "jq"}, Version: "1.8.2-1", RepoPriority: 3, Description: "Command-line JSON processor"},
-			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "neovim"}, Version: "0.11.0-1", RepoPriority: 3, Installed: true, InstalledVersion: "0.11.0-1", Description: "Fork of Vim aiming to improve user experience"},
-			{Key: backend.PkgKey{Backend: "pacman", Repo: "core", Scope: "system", Name: "pacman"}, Version: "7.1.0-1", RepoPriority: 2, Installed: true, InstalledVersion: "7.1.0-1", Protected: true, ProtectReason: "HoldPkg", Description: "A library-based package manager with dependency support"},
-			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "ripgrep"}, Version: "14.1.1-1", RepoPriority: 3, Installed: true, InstalledVersion: "14.1.1-1", Description: "Search tool combining usability of ag with speed of ack"},
-			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "vi"}, Version: "1:070224-9", RepoPriority: 1, Installed: true, InstalledVersion: "1:070224-9", Description: "The original ex/vi text editor"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "aether"}, Version: "4.33.0-1", RepoPriority: 1, Installed: true, InstalledVersion: "4.33.0-1", DownloadSize: 13 * 1024 * 1024, Description: "Theme manager for Omarchy desktop"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "buzz"}, Version: "0.5.30-1", RepoPriority: 1, DownloadSize: 97 * 1024 * 1024, Description: "Workspace where humans and AI agents build together"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "chromium"}, Version: "158.0.8127.107-2", RepoPriority: 1, Installed: true, InstalledVersion: "158.0.8127.88-3", Upgradable: true, DownloadSize: 112 * 1024 * 1024, Description: "Chromium browser built for Omarchy"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "firefox"}, Version: "161.0.1-1", RepoPriority: 1, Installed: true, InstalledVersion: "161.0.1-1", DownloadSize: 86 * 1024 * 1024, Description: "Omarchy customized Firefox browser"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "firefox"}, Version: "158.0.1-1", RepoPriority: 3, DownloadSize: 84 * 1024 * 1024, Description: "Fast, Private & Safe Web Browser"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "jq"}, Version: "1.8.2-1", RepoPriority: 3, DownloadSize: 420 * 1024, Description: "Command-line JSON processor"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "neovim"}, Version: "0.11.0-1", RepoPriority: 3, Installed: true, InstalledVersion: "0.11.0-1", DownloadSize: 8 * 1024 * 1024, Description: "Fork of Vim aiming to improve user experience"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "core", Scope: "system", Name: "pacman"}, Version: "7.1.0-1", RepoPriority: 2, Installed: true, InstalledVersion: "7.1.0-1", Protected: true, ProtectReason: "HoldPkg", DownloadSize: 1100 * 1024, Description: "A library-based package manager with dependency support"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "ripgrep"}, Version: "14.1.1-1", RepoPriority: 3, Installed: true, InstalledVersion: "14.1.1-1", DownloadSize: 1800 * 1024, Description: "Search tool combining usability of ag with speed of ack"},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "vi"}, Version: "1:070224-9", RepoPriority: 1, Installed: true, InstalledVersion: "1:070224-9", DownloadSize: 310 * 1024, Description: "The original ex/vi text editor"},
 		},
 		installed: []backend.Package{
 			{Key: backend.PkgKey{Backend: "pacman", Repo: "core", Scope: "system", Name: "pacman"}, Version: "7.1.0-1", Installed: true, Protected: true, ProtectReason: "HoldPkg", Reason: backend.ReasonExplicit},
@@ -321,7 +333,7 @@ func TestLayoutDimensionsInvariant(t *testing.T) {
 
 	dumpDir := os.Getenv("PKGMGR_DUMP_DIR")
 	for _, variant := range config.UIVariants {
-		for _, sz := range [][2]int{{130, 30}, {96, 26}} {
+		for _, sz := range [][2]int{{160, 44}, {130, 30}, {100, 40}, {96, 26}, {48, 48}, {48, 18}} {
 			cfg := config.Default()
 			cfg.General.UIVariant = variant
 			m := NewModel(Options{
@@ -334,6 +346,9 @@ func TestLayoutDimensionsInvariant(t *testing.T) {
 			})
 			m.width = sz[0]
 			m.height = sz[1]
+			inW := m.searchInputWidth(sz[0])
+			m.installInput.SetWidth(inW)
+			m.removeInput.SetWidth(inW)
 			m.repos = fb.repos
 			m.rebuildInstallChips(fb.repos)
 			m.applySnapshot(fb.available, fb.installed, fb.updates)
@@ -341,6 +356,7 @@ func TestLayoutDimensionsInvariant(t *testing.T) {
 			m.detailCache[fb.available[1].Key.String()] = backend.Package{
 				Key:          fb.available[1].Key,
 				Version:      "0.5.30-1",
+				Architecture: "x86_64",
 				Description:  "Workspace where humans and AI agents build together, on a Nostr relay you own",
 				URL:          "https://github.com/block/buzz",
 				Licenses:     []string{"Apache-2.0"},
@@ -363,10 +379,380 @@ func TestLayoutDimensionsInvariant(t *testing.T) {
 				}
 			}
 
-			if dumpDir != "" && sz[0] == 130 {
+			if dumpDir != "" {
 				_ = os.MkdirAll(dumpDir, 0o755)
-				_ = os.WriteFile(filepath.Join(dumpDir, string(variant)+".ansi"), []byte(view), 0o644)
+				_ = os.WriteFile(filepath.Join(dumpDir, fmt.Sprintf("%s_%dx%d.txt", variant, sz[0], sz[1])), []byte(ansi.Strip(view)), 0o644)
 			}
 		}
+	}
+}
+
+func TestModernResponsiveTiledModesSearchAndHistory(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	m := newTestModel(t, true)
+	m.repos = []backend.RepoInfo{
+		{ID: "omarchy", PackageCount: 399},
+		{ID: "core", PackageCount: 250},
+		{ID: "extra", PackageCount: 14000},
+	}
+	m.rebuildInstallChips(m.repos)
+	m.applySnapshot([]backend.Package{
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "0ad"}, Version: "0.28.0-3", DownloadSize: 18 * 1024 * 1024, Description: "Cross-platform RTS game"},
+	}, nil, nil)
+
+	// 1. Wide horizontal tile -> side-by-side (Packages and Package Info on same row).
+	m.width, m.height = 120, 36
+	m.installInput.SetWidth(m.searchInputWidth(m.width))
+	wideView := ansi.Strip(m.View().Content)
+	if !strings.Contains(wideView, "Search [/]") || !strings.Contains(wideView, "Package Info") {
+		t.Fatalf("expected TUI Search [/] box and Package Info in wide mode:\n%s", wideView)
+	}
+	if !strings.Contains(wideView, "▸") || !strings.Contains(wideView, "18.0M") {
+		t.Fatalf("expected polished pointer cursor and size column in wide mode:\n%s", wideView)
+	}
+	if strings.Contains(wideView, "\n| ") {
+		t.Fatalf("unexpected raw pipe selection rail on package row:\n%s", wideView)
+	}
+
+	// 2. Narrow tall tile (e.g. 4-column tile 48x48) -> horizontal split (Packages on top, Package Info below).
+	m.width, m.height = 48, 48
+	m.installInput.SetWidth(m.searchInputWidth(m.width))
+	stackedView := ansi.Strip(m.View().Content)
+	pkgIdx := strings.Index(stackedView, "Packages")
+	infoIdx := strings.Index(stackedView, "Package Info")
+	if pkgIdx < 0 || infoIdx < 0 || infoIdx <= pkgIdx {
+		t.Fatalf("expected Package Info stacked below Packages in 48x48 tiled mode:\n%s", stackedView)
+	}
+
+	// 3. Narrow short tile (48x18) -> no horizontal or vertical space -> hide Package Info.
+	m.width, m.height = 48, 18
+	m.installInput.SetWidth(m.searchInputWidth(m.width))
+	tinyView := ansi.Strip(m.View().Content)
+	if strings.Contains(tinyView, "Package Info") {
+		t.Fatalf("expected Package Info hidden when neither side nor bottom space exists (48x18):\n%s", tinyView)
+	}
+
+	// 4. Verify search focus + beam cursor lands cleanly inside the TUI Search box input line.
+	m.width, m.height = 120, 36
+	m.installInput.SetWidth(m.searchInputWidth(m.width))
+	updated, _ := m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	m = updated.(Model)
+	v := m.View()
+	if v.Cursor == nil {
+		t.Fatalf("expected non-nil beam cursor while search active")
+	}
+	lines := strings.Split(ansi.Strip(v.Content), "\n")
+	if v.Cursor.Position.Y <= 0 || v.Cursor.Position.Y >= len(lines) {
+		t.Fatalf("invalid cursor Y=%d", v.Cursor.Position.Y)
+	}
+	if !strings.Contains(lines[v.Cursor.Position.Y-1], "Search [INSERT]") {
+		t.Fatalf("expected cursor Y=%d to sit right inside Search [INSERT] box; row above was %q", v.Cursor.Position.Y, lines[v.Cursor.Position.Y-1])
+	}
+	x0 := v.Cursor.Position.X
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	m = updated.(Model)
+	if c2 := m.View().Cursor; c2 == nil || c2.Position.X != x0+1 {
+		t.Fatalf("expected cursor X to advance by 1 from %d, got %+v", x0, c2)
+	}
+
+	// 5. Dry-run transaction logs to history and opens cleanly via 'o' Operation History modal.
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = updated.(Model)
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
+	m = updated.(Model)
+	m.opts.DryRun = true
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = updated.(Model)
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = updated.(Model)
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = updated.(Model)
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'o', Text: "o"})
+	m = updated.(Model)
+	histView := ansi.Strip(m.View().Content)
+	if !strings.Contains(histView, "Operation & Install History Log") || !strings.Contains(histView, "DRY_RUN") {
+		t.Fatalf("expected Operation History modal with logged DRY_RUN entry:\n%s", histView)
+	}
+	// Cycle filter All -> Transactions inside Operation History modal.
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'f', Text: "f"})
+	m = updated.(Model)
+	txHist := ansi.Strip(m.View().Content)
+	if !strings.Contains(txHist, "DRY_RUN") || !strings.Contains(txHist, "Cmd:") {
+		t.Fatalf("expected Transactions filter and Cmd inspector inside Operation History modal:\n%s", txHist)
+	}
+}
+
+func TestInAppInteractiveModalFlowInTUI(t *testing.T) {
+	m := newTestModel(t, false)
+	m.width, m.height = 120, 34
+
+	specs := []backend.CommandSpec{{
+		Name:        "sh",
+		Args:        []string{"-c", "printf 'Proceed? [Y/n] '; IFS= read -r ans; printf 'INAPP:%s\\n' \"$ans\""},
+		Description: "In-app interactive test",
+	}}
+	next, cmd := m.launchInteractive(specs, []string{"install:jq"})
+	m = next.(Model)
+	if m.modal != ModalInteractivePTY || m.interactiveSess == nil {
+		t.Fatalf("expected ModalInteractivePTY active, got modal=%v err=%q", m.modal, m.statusMsg)
+	}
+	if cmd == nil {
+		t.Fatalf("expected non-nil command watching interactive PTY")
+	}
+
+	// Wait until prompt renders right inside the TUI View().
+	deadline := time.Now().Add(5 * time.Second)
+	promptShown := false
+	for time.Now().Before(deadline) {
+		v := m.View()
+		plain := ansi.Strip(v.Content)
+		if strings.Contains(plain, "Interactive PTY") && strings.Contains(plain, "Proceed? [Y/n]") {
+			if v.Cursor == nil {
+				t.Fatalf("expected visible terminal cursor inside ModalInteractivePTY while running")
+			}
+			promptShown = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !promptShown {
+		t.Fatalf("timed out waiting for in-app interactive prompt in View():\n%s", ansi.Strip(m.View().Content))
+	}
+
+	// Send 'Y' and Enter directly through Model.Update!
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'Y', Text: "Y"})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+
+	select {
+	case <-m.interactiveSess.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for interactive PTY session to complete")
+	}
+
+	res, _ := m.interactiveSess.Result()
+	next, _ = m.Update(ptyFinishedMsg{res: res})
+	m = next.(Model)
+
+	finishedView := ansi.Strip(m.View().Content)
+	if !strings.Contains(finishedView, "INAPP:Y") || !strings.Contains(finishedView, "Complete") {
+		t.Fatalf("expected INAPP:Y and Complete status in finished modal:\n%s", finishedView)
+	}
+
+	// Pressing Enter closes the finished modal cleanly.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if m.modal != ModalNone || m.interactiveSess != nil {
+		t.Fatalf("expected modal closed and session cleared, got modal=%v", m.modal)
+	}
+}
+
+func TestPersistentSearchSelectionAndDoubleEsc(t *testing.T) {
+	m := newTestModel(t, true)
+	m.width, m.height = 140, 38
+	m.applySnapshot([]backend.Package{
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "firefox"}, Version: "161.0.1-1", RepoPriority: 1},
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "firefox"}, Version: "158.0.1-1", RepoPriority: 3},
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "jq"}, Version: "1.7.1-2", RepoPriority: 3},
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "neovim"}, Version: "0.11.0-1", RepoPriority: 3},
+	}, nil, nil)
+
+	// Enter search, type "firefox", move down to extra/firefox, press Space -> selects while keeping results persistent.
+	next, _ := m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	m = next.(Model)
+	for _, ch := range "firefox" {
+		next, _ = m.Update(tea.KeyPressMsg{Code: ch, Text: string(ch)})
+		m = next.(Model)
+	}
+	m.availMatches = m.availIdx.Search(context.Background(), m.installInput.Value(), m.syncInstallOpts())
+	if len(m.availMatches) != 2 {
+		t.Fatalf("expected 2 firefox matches, got %d", len(m.availMatches))
+	}
+
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	m = next.(Model)
+	if m.installCursor != 1 {
+		t.Fatalf("expected cursor on row 1 after Down, got %d", m.installCursor)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
+	m = next.(Model)
+	if m.installInput.Value() != "firefox" || len(m.availMatches) != 2 {
+		t.Fatalf("expected search query & results persistent after Space, got q=%q len=%d", m.installInput.Value(), len(m.availMatches))
+	}
+	if _, ok := m.queue["pacman:extra:system:firefox"]; !ok {
+		t.Fatalf("expected extra/firefox selected in queue, got %+v", m.queue)
+	}
+
+	// Background catalog sync arriving mid-search must preserve query AND cursor.
+	m.applySnapshot(m.available, m.installed, m.updates)
+	if m.installInput.Value() != "firefox" || len(m.availMatches) != 2 || m.installCursor != 1 {
+		t.Fatalf("expected applySnapshot to preserve query/matches/cursor, got q=%q len=%d cur=%d", m.installInput.Value(), len(m.availMatches), m.installCursor)
+	}
+
+	// Press Enter in search mode -> locks results in Normal mode without launching confirm prematurely.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if m.installSearch || m.modal != ModalNone || m.installInput.Value() != "firefox" {
+		t.Fatalf("expected Enter to lock persistent results in Normal mode, got search=%v modal=%v q=%q", m.installSearch, m.modal, m.installInput.Value())
+	}
+
+	// Press Esc in Normal mode -> clears search and returns to full normal list while keeping queued selection.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(Model)
+	m.availMatches = m.availIdx.Search(context.Background(), m.installInput.Value(), m.syncInstallOpts())
+	if m.installInput.Value() != "" || len(m.availMatches) != 4 {
+		t.Fatalf("expected Esc in Normal mode to clear filter back to 4 pkgs, got q=%q len=%d", m.installInput.Value(), len(m.availMatches))
+	}
+	if _, ok := m.queue["pacman:extra:system:firefox"]; !ok {
+		t.Fatalf("expected queued selection preserved after clearing search")
+	}
+}
+
+func TestLongPackageNamesTiledDescriptionHiddenAndRichDetails(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	m := newTestModel(t, true)
+	pkgs := []backend.Package{
+		{
+			Key:         backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "aarch64-linux-gnu-binutils"},
+			Version:     "2.47-1",
+			Description: "A set of programs to assemble and manipulate binary and object files for the ARM64 target",
+			DownloadSize: 2800 * 1024,
+			RepoPriority: 3,
+		},
+		{
+			Key:          backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "jq"},
+			Version:      "1.8.2-1",
+			Description:  "Command-line JSON processor",
+			DownloadSize: 420 * 1024,
+			RepoPriority: 3,
+		},
+		{
+			Key:          backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "chromium"},
+			Version:      "158.1-1",
+			Description:  "Chromium web browser",
+			DownloadSize: 112 * 1024 * 1024,
+			RepoPriority: 1,
+		},
+	}
+	inst := []backend.Package{
+		{
+			Key:         backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "aarch64-linux-gnu-binutils"},
+			Version:     "2.47-1",
+			Description: "ARM64 binutils installed",
+			Installed:   true,
+			Reason:      backend.ReasonExplicit,
+		},
+		{
+			Key:              backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "chromium"},
+			Version:          "158.0-1",
+			InstalledVersion: "158.0-1",
+			Description:      "Chromium web browser",
+			Installed:        true,
+			Reason:           backend.ReasonExplicit,
+		},
+	}
+	ups := []backend.UpdateItem{
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "chromium"}, CurrentVersion: "158.0-1", NewVersion: "158.1-1"},
+	}
+	m.applySnapshot(pkgs, inst, ups)
+	m.queue[pkgs[1].Key.String()] = backend.TxAction{Op: backend.OpInstall, Pkg: pkgs[1]}
+
+	// 1. Wide full-screen modern layout (200x44): full package name AND description before version AND Selected Packages box.
+	m.width, m.height = 200, 44
+	wideView := ansi.Strip(m.View().Content)
+	if !strings.Contains(wideView, "aarch64-linux-gnu-binutils") {
+		t.Fatalf("expected full package name without truncation in wide mode:\n%s", wideView)
+	}
+	if !strings.Contains(wideView, "DESCRIPTION") || !strings.Contains(wideView, "Selected Packages") {
+		t.Fatalf("expected DESCRIPTION column and Selected Packages panel in wide mode:\n%s", wideView)
+	}
+
+	// 2. Tiled low-real-estate modes (stacked 88x36 and compact 96x26): description column removed, full package name preserved.
+	m.width, m.height = 88, 36
+	tiledView := ansi.Strip(m.View().Content)
+	if strings.Contains(tiledView, "DESCRIPTION") {
+		t.Fatalf("expected DESCRIPTION removed in tiled stacked mode:\n%s", tiledView)
+	}
+	if !strings.Contains(tiledView, "aarch64-linux-gnu-binutils") {
+		t.Fatalf("expected full package name in tiled stacked mode:\n%s", tiledView)
+	}
+
+	m.cfg.General.UIVariant = config.VariantCompact
+	m.width, m.height = 96, 26
+	compactTiled := ansi.Strip(m.View().Content)
+	if strings.Contains(compactTiled, "DESCRIPTION") {
+		t.Fatalf("expected DESCRIPTION removed in narrow tiled compact mode:\n%s", compactTiled)
+	}
+	if !strings.Contains(compactTiled, "aarch64-linux-gnu-binutils") {
+		t.Fatalf("expected full package name in narrow tiled compact mode:\n%s", compactTiled)
+	}
+
+	// 3. Remove tab wide mode shows REPO instead of REASON/VERSION, plus S status indicators (dot/arrow).
+	m.cfg.General.UIVariant = config.VariantModern
+	m.activeTab = components.TabRemove
+	m.width, m.height = 200, 44
+	remView := ansi.Strip(m.View().Content)
+	if strings.Contains(remView, "REASON") || strings.Contains(remView, "VERSION") {
+		t.Fatalf("expected REASON and VERSION columns removed from Remove tab:\n%s", remView)
+	}
+	if !strings.Contains(remView, "REPO") || !strings.Contains(remView, "[extra]") || !strings.Contains(remView, "●") || !strings.Contains(remView, "↑") {
+		t.Fatalf("expected REPO column and installed/update status icons on Remove tab:\n%s", remView)
+	}
+
+	// 3b. Install tab shows prominent S status column right between REPO and PACKAGE,
+	// including Updates chip filtering and reconciled Installed/Upgradable badges.
+	m.activeTab = components.TabInstall
+	instView := ansi.Strip(m.View().Content)
+	if !strings.Contains(instView, "REPO") || !strings.Contains(instView, " S ") || !strings.Contains(instView, "●") || !strings.Contains(instView, "↑") {
+		t.Fatalf("expected prominent S column with ● and ↑ badges on Install tab:\n%s", instView)
+	}
+	// Updates chip (index 2) filters cleanly to chromium only.
+	m.installChipIdx = 2
+	m.availMatches = m.availIdx.Search(context.Background(), "", m.syncInstallOpts())
+	if len(m.availMatches) != 1 || m.available[m.availMatches[0].Index].Key.Name != "chromium" {
+		t.Fatalf("expected Updates chip to filter to chromium only, got %+v", m.availMatches)
+	}
+	m.installChipIdx = 0
+	m.availMatches = m.availIdx.Search(context.Background(), "", m.syncInstallOpts())
+
+	// 4. Rich Package Info card metadata & scrolling.
+	th := theme.New(config.ThemeTerminal, config.IconUnicode, true)
+	richPkg := &backend.Package{
+		Key:           backend.PkgKey{Backend: "pacman", Repo: "core", Scope: "system", Name: "pacman"},
+		Version:       "7.1.0-1",
+		Installed:     true,
+		Reason:        backend.ReasonDependency,
+		InstallScript: "No",
+		SHA256Sum:     "eff2eca0ee72838bf97a262ae923567ac29f6f2588d137bf78d59596cde9c716",
+		Signatures:    "632C3CC0D1C9CAF6",
+		ExtendedData:  "pkgtype=pkg",
+		FileCount:     426,
+		Binaries:      []string{"pacman", "makepkg", "vercmp"},
+		BackupFiles:   []string{"/etc/pacman.conf [modified]"},
+		AlsoInRepos:   []string{"extra (7.1.0-1)"},
+		DependsOn:     []string{"bash", "curl", "glibc"},
+	}
+	card, maxScroll := components.RenderDetailCardView(th, richPkg, components.DetailCardOpts{
+		Width:    60,
+		Height:   12,
+		IsQueued: true,
+		QueuedOp: backend.OpRemove,
+	})
+	if !strings.Contains(card, "[- Queued]") || !strings.Contains(card, "Also In:") {
+		t.Fatalf("expected queued badge and Also In repos in detail card:\n%s", card)
+	}
+	if maxScroll <= 0 {
+		t.Fatalf("expected scrollable overflow for rich detail card at height 12")
+	}
+	scrolledCard, _ := components.RenderDetailCardView(th, richPkg, components.DetailCardOpts{
+		Width:        60,
+		Height:       12,
+		ScrollOffset: maxScroll,
+		IsQueued:     true,
+		QueuedOp:     backend.OpRemove,
+	})
+	if !strings.Contains(scrolledCard, "426 installed file(s)") || !strings.Contains(scrolledCard, "/etc/pacman.conf [modified]") {
+		t.Fatalf("expected installed file count, binaries, and modified backup files after scrolling:\n%s", scrolledCard)
 	}
 }

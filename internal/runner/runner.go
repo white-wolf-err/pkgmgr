@@ -27,8 +27,19 @@ type TxResult struct {
 	ExitCode         int
 	Elapsed          time.Duration
 	Lines            []string
+	AppliedPackages  []string
 	ErrorSummary     string
 	CommandsExecuted []string
+}
+
+func hasSudoBin() bool {
+	_, err := exec.LookPath("sudo")
+	return err == nil
+}
+
+func hasDoasBin() bool {
+	_, err := exec.LookPath("doas")
+	return err == nil
 }
 
 // NeedsSudoPassword reports whether root elevation is needed and `sudo -n`
@@ -39,13 +50,17 @@ func NeedsSudoPassword(specs []backend.CommandSpec) bool {
 	}
 	needsRoot := false
 	for _, s := range specs {
-		if s.NeedsRoot {
+		if s.NeedsRoot || s.NeedsSudoAuth {
 			needsRoot = true
 			break
 		}
 	}
 	if !needsRoot {
 		return false
+	}
+	if !hasSudoBin() && hasDoasBin() {
+		cmd := exec.Command("doas", "-n", "true")
+		return cmd.Run() != nil
 	}
 	cmd := exec.Command("sudo", "-n", "true")
 	return cmd.Run() != nil
@@ -69,13 +84,17 @@ func ValidateSudoPassword(ctx context.Context, password string) error {
 func BuildExecCmd(ctx context.Context, spec backend.CommandSpec, nonInteractive bool) *exec.Cmd {
 	var cmd *exec.Cmd
 	if spec.NeedsRoot && os.Geteuid() != 0 {
+		elevBin := "sudo"
+		if !hasSudoBin() && hasDoasBin() {
+			elevBin = "doas"
+		}
 		args := make([]string, 0, len(spec.Args)+3)
 		if nonInteractive {
 			args = append(args, "-n")
 		}
 		args = append(args, spec.Name)
 		args = append(args, spec.Args...)
-		cmd = exec.CommandContext(ctx, "sudo", args...)
+		cmd = exec.CommandContext(ctx, elevBin, args...)
 	} else {
 		cmd = exec.CommandContext(ctx, spec.Name, spec.Args...)
 	}
@@ -93,8 +112,35 @@ func RunNonInteractive(
 	targets []string,
 	emit func(ProgressEvent),
 ) TxResult {
+	return RunNonInteractiveTracked(ctx, specs, store, nil, "", "transaction", targets, nil, nil, emit)
+}
+
+// RunNonInteractiveTracked executes command specs sequentially while streaming live
+// progress events and recording crash-safe start/package/finish/interrupt entries.
+func RunNonInteractiveTracked(
+	ctx context.Context,
+	specs []backend.CommandSpec,
+	store *history.Store,
+	tracker *history.RunTracker,
+	runID string,
+	operation string,
+	targets []string,
+	planned []string,
+	cancel context.CancelFunc,
+	emit func(ProgressEvent),
+) TxResult {
 	start := time.Now()
 	var res TxResult
+	seenApplied := make(map[string]struct{})
+
+	cmdParts := make([]string, 0, len(specs))
+	for _, s := range specs {
+		cmdParts = append(cmdParts, s.CommandLine())
+	}
+	fullCmd := strings.Join(cmdParts, " && ")
+	if tracker != nil && runID == "" && len(specs) > 0 {
+		runID = tracker.BeginOperation(operation, "non_interactive", fullCmd, targets, planned, cancel)
+	}
 
 	for i, spec := range specs {
 		res.CommandsExecuted = append(res.CommandsExecuted, spec.CommandLine())
@@ -109,6 +155,11 @@ func RunNonInteractive(
 		}
 
 		cmd := BuildExecCmd(ctx, spec, true)
+		cmd.Cancel = func() error {
+			return interruptCmd(cmd)
+		}
+		cmd.WaitDelay = 3 * time.Second
+
 		var reader io.ReadCloser
 		var closeAfterStart io.Closer
 
@@ -131,7 +182,11 @@ func RunNonInteractive(
 			res.ExitCode = -1
 			res.ErrorSummary = err.Error()
 			res.Elapsed = time.Since(start)
-			RecordHistory(store, "non_interactive", spec.CommandLine(), targets, res)
+			if tracker != nil && runID != "" {
+				tracker.FinishOperation(runID, "failed", false, res.ExitCode, res.ErrorSummary, "", res.AppliedPackages)
+			} else {
+				RecordHistory(store, "non_interactive", spec.CommandLine(), targets, res)
+			}
 			return res
 		}
 		_ = closeAfterStart.Close()
@@ -142,11 +197,19 @@ func RunNonInteractive(
 			defer wg.Done()
 			scanOutput(reader, func(line string) {
 				res.Lines = append(res.Lines, line)
-				if emit != nil {
-					ev := ParsePacmanLine(line)
-					if ev.Line != "" {
-						emit(ev)
+				ev := ParsePacmanLine(line)
+				if ev.Kind == EventPkgProgress && ev.PkgAction != "" && ev.PkgName != "" {
+					entry := ev.PkgAction + ":" + ev.PkgName
+					if _, ok := seenApplied[entry]; !ok {
+						seenApplied[entry] = struct{}{}
+						res.AppliedPackages = append(res.AppliedPackages, entry)
 					}
+					if tracker != nil {
+						tracker.RecordPackageChange(ev.PkgAction, ev.PkgName)
+					}
+				}
+				if emit != nil && ev.Line != "" {
+					emit(ev)
 				}
 			})
 		}()
@@ -157,17 +220,27 @@ func RunNonInteractive(
 		_ = reader.Close()
 
 		if waitErr != nil {
-			exitCode := 1
-			var exitErr *exec.ExitError
-			if errors.As(waitErr, &exitErr) {
-				exitCode = exitErr.ExitCode()
-			}
+			exitCode, signaledInt := extractExitStatus(waitErr)
 			res.ExitCode = exitCode
-			res.UserAborted = exitCode == 130
-			res.RetryInteractive = SuggestInteractiveRetry(res.Lines)
-			res.ErrorSummary = extractLastError(res.Lines, waitErr.Error())
+			res.UserAborted = signaledInt || errors.Is(ctx.Err(), context.Canceled)
+			res.RetryInteractive = !res.UserAborted && SuggestInteractiveRetry(res.Lines)
+			if res.UserAborted {
+				res.ErrorSummary = "Transaction interrupted by user (SIGINT)"
+			} else {
+				res.ErrorSummary = extractLastError(res.Lines, waitErr.Error())
+			}
 			res.Elapsed = time.Since(start)
-			RecordHistory(store, "non_interactive", spec.CommandLine(), targets, res)
+			status := "failed"
+			sig := ""
+			if res.UserAborted {
+				status = "interrupted"
+				sig = "SIGINT"
+			}
+			if tracker != nil && runID != "" {
+				tracker.FinishOperation(runID, status, false, res.ExitCode, res.ErrorSummary, sig, res.AppliedPackages)
+			} else {
+				RecordHistory(store, "non_interactive", spec.CommandLine(), targets, res)
+			}
 			return res
 		}
 	}
@@ -175,7 +248,11 @@ func RunNonInteractive(
 	res.Success = true
 	res.Elapsed = time.Since(start)
 	if len(specs) > 0 {
-		RecordHistory(store, "non_interactive", strings.Join(res.CommandsExecuted, " && "), targets, res)
+		if tracker != nil && runID != "" {
+			tracker.FinishOperation(runID, "success", true, 0, "", "", res.AppliedPackages)
+		} else {
+			RecordHistory(store, "non_interactive", strings.Join(res.CommandsExecuted, " && "), targets, res)
+		}
 	}
 	return res
 }
@@ -225,13 +302,26 @@ func RecordHistory(store *history.Store, mode, cmd string, targets []string, res
 	if store == nil {
 		return
 	}
+	status := "failed"
+	sig := ""
+	if res.Success {
+		status = "success"
+	} else if res.UserAborted {
+		status = "interrupted"
+		sig = "SIGINT"
+	}
 	_ = store.AppendTx(history.TxRecord{
+		Event:       "tx_done",
+		Status:      status,
+		Operation:   "transaction",
 		Mode:        mode,
 		Command:     cmd,
 		Targets:     targets,
+		Packages:    res.AppliedPackages,
 		Success:     res.Success,
 		ExitCode:    res.ExitCode,
 		DurationMs:  res.Elapsed.Milliseconds(),
+		Signal:      sig,
 		ErrorDetail: res.ErrorSummary,
 	})
 }

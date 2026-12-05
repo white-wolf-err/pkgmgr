@@ -11,12 +11,14 @@ const (
 	ModalNone ModalKind = iota
 	ModalConfirm
 	ModalProgress
+	ModalInteractivePTY
 	ModalRepoDiff
 	ModalBackups
 	ModalSettings
 	ModalCleanup
 	ModalSudoPrompt
 	ModalHelp
+	ModalHistory
 )
 
 // TabFromString converts CLI --tab values into a TabID.

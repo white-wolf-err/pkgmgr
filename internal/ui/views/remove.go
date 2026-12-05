@@ -1,14 +1,13 @@
 package views
 
 import (
-	"fmt"
 	"strings"
 
 	"charm.land/bubbles/v2/textinput"
-	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/pkgmgr/internal/backend/arch"
 	"github.com/white-wolf-err/pkgmgr/internal/search"
 	"github.com/white-wolf-err/pkgmgr/internal/ui/components"
 	"github.com/white-wolf-err/pkgmgr/internal/ui/theme"
@@ -27,7 +26,7 @@ const (
 
 var RemoveFilterLabels = []string{"All", "Explicit", "Deps", "Foreign", "Orphans"}
 
-// RenderRemoveFilterBar renders the search box, filter pills, and active removal flags.
+// RenderRemoveFilterBar renders the TUI search box, filter pills, and active removal flags.
 func RenderRemoveFilterBar(
 	th theme.Theme,
 	input textinput.Model,
@@ -35,34 +34,28 @@ func RenderRemoveFilterBar(
 	activeFilter int,
 	removeFlags string,
 	width int,
+	height int,
 	showChips bool,
-) string {
-	prefix := th.Muted.Render("/") + " "
-	if searchFocused {
-		prefix = th.Keycap.Render("INSERT") + " "
-	}
+	compactChrome bool,
+) (string, int, int) {
 	flagBadge := th.BadgeRemove.Render("Mode: " + removeFlags)
-	if !showChips {
-		return ansi.Truncate(prefix+input.View()+"   "+flagBadge, width, "…")
-	}
-
-	var chips []string
-	for i, lbl := range RemoveFilterLabels {
-		if i == activeFilter {
-			chips = append(chips, th.FilterActive.Render(lbl))
-		} else {
-			chips = append(chips, th.FilterInactive.Render(lbl))
-		}
-	}
-	chipsLine := strings.Join(chips, " ")
-	combined := prefix + input.View() + "  " + chipsLine + "  " + flagBadge
-	if lipgloss.Width(combined) > width {
-		return ansi.Truncate(prefix+input.View()+"  "+flagBadge, width, "…") + "\n" + ansi.Truncate(chipsLine, width, "…")
-	}
-	return combined
+	return components.RenderSearchAndFilterBar(th, components.SearchFilterBarOpts{
+		InputView:       input.View(),
+		Query:           input.Value(),
+		SearchFocused:   searchFocused,
+		Chips:           RemoveFilterLabels,
+		ActiveChip:      activeFilter,
+		FilterTitle:     "Scope [h/l]",
+		FilterRightMeta: flagBadge,
+		Width:           width,
+		Height:          height,
+		ShowChips:       showChips,
+		CompactChrome:   compactChrome,
+	})
 }
 
-// RenderRemoveList renders installed packages with reason, orphan, and protection badges.
+// RenderRemoveList renders installed packages with repository origin, installed size,
+// optional description, orphan/protection status badge, and a polished cursor bar.
 func RenderRemoveList(
 	th theme.Theme,
 	pkgs []backend.Package,
@@ -78,87 +71,133 @@ func RenderRemoveList(
 		return th.Muted.Render("No installed packages match the active filter."), 0, 0
 	}
 
-	off, end, cur := components.ClampWindow(len(matches), cursor, offset, height)
+	hdrRows := ListHeaderRows(height)
+	dataH := max(1, height-hdrRows)
+	off, end, cur := components.ClampWindow(len(matches), cursor, offset, dataH)
 	innerW := max(26, width-2)
 
-	verW := min(18, max(12, innerW/4))
-	tagW := 11
-	if innerW < 54 {
-		verW = 11
-		tagW = 8
+	repoW := 10
+	if innerW < 52 {
+		repoW = 9
+	}
+	showSize := innerW >= 55
+	sizeW := 0
+	if showSize {
+		sizeW = 7
 	}
 
-	var nameW, descW int
-	if showDesc && innerW >= 82 {
-		nameW = min(28, max(16, innerW/4))
-		descW = max(10, innerW-4-verW-tagW-nameW-5)
-	} else {
-		nameW = max(12, innerW-4-verW-tagW-4)
+	// fixed columns: prefix(3) + repo + sp(1) + badge(1) + sp(1) + [sp(1)+size]
+	fixedNonDesc := 3 + repoW + 1 + 1 + 1
+	if showSize {
+		fixedNonDesc += sizeW + 1
 	}
+	visibleNames := make([]string, 0, end-off)
+	for rowIdx := off; rowIdx < end; rowIdx++ {
+		visibleNames = append(visibleNames, pkgs[matches[rowIdx].Index].Key.Name)
+	}
+	nameW, descW := computeNameDescWidths(visibleNames, fixedNonDesc, showDesc, innerW, 26, 44, 24)
 
 	var lines []string
+	if hdrRows > 0 {
+		hdrCols := "   " + components.PadRight("REPO", repoW) + " S " + components.PadRight("PACKAGE", nameW)
+		if descW > 0 {
+			hdrCols += " " + components.PadRight("DESCRIPTION", descW)
+		}
+		if showSize {
+			hdrCols += " " + components.PadRight("SIZE", sizeW)
+		}
+		lines = append(lines, th.TableHeader.Render(components.PadRight(hdrCols, innerW)))
+	}
+
 	for rowIdx := off; rowIdx < end; rowIdx++ {
 		pkg := pkgs[matches[rowIdx].Index]
 		isCursor := rowIdx == cur
 
-		cursorGlyph := " "
-		if isCursor {
-			cursorGlyph = th.RowRail.Render(th.Icons.Rail)
-		}
-		mark := " "
-		if op, ok := queuedOp(pkg.Key); ok {
-			if op == backend.OpInstall {
-				mark = th.BadgeInstall.Render("+")
+		op, isQueued := queuedOp(pkg.Key)
+		markPlain, markStyled, nameStyle := queuedMarkStyle(th, op, isQueued)
+
+		repo := pkg.Key.Repo
+		if repo == "" {
+			if pkg.Foreign {
+				repo = "foreign"
 			} else {
-				mark = th.BadgeRemove.Render("-")
+				repo = "local"
 			}
 		}
-
-		tagText := pkg.Reason.String()
-		if pkg.Orphan {
-			tagText = th.Icons.Orphan + " orphan"
-		}
-		if pkg.Protected {
-			tagText = th.Icons.Protected + " lock"
-		}
-
+		repoStr := components.PadRight("["+repo+"]", repoW)
 		nameStr := components.PadRight(pkg.Key.Name, nameW)
-		verStr := components.PadRight(pkg.Version, verW)
-		tagStr := components.PadRight(tagText, tagW)
 
-		nameStyled := th.RowNormal.Render(nameStr)
+		szPlain := ""
+		if showSize {
+			szLabel := arch.FormatCompactBytes(pkg.InstalledSize)
+			if szLabel == "" {
+				szLabel = "-"
+			}
+			szPlain = components.PadRight(szLabel, sizeW)
+		}
+
+		badgePlain := " "
+		badgeStyled := " "
+		switch {
+		case pkg.Upgradable:
+			badgePlain = components.PadRight(th.Icons.Update, 1)
+			badgeStyled = th.BadgeUpdate.Render(badgePlain)
+		case pkg.Protected:
+			badgePlain = components.PadRight(th.Icons.Protected, 1)
+			badgeStyled = th.BadgeDanger.Render(badgePlain)
+		case pkg.Orphan:
+			badgePlain = components.PadRight(th.Icons.Orphan, 1)
+			badgeStyled = th.BadgeWarn.Render(badgePlain)
+		case pkg.Installed:
+			badgePlain = components.PadRight(th.Icons.Installed, 1)
+			badgeStyled = th.BadgeInstall.Render(badgePlain)
+		}
+
+		descPlain := ""
+		if descW > 0 {
+			d := pkg.Description
+			if d == "" {
+				d = "—"
+			}
+			descPlain = components.PadRight(d, descW)
+		}
+
 		if isCursor {
-			nameStyled = th.RowActiveName.Render(nameStr)
-		}
-
-		tagStyled := th.Muted.Render(tagStr)
-		if pkg.Protected {
-			tagStyled = th.BadgeDanger.Render(tagStr)
-		} else if pkg.Orphan {
-			tagStyled = th.BadgeWarn.Render(tagStr)
-		}
-
-		if showDesc && descW > 0 {
-			descStr := components.PadRight(pkg.Description, descW)
-			lines = append(lines, fmt.Sprintf("%s%s %s %s %s %s",
-				cursorGlyph,
-				mark,
-				nameStyled,
-				th.Subtitle.Render(verStr),
-				tagStyled,
-				th.Muted.Render(descStr),
-			))
+			rowPlain := th.Icons.Cursor + markPlain + " " + repoStr + " " + badgePlain + " " + nameStr
+			if descW > 0 {
+				rowPlain += " " + descPlain
+			}
+			if showSize {
+				rowPlain += " " + szPlain
+			}
+			lines = append(lines, th.RowActiveRow.Render(components.PadRight(rowPlain, innerW)))
 			continue
 		}
 
-		lines = append(lines, fmt.Sprintf("%s%s %s %s %s",
-			cursorGlyph,
-			mark,
-			nameStyled,
-			th.Subtitle.Render(verStr),
-			tagStyled,
-		))
+		repoStyled := th.BadgeRepo.Render(repoStr)
+		if repo == "aur" || pkg.Key.Backend == "flatpak" || pkg.Key.Backend == "snap" {
+			repoStyled = th.BadgeInfo.Render(repoStr)
+		}
+
+		var b strings.Builder
+		b.WriteString(" ")
+		b.WriteString(markStyled)
+		b.WriteString(" ")
+		b.WriteString(repoStyled)
+		b.WriteString(" ")
+		b.WriteString(badgeStyled)
+		b.WriteString(" ")
+		b.WriteString(nameStyle.Render(nameStr))
+		if descW > 0 {
+			b.WriteString(" ")
+			b.WriteString(th.Muted.Render(descPlain))
+		}
+		if showSize {
+			b.WriteString(" ")
+			b.WriteString(th.Muted.Render(szPlain))
+		}
+		lines = append(lines, ansi.Truncate(b.String(), innerW, "…"))
 	}
-	body := components.AttachScrollbar(th, strings.Join(lines, "\n"), len(matches), off, height, width)
+	body := components.AttachScrollbar(th, strings.Join(lines, "\n"), len(matches)+hdrRows, off, height, width)
 	return body, off, cur
 }

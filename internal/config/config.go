@@ -58,10 +58,21 @@ type Config struct {
 	Priorities PrioritiesConfig `toml:"priorities"`
 }
 
+// AURHelperMode selects AUR helper binary preference or disables AUR integration.
+type AURHelperMode string
+
+const (
+	AURAuto AURHelperMode = "auto"
+	AURParu AURHelperMode = "paru"
+	AURYay  AURHelperMode = "yay"
+	AUROff  AURHelperMode = "off"
+)
+
 // GeneralConfig controls execution mode, defaults, icons, theming, and safety locks.
 type GeneralConfig struct {
 	ExecutionMode     ExecutionMode `toml:"execution_mode"`
 	RemoveFlags       string        `toml:"remove_flags"`
+	AURHelper         AURHelperMode `toml:"aur_helper"`
 	IconMode          IconMode      `toml:"icon_mode"`
 	ThemeMode         ThemeMode     `toml:"theme_mode"`
 	UIVariant         UIVariant     `toml:"ui_variant"`
@@ -82,6 +93,7 @@ func Default() Config {
 		General: GeneralConfig{
 			ExecutionMode:   ExecNonInteractive,
 			RemoveFlags:     "-Rs",
+			AURHelper:       AURAuto,
 			IconMode:        IconAuto,
 			ThemeMode:       ThemeTerminal,
 			UIVariant:       VariantModern,
@@ -157,6 +169,12 @@ func (c *Config) Normalize() {
 	case "-Rs", "-Rns", "-R":
 	default:
 		c.General.RemoveFlags = "-Rs"
+	}
+
+	switch c.General.AURHelper {
+	case AURAuto, AURParu, AURYay, AUROff:
+	default:
+		c.General.AURHelper = AURAuto
 	}
 
 	switch c.General.IconMode {

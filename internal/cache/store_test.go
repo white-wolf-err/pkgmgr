@@ -52,4 +52,25 @@ func TestStoreSaveLoadInvalidate(t *testing.T) {
 	if ok {
 		t.Fatalf("expected cache gone after Invalidate")
 	}
+
+	// Verify per-distro stores inside the same shared directory do not collide.
+	dir := t.TempDir()
+	archStore, err := NewStoreForDistro(dir, "omarchy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alpineStore, err := NewStoreForDistro(dir, "alpine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := archStore.Save(CatalogSnapshot{DistroID: "omarchy", Available: want.Available}); err != nil {
+		t.Fatal(err)
+	}
+	if err := alpineStore.Save(CatalogSnapshot{DistroID: "alpine", Available: []backend.Package{{Key: backend.PkgKey{Backend: "apk", Repo: "alpine", Scope: "system", Name: "apk-tools"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	archLoaded, ok, err := archStore.Load()
+	if err != nil || !ok || len(archLoaded.Available) != 1 || archLoaded.Available[0].Key.Repo != "omarchy" {
+		t.Fatalf("expected isolated omarchy cache intact, got ok=%v err=%v pkgs=%+v", ok, err, archLoaded.Available)
+	}
 }

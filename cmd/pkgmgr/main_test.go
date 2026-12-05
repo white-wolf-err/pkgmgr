@@ -1,0 +1,146 @@
+//go:build linux
+
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/pkgmgr/internal/history"
+)
+
+func openTestPTY(t *testing.T) (*os.File, *os.File) {
+	t.Helper()
+	ptmx, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		t.Skipf("cannot open /dev/ptmx: %v", err)
+	}
+	ptyNum, err := unix.IoctlGetInt(int(ptmx.Fd()), unix.TIOCGPTN)
+	if err != nil {
+		_ = ptmx.Close()
+		t.Fatalf("TIOCGPTN: %v", err)
+	}
+	if err := unix.IoctlSetPointerInt(int(ptmx.Fd()), unix.TIOCSPTLCK, 0); err != nil {
+		_ = ptmx.Close()
+		t.Fatalf("TIOCSPTLCK: %v", err)
+	}
+	pts, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", ptyNum), os.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		_ = ptmx.Close()
+		t.Fatalf("open pts: %v", err)
+	}
+	_ = unix.IoctlSetWinsize(int(pts.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: 30, Col: 100})
+	return ptmx, pts
+}
+
+func TestMainLogsUnexpectedSIGHUPAndSIGTERM(t *testing.T) {
+	if !backend.DetectSystem().HasPacman {
+		t.Skip("pacman binary not present on host")
+	}
+
+	binPath := filepath.Join(t.TempDir(), "pkgmgr-test")
+	build := exec.Command("go", "build", "-o", binPath, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, string(out))
+	}
+
+	for _, tc := range []struct {
+		sig     syscall.Signal
+		wantSig string
+	}{
+		{syscall.SIGHUP, "SIGHUP"},
+		{syscall.SIGTERM, "SIGTERM"},
+	} {
+		t.Run(tc.wantSig, func(t *testing.T) {
+			root := t.TempDir()
+			stateDir := filepath.Join(root, "state")
+			env := append(os.Environ(),
+				"XDG_CONFIG_HOME="+filepath.Join(root, "config"),
+				"XDG_CACHE_HOME="+filepath.Join(root, "cache"),
+				"XDG_STATE_HOME="+stateDir,
+				"XDG_RUNTIME_DIR="+filepath.Join(root, "run"),
+			)
+
+			master, slave := openTestPTY(t)
+			defer master.Close()
+
+			cmd := exec.Command(binPath, "--dry-run", "--allow-root")
+			cmd.Env = env
+			cmd.Stdin = slave
+			cmd.Stdout = slave
+			cmd.Stderr = slave
+			cmd.SysProcAttr = &syscall.SysProcAttr{
+				Setsid:  true,
+				Setctty: true,
+				Ctty:    0,
+			}
+			if err := cmd.Start(); err != nil {
+				_ = slave.Close()
+				t.Fatalf("start pkgmgr: %v", err)
+			}
+			_ = slave.Close()
+
+			// Drain PTY output asynchronously until TUI renders, then send unexpected termination signal.
+			rendered := make(chan struct{})
+			go func() {
+				buf := make([]byte, 4096)
+				var acc strings.Builder
+				signaled := false
+				for {
+					n, err := master.Read(buf)
+					if n > 0 && !signaled {
+						acc.Write(buf[:n])
+						if strings.Contains(acc.String(), "Install") {
+							signaled = true
+							close(rendered)
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+
+			select {
+			case <-rendered:
+			case <-time.After(10 * time.Second):
+				_ = cmd.Process.Kill()
+				t.Fatalf("timed out waiting for TUI initial render")
+			}
+
+			time.Sleep(150 * time.Millisecond)
+			if err := cmd.Process.Signal(tc.sig); err != nil {
+				t.Fatalf("signal %s: %v", tc.wantSig, err)
+			}
+			_ = cmd.Wait()
+
+			store, err := history.NewStore(filepath.Join(stateDir, "pkgmgr"))
+			if err != nil {
+				t.Fatalf("history.NewStore: %v", err)
+			}
+			recs, err := store.ReadRecent(20)
+			if err != nil {
+				t.Fatalf("ReadRecent: %v", err)
+			}
+			if len(recs) < 2 {
+				t.Fatalf("expected session_start + terminated records after %s, got %+v", tc.wantSig, recs)
+			}
+			if recs[0].Event != "session_end" || recs[0].Status != "terminated" || recs[0].Signal != tc.wantSig {
+				t.Fatalf("expected newest record session_end terminated %s, got %+v", tc.wantSig, recs[0])
+			}
+			humanBytes, err := os.ReadFile(store.HumanLogPath())
+			if err != nil || !strings.Contains(string(humanBytes), tc.wantSig) {
+				t.Fatalf("expected operations.log to mention %s; err=%v log=%q", tc.wantSig, err, string(humanBytes))
+			}
+		})
+	}
+}

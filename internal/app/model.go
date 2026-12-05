@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"fmt"
+	"sort"
 	"strings"
 
 	"charm.land/bubbles/v2/spinner"
@@ -12,6 +14,7 @@ import (
 	"github.com/white-wolf-err/pkgmgr/internal/cache"
 	"github.com/white-wolf-err/pkgmgr/internal/config"
 	"github.com/white-wolf-err/pkgmgr/internal/history"
+	"github.com/white-wolf-err/pkgmgr/internal/runner"
 	"github.com/white-wolf-err/pkgmgr/internal/search"
 	"github.com/white-wolf-err/pkgmgr/internal/ui/components"
 	"github.com/white-wolf-err/pkgmgr/internal/ui/modals"
@@ -28,6 +31,7 @@ type Options struct {
 	ConfigPath  string
 	CacheStore  *cache.Store
 	History     *history.Store
+	Tracker     *history.RunTracker
 	InitialTab  components.TabID
 	Variant     config.UIVariant
 	DryRun      bool
@@ -47,6 +51,7 @@ type Model struct {
 	configPath  string
 	cacheStore  *cache.Store
 	history     *history.Store
+	tracker     *history.RunTracker
 
 	width       int
 	height      int
@@ -64,11 +69,14 @@ type Model struct {
 	updates        []backend.UpdateItem
 	availIdx       *search.Index
 	instIdx        *search.Index
-	availMatches   []search.Match
-	instMatches    []search.Match
-	detailCache    map[string]backend.Package
-	detailLoading  bool
-	syncing        bool
+	availMatches    []search.Match
+	instMatches     []search.Match
+	byPkgName       map[string][]backend.Package
+	detailCache     map[string]backend.Package
+	detailLoading   bool
+	detailScroll    int
+	searchNavigated bool
+	syncing         bool
 	syncSpinner    spinner.Model
 	statusMsg      string
 
@@ -110,18 +118,28 @@ type Model struct {
 	queue      map[string]backend.TxAction
 	sysUpgrade bool
 
-	// Overlays
-	confirm       modals.ConfirmState
-	progress      modals.ProgressState
-	progressCh    chan tea.Msg
-	settingsCur   int
-	cleanupCur    int
-	sudoInput     textinput.Model
-	sudoErr       string
-	pendingSpecs  []backend.CommandSpec
-	pendingTarget []string
-	ptyQueue      []backend.CommandSpec
-	ptyTargets    []string
+	// Overlays & lifecycle tracking
+	confirm        modals.ConfirmState
+	progress       modals.ProgressState
+	progressCh     chan tea.Msg
+	txCancel       context.CancelFunc
+	activeTxRunID  string
+	txAborting     bool
+	settingsCur    int
+	cleanupCur     int
+	historyEntries []history.TxRecord
+	historyCursor  int
+	historyFilter  int // 0: All, 1: Transactions, 2: Issues
+	sudoInput      textinput.Model
+	sudoErr        string
+	pendingSpecs    []backend.CommandSpec
+	pendingTarget   []string
+	ptyQueue        []backend.CommandSpec
+	ptyTargets      []string
+	interactiveSess *runner.InteractiveSession
+	ptyScroll       int
+	ptySummary      string
+	ptyResult       *runner.TxResult
 }
 
 // NewModel initializes the Bubble Tea v2 root Model.
@@ -140,8 +158,8 @@ func NewModel(opts Options) Model {
 
 	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
 
-	instIn := newBeamInput("press / to search...", 28, false, true)
-	remIn := newBeamInput("press / to filter...", 26, false, true)
+	instIn := newBeamInput("type / to search packages...", 28, false, true)
+	remIn := newBeamInput("type / to filter installed...", 26, false, true)
 	protIn := textinput.New()
 	protIn.Placeholder = "CONFIRM"
 	protIn.SetWidth(14)
@@ -157,7 +175,13 @@ func NewModel(opts Options) Model {
 	chips := []views.InstallFilterChip{
 		{Label: "All"},
 		{Label: "Installed", OnlyIn: true},
+		{Label: "Updates", OnlyUpd: true},
 		{Label: "Not Installed", NotIn: true},
+	}
+
+	tracker := opts.Tracker
+	if tracker == nil {
+		tracker = history.NewTracker(opts.History)
 	}
 
 	m := Model{
@@ -169,6 +193,7 @@ func NewModel(opts Options) Model {
 		configPath:   opts.ConfigPath,
 		cacheStore:   opts.CacheStore,
 		history:      opts.History,
+		tracker:      tracker,
 		width:        120,
 		height:       34,
 		isDark:       true,
@@ -263,6 +288,42 @@ func (m *Model) queuedOp(key backend.PkgKey) (backend.TxOp, bool) {
 	return act.Op, ok
 }
 
+func (m *Model) sortedQueueActions() []backend.TxAction {
+	if len(m.queue) == 0 {
+		return nil
+	}
+	actions := make([]backend.TxAction, 0, len(m.queue))
+	for _, a := range m.queue {
+		actions = append(actions, a)
+	}
+	rank := func(op backend.TxOp) int {
+		switch op {
+		case backend.OpSystemUpgrade:
+			return 0
+		case backend.OpInstall:
+			return 1
+		case backend.OpUpgrade:
+			return 2
+		case backend.OpRemove:
+			return 3
+		default:
+			return 4
+		}
+	}
+	sort.Slice(actions, func(i, j int) bool {
+		ri, rj := rank(actions[i].Op), rank(actions[j].Op)
+		if ri != rj {
+			return ri < rj
+		}
+		ni, nj := strings.ToLower(actions[i].Pkg.Key.Name), strings.ToLower(actions[j].Pkg.Key.Name)
+		if ni != nj {
+			return ni < nj
+		}
+		return actions[i].Pkg.Key.Repo < actions[j].Pkg.Key.Repo
+	})
+	return actions
+}
+
 func (m *Model) isQueued(key backend.PkgKey) bool {
 	_, ok := m.queue[key.String()]
 	return ok
@@ -286,6 +347,7 @@ func (m *Model) selectedInstallPkg() *backend.Package {
 	if cached, ok := m.detailCache[pkg.Key.String()]; ok {
 		pkg = mergePkgDetail(pkg, cached)
 	}
+	pkg.AlsoInRepos = m.otherReposFor(pkg.Key)
 	return &pkg
 }
 
@@ -298,6 +360,7 @@ func (m *Model) selectedRemovePkg() *backend.Package {
 	if cached, ok := m.detailCache[pkg.Key.String()]; ok {
 		pkg = mergePkgDetail(pkg, cached)
 	}
+	pkg.AlsoInRepos = m.otherReposFor(pkg.Key)
 	return &pkg
 }
 
@@ -310,19 +373,53 @@ func (m *Model) selectedUpdatePkg() *backend.Package {
 		Key:              u.Key,
 		Version:          u.NewVersion,
 		InstalledVersion: u.CurrentVersion,
+		Description:      u.Description,
+		DownloadSize:     u.DownloadSize,
 		Installed:        true,
 		Upgradable:       true,
 	}
 	if cached, ok := m.detailCache[u.Key.String()]; ok {
 		pkg = mergePkgDetail(pkg, cached)
+		if u.NewVersion != "" && (pkg.Version == "" || (pkg.Version == pkg.InstalledVersion && u.NewVersion != u.CurrentVersion)) {
+			pkg.Version = u.NewVersion
+		}
 	}
+	pkg.AlsoInRepos = m.otherReposFor(pkg.Key)
 	return &pkg
+}
+
+func (m *Model) otherReposFor(key backend.PkgKey) []string {
+	alts := m.byPkgName[key.Name]
+	if len(alts) == 0 {
+		return nil
+	}
+	var out []string
+	for _, p := range alts {
+		if p.Key.Repo == "" || p.Key.Repo == key.Repo {
+			continue
+		}
+		if p.Version != "" {
+			out = append(out, fmt.Sprintf("%s (%s)", p.Key.Repo, p.Version))
+		} else {
+			out = append(out, p.Key.Repo)
+		}
+	}
+	return out
 }
 
 func mergePkgDetail(base, detail backend.Package) backend.Package {
 	detail.Installed = base.Installed
 	if base.InstalledVersion != "" {
 		detail.InstalledVersion = base.InstalledVersion
+	}
+	if detail.Description == "" {
+		detail.Description = base.Description
+	}
+	if detail.DownloadSize == 0 {
+		detail.DownloadSize = base.DownloadSize
+	}
+	if detail.InstalledSize == 0 {
+		detail.InstalledSize = base.InstalledSize
 	}
 	detail.Upgradable = base.Upgradable
 	detail.Orphan = base.Orphan
@@ -334,16 +431,44 @@ func mergePkgDetail(base, detail backend.Package) backend.Package {
 	return detail
 }
 
+func chipRepoID(r backend.RepoInfo) string {
+	id := r.ID
+	if r.Backend == "flatpak" {
+		id = strings.TrimSuffix(strings.TrimSuffix(id, " (user)"), " (system)")
+	}
+	return id
+}
+
 func (m *Model) rebuildInstallChips(repos []backend.RepoInfo) {
 	chips := []views.InstallFilterChip{
 		{Label: "All"},
 		{Label: "Installed", OnlyIn: true},
+		{Label: "Updates", OnlyUpd: true},
 		{Label: "Not Installed", NotIn: true},
 	}
+	seenRepo := make(map[string]bool)
 	for _, r := range repos {
+		repoID := chipRepoID(r)
+		if repoID == "" || seenRepo[repoID] {
+			continue
+		}
+		seenRepo[repoID] = true
 		chips = append(chips, views.InstallFilterChip{
-			Label: r.ID,
-			Repo:  r.ID,
+			Label: repoID,
+			Repo:  repoID,
+		})
+	}
+	if m.hasAURChip() && !seenRepo["aur"] {
+		seenRepo["aur"] = true
+		chips = append(chips, views.InstallFilterChip{
+			Label: "aur",
+			Repo:  "aur",
+		})
+	}
+	for _, extraRepo := range m.extraSourceChips(seenRepo) {
+		chips = append(chips, views.InstallFilterChip{
+			Label: extraRepo,
+			Repo:  extraRepo,
 		})
 	}
 	m.installChips = chips
@@ -352,15 +477,47 @@ func (m *Model) rebuildInstallChips(repos []backend.RepoInfo) {
 	}
 }
 
+func (m *Model) extraSourceChips(seen map[string]bool) []string {
+	var out []string
+	extraSeen := make(map[string]bool)
+	for _, p := range m.available {
+		if p.Key.Backend == "flatpak" || p.Key.Backend == "snap" {
+			r := p.Key.Repo
+			if r == "" {
+				r = p.Key.Backend
+			}
+			if !seen[r] && !extraSeen[r] {
+				extraSeen[r] = true
+				out = append(out, r)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (m *Model) hasAURChip() bool {
+	if m.cfg.General.AURHelper != config.AUROff && (m.caps.HasParu || m.caps.HasYay) {
+		return true
+	}
+	for _, p := range m.available {
+		if p.Key.Repo == "aur" || p.Key.Backend == "aur" {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Model) syncInstallOpts() search.FilterOptions {
 	if m.installChipIdx < 0 || m.installChipIdx >= len(m.installChips) {
 		return search.FilterOptions{}
 	}
 	c := m.installChips[m.installChipIdx]
 	return search.FilterOptions{
-		Repo:          c.Repo,
-		OnlyInstalled: c.OnlyIn,
-		OnlyNotInst:   c.NotIn,
+		Repo:           c.Repo,
+		OnlyInstalled:  c.OnlyIn,
+		OnlyNotInst:    c.NotIn,
+		OnlyUpgradable: c.OnlyUpd,
 	}
 }
 
@@ -395,6 +552,10 @@ func (m *Model) applyPreferredRepoPriority() {
 			repo := out[i].Key.Repo
 			if pref != "" && pref != "auto" && repo == pref {
 				out[i].RepoPriority = 0
+			} else if out[i].Key.Backend == "aur" || out[i].Key.Backend == "flatpak" || out[i].Key.Backend == "snap" {
+				if out[i].RepoPriority < 900 {
+					out[i].RepoPriority = 950
+				}
 			} else if len(base) > 0 {
 				if p, ok := base[repo]; ok {
 					out[i].RepoPriority = p
@@ -419,6 +580,24 @@ func (m *Model) updateListLengthsAndClamp() {
 	m.reposOffset, _, m.reposCursor = components.ClampWindow(len(m.repos), m.reposCursor, m.reposOffset, listH)
 }
 
+func (m Model) searchInputWidth(w int) int {
+	if w >= 112 && m.height >= 22 {
+		searchW := min(48, max(34, (w*36)/100))
+		return max(16, searchW-8)
+	}
+	if m.height >= 22 {
+		return max(16, w-10)
+	}
+	return max(16, min(32, w-12))
+}
+
+func (m Model) chromeSpacingLines(h int) int {
+	if h >= 28 && m.cfg.General.UIVariant != config.VariantCompact {
+		return 1
+	}
+	return 0
+}
+
 func (m Model) bodyHeight(w, h int) int {
 	headerLines := 2
 	if m.cfg.General.UIVariant == config.VariantCompact && w >= 100 {
@@ -426,26 +605,58 @@ func (m Model) bodyHeight(w, h int) int {
 	}
 	filterLines := 1
 	showTopChips := !(m.cfg.General.UIVariant == config.VariantWorkbench && w >= 115)
-	if showTopChips && (m.activeTab == components.TabInstall || m.activeTab == components.TabRemove) {
-		if w < 105 {
+	compactChrome := m.cfg.General.UIVariant == config.VariantMinimal || m.cfg.General.UIVariant == config.VariantCompact
+
+	if !compactChrome && h >= 22 {
+		switch m.activeTab {
+		case components.TabInstall, components.TabRemove:
+			if showTopChips && w < 112 {
+				filterLines = 4 // 3-line search box + 1-line filter strip
+			} else {
+				filterLines = 3 // 3-line search box (+ filter box beside it)
+			}
+		default:
+			filterLines = 3
+		}
+	} else if showTopChips && (m.activeTab == components.TabInstall || m.activeTab == components.TabRemove) {
+		if w < 100 {
 			filterLines = 2
 		}
 	}
+	spacerLines := m.chromeSpacingLines(h)
 	footerLines := 2
-	return max(6, h-headerLines-filterLines-footerLines)
+	return max(6, h-headerLines-spacerLines-filterLines-footerLines)
 }
 
 func (m Model) listHeight() int {
 	w := max(40, m.width)
 	h := max(14, m.height)
 	bodyH := m.bodyHeight(w, h)
-	if m.cfg.General.UIVariant == config.VariantCompact && m.showPreview && bodyH >= 12 {
-		return max(5, (bodyH*60)/100-2)
+	var boxH int
+	switch m.cfg.General.UIVariant {
+	case config.VariantCompact:
+		if m.showPreview && bodyH >= 12 {
+			boxH = max(5, (bodyH*60)/100)
+		} else {
+			boxH = bodyH
+		}
+	case config.VariantMinimal:
+		if w < 110 && w >= 80 && m.showPreview {
+			boxH = max(5, (bodyH*55)/100)
+		} else {
+			boxH = bodyH
+		}
+	case config.VariantWorkbench:
+		if w >= 115 {
+			boxH = bodyH
+		} else {
+			_, boxH = resolveModernSplit(w, bodyH, m.showPreview)
+		}
+	default: // Modern
+		_, boxH = resolveModernSplit(w, bodyH, m.showPreview)
 	}
-	if w < 110 && w >= 80 && m.showPreview {
-		return max(5, (bodyH*56)/100-2)
-	}
-	return max(5, bodyH-2)
+	innerH := max(3, boxH-2)
+	return max(3, innerH-views.ListHeaderRows(innerH))
 }
 
 func sameOrder(a, b []string) bool {

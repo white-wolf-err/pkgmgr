@@ -7,13 +7,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/white-wolf-err/pkgmgr/internal/appmeta"
 	"github.com/white-wolf-err/pkgmgr/internal/backend"
 )
 
-const currentSchemaVersion = 1
+const currentSchemaVersion = 5
 
 // CatalogSnapshot represents a cached package catalog and update state.
 type CatalogSnapshot struct {
@@ -21,6 +22,7 @@ type CatalogSnapshot struct {
 	CreatedAt     time.Time
 	DistroID      string
 	RepoOrder     []string
+	Repos         []backend.RepoInfo
 	Available     []backend.Package
 	Installed     []backend.Package
 	Updates       []backend.UpdateItem
@@ -36,7 +38,8 @@ func (s CatalogSnapshot) IsFresh(ttl time.Duration, now time.Time) bool {
 
 // Store reads and writes versioned catalog snapshots atomically.
 type Store struct {
-	dir string
+	dir    string
+	envKey string
 }
 
 // DefaultDir returns $XDG_CACHE_HOME/<app>.
@@ -54,6 +57,12 @@ func DefaultDir() (string, error) {
 
 // NewStore returns a cache Store rooted at dir (or XDG default when dir is empty).
 func NewStore(dir string) (*Store, error) {
+	return NewStoreForDistro(dir, "")
+}
+
+// NewStoreForDistro returns a cache Store keyed by distroID so shared $HOME directories
+// (such as host + Distrobox containers) never overwrite each other's catalog snapshot.
+func NewStoreForDistro(dir, distroID string) (*Store, error) {
 	if dir == "" {
 		var err error
 		dir, err = DefaultDir()
@@ -61,7 +70,21 @@ func NewStore(dir string) (*Store, error) {
 			return nil, err
 		}
 	}
-	return &Store{dir: dir}, nil
+	return &Store{dir: dir, envKey: sanitizeEnvKey(distroID)}, nil
+}
+
+func sanitizeEnvKey(raw string) string {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // Dir returns the cache root directory.
@@ -75,6 +98,9 @@ func (s *Store) CheckupdatesDBDir() string {
 }
 
 func (s *Store) snapshotPath() string {
+	if s.envKey != "" {
+		return filepath.Join(s.dir, "catalog-"+s.envKey+".gob")
+	}
 	return filepath.Join(s.dir, "catalog.gob")
 }
 

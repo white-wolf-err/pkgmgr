@@ -2,9 +2,13 @@ package runner
 
 import (
 	"context"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/pkgmgr/internal/history"
 )
 
 func TestParsePacmanLine(t *testing.T) {
@@ -77,4 +81,51 @@ func TestSuggestInteractiveRetry(t *testing.T) {
 	if SuggestInteractiveRetry([]string{"error: target not found: nonexistentpkg"}) {
 		t.Fatalf("did not expect interactive retry suggestion for missing package")
 	}
+}
+
+func TestRunNonInteractiveTrackedCancellationAndFailure(t *testing.T) {
+	store, err := history.NewStore(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	tracker := history.NewTracker(store)
+
+	// 1. Test SIGINT / context cancellation mid-transaction logs partial installed packages + interrupted.
+	ctx, cancel := context.WithCancel(context.Background())
+	specs := []backend.CommandSpec{{
+		Name:        "sh",
+		Args:        []string{"-c", "printf '(1/2) installing foo...\\n'; sleep 5"},
+		Description: "Install foo",
+	}}
+	res := RunNonInteractiveTracked(ctx, specs, store, tracker, "", "install", []string{"install:foo"}, []string{"foo"}, cancel, func(ev ProgressEvent) {
+		if ev.Kind == EventPkgProgress && ev.PkgName == "foo" {
+			cancel()
+		}
+	})
+	if res.Success || !res.UserAborted {
+		t.Fatalf("expected cancelled run to report UserAborted=true, Success=false; got %+v", res)
+	}
+
+	// 2. Test command failure logs failed status and exit code.
+	failSpecs := []backend.CommandSpec{{
+		Name:        "sh",
+		Args:        []string{"-c", "printf 'error: target not found: bar\\n' >&2; exit 2"},
+		Description: "Install bar",
+	}}
+	failRes := RunNonInteractiveTracked(context.Background(), failSpecs, store, tracker, "", "install", []string{"install:bar"}, []string{"bar"}, nil, nil)
+	if failRes.Success || failRes.ExitCode != 2 || !strings.Contains(failRes.ErrorSummary, "bar") {
+		t.Fatalf("expected exit code 2 failure summary for bar, got %+v", failRes)
+	}
+
+	recs, err := store.ReadRecent(10)
+	if err != nil || len(recs) < 4 {
+		t.Fatalf("expected >=4 history records (starts+dones), got %d err=%v", len(recs), err)
+	}
+	if recs[0].Status != "failed" || recs[0].ExitCode != 2 {
+		t.Fatalf("expected newest record failed exit 2, got %+v", recs[0])
+	}
+	if recs[2].Status != "interrupted" || recs[2].Signal != "SIGINT" || len(recs[2].Packages) != 1 || recs[2].Packages[0] != "installing:foo" {
+		t.Fatalf("expected interrupted record with installing:foo and SIGINT, got %+v", recs[2])
+	}
+	_ = time.Millisecond
 }

@@ -39,7 +39,7 @@ func RenderConfirm(th theme.Theme, st ConfirmState, width, height int) string {
 	b.WriteString(th.Title.Render(title) + "\n\n")
 
 	if st.SysUpgrade {
-		b.WriteString(th.BadgeUpdate.Render("  ~ Full System Update (pacman -Syu)") + "\n")
+		b.WriteString(th.BadgeUpdate.Render("  ~ Full System Update") + "\n")
 	}
 
 	for _, a := range st.Actions {
@@ -53,7 +53,11 @@ func RenderConfirm(th theme.Theme, st ConfirmState, width, height int) string {
 			}
 			b.WriteString(line + "\n")
 		case backend.OpUpgrade:
-			b.WriteString(th.BadgeUpdate.Render("  ~ "+a.Pkg.Key.Name) + "\n")
+			line := th.BadgeUpdate.Render("  ~ "+a.Pkg.Key.Target(true))
+			if a.Pkg.InstalledVersion != "" && a.Pkg.Version != "" {
+				line += " " + th.Muted.Render(a.Pkg.InstalledVersion+" -> "+a.Pkg.Version)
+			}
+			b.WriteString(line + "\n")
 		}
 	}
 
@@ -109,7 +113,7 @@ func RenderConfirm(th theme.Theme, st ConfirmState, width, height int) string {
 
 	modeLabel := "Non-Interactive (clean output)"
 	if st.Interactive {
-		modeLabel = "Interactive PTY (manual prompts)"
+		modeLabel = "Interactive PTY (in-app terminal)"
 	}
 	b.WriteString("\n" + th.Muted.Render("Mode: ") + th.BadgeInfo.Render(modeLabel) + "\n\n")
 

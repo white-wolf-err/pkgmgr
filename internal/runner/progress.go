@@ -39,8 +39,8 @@ type ProgressEvent struct {
 
 var (
 	rePkgTotal       = regexp.MustCompile(`^Packages?\s*\((\d+)\)`)
-	rePkgStepCounted = regexp.MustCompile(`^\((\d+)/(\d+)\)\s+(installing|upgrading|reinstalling|removing|downgrading)\s+([^\s.]+)\.{0,3}$`)
-	rePkgStepPlain   = regexp.MustCompile(`^(installing|upgrading|reinstalling|removing|downgrading)\s+([^\s.]+)\.{0,3}$`)
+	rePkgStepCounted = regexp.MustCompile(`(?i)^\((\d+)/(\d+)\)\s+(installing|upgrading|reinstalling|removing|purging|deleting|downgrading)\s+([^\s.(]+)\.{0,3}`)
+	rePkgStepPlain   = regexp.MustCompile(`(?i)^(installing|upgrading|reinstalling|removing|purging|setting up|unpacking|erasing)\s*:?\s+([^\s.(]+)\.{0,3}`)
 	reHookStep       = regexp.MustCompile(`^\((\d+)/(\d+)\)\s+(.+)$`)
 	reDownloading    = regexp.MustCompile(`^([^\s]+)\s+downloading\.\.\.$`)
 )
@@ -75,7 +75,7 @@ func ParsePacmanLine(line string) ProgressEvent {
 		tot, _ := strconv.Atoi(m[2])
 		return ProgressEvent{
 			Kind:      EventPkgProgress,
-			PkgAction: m[3],
+			PkgAction: strings.ToLower(m[3]),
 			PkgName:   m[4],
 			Current:   cur,
 			Total:     tot,
@@ -84,9 +84,16 @@ func ParsePacmanLine(line string) ProgressEvent {
 	}
 
 	if m := rePkgStepPlain.FindStringSubmatch(clean); len(m) == 3 {
+		act := strings.ToLower(m[1])
+		switch act {
+		case "setting up", "unpacking":
+			act = "installing"
+		case "purging", "erasing":
+			act = "removing"
+		}
 		return ProgressEvent{
 			Kind:      EventPkgProgress,
-			PkgAction: m[1],
+			PkgAction: act,
 			PkgName:   m[2],
 			Line:      clean,
 		}

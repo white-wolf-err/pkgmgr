@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,16 @@ import (
 )
 
 func openPTY() (master *os.File, slave *os.File, err error) {
+	return openPTYWithSize(100, 32)
+}
+
+func openPTYWithSize(cols, rows int) (master *os.File, slave *os.File, err error) {
+	if cols <= 0 {
+		cols = 100
+	}
+	if rows <= 0 {
+		rows = 32
+	}
 	ptmx, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, err
@@ -38,12 +49,22 @@ func openPTY() (master *os.File, slave *os.File, err error) {
 	}
 
 	_ = unix.IoctlSetWinsize(int(pts.Fd()), unix.TIOCSWINSZ, &unix.Winsize{
-		Row: 32,
-		Col: 100,
+		Row: uint16(rows),
+		Col: uint16(cols),
 	})
 
 	cleanupMaster = false
 	return ptmx, pts, nil
+}
+
+func resizePTY(master *os.File, cols, rows int) {
+	if master == nil || cols <= 0 || rows <= 0 {
+		return
+	}
+	_ = unix.IoctlSetWinsize(int(master.Fd()), unix.TIOCSWINSZ, &unix.Winsize{
+		Row: uint16(rows),
+		Col: uint16(cols),
+	})
 }
 
 func attachPTY(cmd *exec.Cmd, slave *os.File) {
@@ -55,4 +76,33 @@ func attachPTY(cmd *exec.Cmd, slave *os.File) {
 		Setctty: true,
 		Ctty:    0,
 	}
+}
+
+func interruptCmd(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGINT); err == nil {
+		return nil
+	}
+	return cmd.Process.Signal(os.Interrupt)
+}
+
+func extractExitStatus(waitErr error) (exitCode int, interrupted bool) {
+	exitCode = 1
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) {
+		exitCode = exitErr.ExitCode()
+		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			sig := ws.Signal()
+			exitCode = 128 + int(sig)
+			if sig == syscall.SIGINT {
+				interrupted = true
+			}
+		}
+	}
+	if exitCode == 130 {
+		interrupted = true
+	}
+	return exitCode, interrupted
 }
