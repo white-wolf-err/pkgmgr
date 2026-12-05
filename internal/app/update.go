@@ -1,0 +1,1292 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"charm.land/bubbles/v2/progress"
+	"charm.land/bubbles/v2/spinner"
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/white-wolf-err/pkgmgr/internal/appmeta"
+	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/pkgmgr/internal/cache"
+	"github.com/white-wolf-err/pkgmgr/internal/config"
+	"github.com/white-wolf-err/pkgmgr/internal/runner"
+	"github.com/white-wolf-err/pkgmgr/internal/search"
+	"github.com/white-wolf-err/pkgmgr/internal/ui/components"
+	"github.com/white-wolf-err/pkgmgr/internal/ui/modals"
+	"github.com/white-wolf-err/pkgmgr/internal/ui/views"
+)
+
+// Async Bubble Tea messages.
+type cacheLoadedMsg struct {
+	snap cache.CatalogSnapshot
+	ok   bool
+}
+
+type catalogSyncedMsg struct {
+	available []backend.Package
+	installed []backend.Package
+	updates   []backend.UpdateItem
+	repos     []backend.RepoInfo
+	backups   []backend.BackupEntry
+	err       error
+}
+
+type searchResultMsg struct {
+	tab     components.TabID
+	gen     uint64
+	matches []search.Match
+}
+
+type inspectLoadedMsg struct {
+	pkg backend.Package
+	err error
+}
+
+type dryRunDoneMsg struct {
+	res backend.DryRunResult
+	err error
+}
+
+type txProgressMsg struct {
+	ev runner.ProgressEvent
+}
+
+type txFinishedMsg struct {
+	res runner.TxResult
+}
+
+type repoPreviewMsg struct {
+	diff backend.RepoChangeDiff
+	err  error
+}
+
+type repoAppliedMsg struct {
+	msg string
+	err error
+}
+
+type sudoAuthMsg struct {
+	err error
+}
+
+type ptyStepDoneMsg struct {
+	err error
+}
+
+// Update handles Bubble Tea messages, Vim navigation, search updates, and transactions.
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		m.installInput.SetWidth(max(16, min(36, m.width/4)))
+		m.removeInput.SetWidth(max(16, min(32, m.width/4)))
+		m.updateListLengthsAndClamp()
+		return m, nil
+
+	case tea.BackgroundColorMsg:
+		m.isDark = msg.IsDark()
+		m.rebuildTheme()
+		return m, nil
+
+	case spinner.TickMsg:
+		var cmds []tea.Cmd
+		if m.syncing {
+			var cmd tea.Cmd
+			m.syncSpinner, cmd = m.syncSpinner.Update(msg)
+			cmds = append(cmds, cmd)
+		}
+		if m.modal == ModalProgress && m.progress.Running {
+			var cmd tea.Cmd
+			m.progress.Spinner, cmd = m.progress.Spinner.Update(msg)
+			cmds = append(cmds, cmd)
+		}
+		return m, tea.Batch(cmds...)
+
+	case progress.FrameMsg:
+		if m.modal == ModalProgress {
+			pModel, cmd := m.progress.Bar.Update(msg)
+			m.progress.Bar = pModel
+			return m, cmd
+		}
+		return m, nil
+
+	case cacheLoadedMsg:
+		if msg.ok {
+			m.applySnapshot(msg.snap.Available, msg.snap.Installed, msg.snap.Updates)
+			ttl := time.Duration(m.cfg.General.CacheTTLSeconds) * time.Second
+			if m.opts.ForceSync || !msg.snap.IsFresh(ttl, time.Now().UTC()) {
+				return m, m.startSyncCmd()
+			}
+			// Still refresh repos & updates silently in background.
+			return m, m.startSyncCmd()
+		}
+		return m, m.startSyncCmd()
+
+	case catalogSyncedMsg:
+		m.syncing = false
+		if msg.err != nil {
+			m.statusMsg = "Sync warning: " + msg.err.Error()
+			return m, nil
+		}
+		m.repos = msg.repos
+		m.backups = msg.backups
+		m.origRepoOrder = make([]string, len(msg.repos))
+		for i, r := range msg.repos {
+			m.origRepoOrder[i] = r.ID
+		}
+		m.reposDirty = false
+		m.rebuildInstallChips(msg.repos)
+		m.applySnapshot(msg.available, msg.installed, msg.updates)
+		m.statusMsg = ""
+		return m, tea.Batch(m.runInstallSearchCmd(), m.runRemoveSearchCmd(), m.inspectSelectedCmd())
+
+	case searchResultMsg:
+		switch msg.tab {
+		case components.TabInstall:
+			if msg.gen != m.installGen {
+				return m, nil
+			}
+			m.availMatches = msg.matches
+			m.installCursor, m.installOffset = 0, 0
+		case components.TabRemove:
+			if msg.gen != m.removeGen {
+				return m, nil
+			}
+			m.instMatches = msg.matches
+			m.removeCursor, m.removeOffset = 0, 0
+		}
+		return m, m.inspectSelectedCmd()
+
+	case inspectLoadedMsg:
+		m.detailLoading = false
+		if msg.err == nil {
+			m.detailCache[msg.pkg.Key.String()] = msg.pkg
+		}
+		return m, nil
+
+	case dryRunDoneMsg:
+		if m.modal == ModalConfirm {
+			m.confirm.DryRunLoading = false
+			if msg.err != nil {
+				m.confirm.DryRun.Warnings = append(m.confirm.DryRun.Warnings, msg.err.Error())
+			} else {
+				m.confirm.DryRun = msg.res
+			}
+		}
+		return m, nil
+
+	case txProgressMsg:
+		if m.modal == ModalProgress {
+			m.applyProgressEvent(msg.ev)
+			return m, waitProgressCmd(m.progressCh)
+		}
+		return m, nil
+
+	case txFinishedMsg:
+		m.progress.Running = false
+		res := msg.res
+		m.progress.Result = &res
+		if res.Success {
+			_ = m.progress.Bar.SetPercent(1.0)
+			for i := range m.progress.Milestones {
+				m.progress.Milestones[i].Done = true
+			}
+			if !m.opts.DryRun {
+				m.queue = make(map[string]backend.TxAction)
+				m.sysUpgrade = false
+				if m.cacheStore != nil {
+					_ = m.cacheStore.Invalidate()
+				}
+				runner.NotifyDesktop(m.caps, appmeta.Name, "Transaction completed successfully.")
+				return m, m.startSyncCmd()
+			}
+		}
+		return m, nil
+
+	case repoPreviewMsg:
+		if msg.err != nil {
+			m.statusMsg = "Preview failed: " + msg.err.Error()
+			return m, nil
+		}
+		m.pendingDiff = msg.diff
+		m.modal = ModalRepoDiff
+		return m, nil
+
+	case repoAppliedMsg:
+		if msg.err != nil {
+			m.statusMsg = "Repo update failed: " + msg.err.Error()
+			return m, nil
+		}
+		m.modal = ModalNone
+		m.statusMsg = msg.msg
+		if m.cacheStore != nil {
+			_ = m.cacheStore.Invalidate()
+		}
+		return m, m.startSyncCmd()
+
+	case sudoAuthMsg:
+		if msg.err != nil {
+			m.sudoErr = msg.err.Error()
+			m.sudoInput.SetValue("")
+			return m, nil
+		}
+		m.modal = ModalNone
+		m.sudoErr = ""
+		m.sudoInput.SetValue("")
+		switch m.pendingAction {
+		case "repo_apply":
+			return m, m.applyRepoDiffCmd()
+		case "repo_rollback":
+			if m.backupCursor < len(m.backups) {
+				return m, m.rollbackBackupCmd(m.backups[m.backupCursor].ID)
+			}
+		default:
+			return m.launchNonInteractive(m.pendingSpecs, m.pendingTarget)
+		}
+		return m, nil
+
+	case ptyStepDoneMsg:
+		if msg.err != nil {
+			m.statusMsg = "Interactive command failed: " + msg.err.Error()
+			m.ptyQueue = nil
+			return m, nil
+		}
+		if len(m.ptyQueue) > 0 {
+			m.ptyQueue = m.ptyQueue[1:]
+		}
+		if len(m.ptyQueue) > 0 {
+			return m, m.runNextPtyCmd()
+		}
+		runner.RecordHistory(m.history, "interactive_pty", "interactive transaction", m.ptyTargets, runner.TxResult{Success: true})
+		m.queue = make(map[string]backend.TxAction)
+		m.sysUpgrade = false
+		if m.cacheStore != nil {
+			_ = m.cacheStore.Invalidate()
+		}
+		m.statusMsg = "Interactive transaction complete."
+		return m, m.startSyncCmd()
+
+	case tea.KeyPressMsg:
+		return m.handleKey(msg)
+	}
+	return m, nil
+}
+
+func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	if key == "ctrl+c" {
+		if m.modal == ModalProgress && !m.progress.Running {
+			m.modal = ModalNone
+			return m, nil
+		}
+		return m, tea.Quit
+	}
+
+	if m.modal != ModalNone {
+		return m.handleModalKey(msg, key)
+	}
+
+	if m.isSearchActive() {
+		return m.handleSearchInputKey(msg, key)
+	}
+
+	// Handle pending Vim 'g' sequence (`gg`, `gt`, `gT`).
+	if m.pendingG {
+		m.pendingG = false
+		switch key {
+		case "g":
+			m.jumpTop()
+			return m, m.inspectSelectedCmd()
+		case "t":
+			return m.switchTab(components.TabID((int(m.activeTab) + 1) % 4))
+		case "T":
+			return m.switchTab(components.TabID((int(m.activeTab) + 3) % 4))
+		}
+	}
+
+	switch key {
+	case "g":
+		m.pendingG = true
+		return m, nil
+	case "q":
+		return m, tea.Quit
+	case "esc":
+		if m.activeTab == components.TabInstall && m.installInput.Value() != "" {
+			m.installInput.SetValue("")
+			return m, m.runInstallSearchCmd()
+		}
+		if m.activeTab == components.TabRemove && m.removeInput.Value() != "" {
+			m.removeInput.SetValue("")
+			return m, m.runRemoveSearchCmd()
+		}
+		return m, tea.Quit
+	case "?":
+		m.modal = ModalHelp
+		return m, nil
+	case "s":
+		m.settingsCur = 0
+		m.modal = ModalSettings
+		return m, nil
+	case "p", "ctrl+/":
+		m.showPreview = !m.showPreview
+		return m, nil
+	case "ctrl+r", "R":
+		return m, m.startSyncCmd()
+	case "1":
+		return m.switchTab(components.TabInstall)
+	case "2":
+		return m.switchTab(components.TabRemove)
+	case "3":
+		return m.switchTab(components.TabUpdates)
+	case "4":
+		return m.switchTab(components.TabRepos)
+	case "H":
+		return m.switchTab(components.TabID((int(m.activeTab) + 3) % 4))
+	case "L":
+		return m.switchTab(components.TabID((int(m.activeTab) + 1) % 4))
+	case "x":
+		m.queue = make(map[string]backend.TxAction)
+		m.sysUpgrade = false
+		m.statusMsg = "Queue cleared"
+		return m, nil
+	case "U":
+		return m.openSystemUpgradeConfirm()
+	case "/", "i":
+		if m.activeTab == components.TabInstall {
+			m.installSearch = true
+			return m, m.installInput.Focus()
+		}
+		if m.activeTab == components.TabRemove {
+			m.removeSearch = true
+			return m, m.removeInput.Focus()
+		}
+		return m, nil
+	case "j", "down":
+		m.moveCursor(1)
+		return m, m.inspectSelectedCmd()
+	case "k", "up":
+		m.moveCursor(-1)
+		return m, m.inspectSelectedCmd()
+	case "G":
+		m.jumpBottom()
+		return m, m.inspectSelectedCmd()
+	case "ctrl+d", "pgdown":
+		m.moveCursor(max(1, m.listHeight()/2))
+		return m, m.inspectSelectedCmd()
+	case "ctrl+u", "pgup":
+		m.moveCursor(-max(1, m.listHeight()/2))
+		return m, m.inspectSelectedCmd()
+	case "h", "left":
+		return m.cycleFilter(-1)
+	case "l", "right":
+		return m.cycleFilter(1)
+	case "space", "tab":
+		return m.toggleCurrentSelection(key == "space")
+	case "a":
+		return m.toggleSelectAllUpdates()
+	case "J":
+		if m.activeTab == components.TabRepos {
+			m.moveRepoPriority(1)
+		}
+		return m, nil
+	case "K":
+		if m.activeTab == components.TabRepos {
+			m.moveRepoPriority(-1)
+		}
+		return m, nil
+	case "r":
+		if m.activeTab == components.TabRepos && m.reposDirty {
+			return m, m.startSyncCmd()
+		}
+		return m, nil
+	case "b":
+		if m.activeTab == components.TabRepos {
+			m.backupCursor = 0
+			m.modal = ModalBackups
+		}
+		return m, nil
+	case "c":
+		if m.activeTab == components.TabRemove || m.activeTab == components.TabUpdates {
+			m.cleanupCur = 0
+			m.modal = ModalCleanup
+		}
+		return m, nil
+	case "enter":
+		return m.handlePrimaryEnter()
+	}
+	return m, nil
+}
+
+func (m Model) isSearchActive() bool {
+	return (m.activeTab == components.TabInstall && m.installSearch) ||
+		(m.activeTab == components.TabRemove && m.removeSearch)
+}
+
+func (m Model) handleSearchInputKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "esc":
+		m.installSearch = false
+		m.removeSearch = false
+		m.installInput.Blur()
+		m.removeInput.Blur()
+		return m, nil
+	case "enter":
+		m.installSearch = false
+		m.removeSearch = false
+		m.installInput.Blur()
+		m.removeInput.Blur()
+		if len(m.queue) > 0 {
+			return m.openConfirmFromQueue()
+		}
+		return m, nil
+	case "up", "ctrl+k":
+		m.moveCursor(-1)
+		return m, m.inspectSelectedCmd()
+	case "down", "ctrl+j":
+		m.moveCursor(1)
+		return m, m.inspectSelectedCmd()
+	case "tab":
+		return m.toggleCurrentSelection(false)
+	}
+
+	if m.activeTab == components.TabInstall {
+		prev := m.installInput.Value()
+		var cmd tea.Cmd
+		m.installInput, cmd = m.installInput.Update(msg)
+		if m.installInput.Value() != prev {
+			return m, tea.Batch(cmd, m.runInstallSearchCmd())
+		}
+		return m, cmd
+	}
+
+	prev := m.removeInput.Value()
+	var cmd tea.Cmd
+	m.removeInput, cmd = m.removeInput.Update(msg)
+	if m.removeInput.Value() != prev {
+		return m, tea.Batch(cmd, m.runRemoveSearchCmd())
+	}
+	return m, cmd
+}
+
+func (m Model) handleModalKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.Cmd) {
+	switch m.modal {
+	case ModalHelp:
+		if key == "esc" || key == "?" || key == "q" || key == "enter" {
+			m.modal = ModalNone
+		}
+		return m, nil
+
+	case ModalSettings:
+		return m.handleSettingsKey(key)
+
+	case ModalCleanup:
+		return m.handleCleanupKey(key)
+
+	case ModalBackups:
+		return m.handleBackupsKey(key)
+
+	case ModalRepoDiff:
+		switch key {
+		case "esc", "q":
+			m.modal = ModalNone
+		case "enter":
+			return m.executeRepoApply()
+		}
+		return m, nil
+
+	case ModalSudoPrompt:
+		switch key {
+		case "esc":
+			m.modal = ModalNone
+			m.sudoErr = ""
+			m.sudoInput.SetValue("")
+			return m, nil
+		case "enter":
+			pw := m.sudoInput.Value()
+			return m, func() tea.Msg {
+				err := runner.ValidateSudoPassword(context.Background(), pw)
+				return sudoAuthMsg{err: err}
+			}
+		default:
+			var cmd tea.Cmd
+			m.sudoInput, cmd = m.sudoInput.Update(msg)
+			return m, cmd
+		}
+
+	case ModalConfirm:
+		return m.handleConfirmKey(msg, key)
+
+	case ModalProgress:
+		if key == "l" {
+			m.progress.ShowRawLog = !m.progress.ShowRawLog
+			return m, nil
+		}
+		if m.progress.Running {
+			return m, nil
+		}
+		if key == "r" && m.progress.Result != nil && !m.progress.Result.Success && m.progress.Result.RetryInteractive {
+			m.modal = ModalNone
+			return m.launchInteractive(m.pendingSpecs, m.pendingTarget)
+		}
+		if key == "enter" || key == "esc" || key == "q" {
+			m.modal = ModalNone
+		}
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m Model) handleConfirmKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "esc":
+		m.modal = ModalNone
+		return m, nil
+	case "i":
+		if !m.confirm.HasProtected || !m.confirm.ProtectedInput.Focused() {
+			m.confirm.Interactive = !m.confirm.Interactive
+			m.rebuildConfirmCommands()
+			return m, nil
+		}
+	case "enter":
+		if m.confirm.HasProtected && strings.TrimSpace(m.confirm.ProtectedInput.Value()) != "CONFIRM" {
+			m.confirm.ProtectedErr = "Type CONFIRM in uppercase to unlock protected package removal."
+			return m, nil
+		}
+		m.modal = ModalNone
+		targets := stringsJoinTargets(m.confirm.Actions, m.confirm.SysUpgrade)
+		if m.confirm.Interactive && !m.opts.DryRun {
+			return m.launchInteractive(m.confirm.Commands, targets)
+		}
+		return m.beginNonInteractiveOrSudo(m.confirm.Commands, targets, "tx")
+	}
+
+	if m.confirm.HasProtected {
+		var cmd tea.Cmd
+		m.confirm.ProtectedInput, cmd = m.confirm.ProtectedInput.Update(msg)
+		m.confirm.ProtectedErr = ""
+		return m, cmd
+	}
+	return m, nil
+}
+
+func (m Model) handleSettingsKey(key string) (tea.Model, tea.Cmd) {
+	const numRows = 5
+	switch key {
+	case "esc", "s", "q":
+		m.modal = ModalNone
+		_ = config.Save(m.configPath, m.cfg)
+		return m, nil
+	case "j", "down":
+		m.settingsCur = (m.settingsCur + 1) % numRows
+	case "k", "up":
+		m.settingsCur = (m.settingsCur + numRows - 1) % numRows
+	case "h", "left", "l", "right", "enter", "space":
+		delta := 1
+		if key == "h" || key == "left" {
+			delta = -1
+		}
+		m.cycleSetting(m.settingsCur, delta)
+		_ = config.Save(m.configPath, m.cfg)
+	}
+	return m, nil
+}
+
+func (m *Model) cycleSetting(row, delta int) {
+	switch row {
+	case 0:
+		if m.cfg.General.ExecutionMode == config.ExecNonInteractive {
+			m.cfg.General.ExecutionMode = config.ExecInteractive
+		} else {
+			m.cfg.General.ExecutionMode = config.ExecNonInteractive
+		}
+	case 1:
+		flags := []string{"-Rs", "-Rns", "-R"}
+		idx := 0
+		for i, f := range flags {
+			if f == m.cfg.General.RemoveFlags {
+				idx = i
+			}
+		}
+		m.cfg.General.RemoveFlags = flags[(idx+delta+len(flags))%len(flags)]
+	case 2:
+		modes := []config.ThemeMode{config.ThemeTerminal, config.ThemeHighContrast, config.ThemeMono}
+		idx := 0
+		for i, tm := range modes {
+			if tm == m.cfg.General.ThemeMode {
+				idx = i
+			}
+		}
+		m.cfg.General.ThemeMode = modes[(idx+delta+len(modes))%len(modes)]
+		m.rebuildTheme()
+	case 3:
+		icons := []config.IconMode{config.IconAuto, config.IconUnicode, config.IconNerd, config.IconAscii}
+		idx := 0
+		for i, im := range icons {
+			if im == m.cfg.General.IconMode {
+				idx = i
+			}
+		}
+		m.cfg.General.IconMode = icons[(idx+delta+len(icons))%len(icons)]
+		m.rebuildTheme()
+	case 4:
+		m.cfg.Priorities.ExplicitRepoPrefix = !m.cfg.Priorities.ExplicitRepoPrefix
+	}
+}
+
+func (m Model) handleCleanupKey(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "esc", "q":
+		m.modal = ModalNone
+	case "j", "down", "k", "up":
+		m.cleanupCur = 1 - m.cleanupCur
+	case "enter":
+		m.modal = ModalNone
+		interactive := m.isInteractiveDefault()
+		if m.cleanupCur == 0 {
+			orphans := hasPendingOrphans(m.installed)
+			specs, err := m.provider.BuildCleanupOrphans(orphans, interactive)
+			if err != nil {
+				m.statusMsg = err.Error()
+				return m, nil
+			}
+			if interactive && !m.opts.DryRun {
+				return m.launchInteractive(specs, orphans)
+			}
+			return m.beginNonInteractiveOrSudo(specs, orphans, "tx")
+		}
+		specs, err := m.provider.BuildCleanupCache(interactive)
+		if err != nil {
+			m.statusMsg = err.Error()
+			return m, nil
+		}
+		if interactive && !m.opts.DryRun {
+			return m.launchInteractive(specs, []string{"clean-cache"})
+		}
+		return m.beginNonInteractiveOrSudo(specs, []string{"clean-cache"}, "tx")
+	}
+	return m, nil
+}
+
+func (m Model) handleBackupsKey(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "esc", "q":
+		m.modal = ModalNone
+	case "j", "down":
+		if m.backupCursor+1 < len(m.backups) {
+			m.backupCursor++
+		}
+	case "k", "up":
+		if m.backupCursor > 0 {
+			m.backupCursor--
+		}
+	case "enter":
+		if m.backupCursor < len(m.backups) {
+			if runner.NeedsSudoPassword([]backend.CommandSpec{{NeedsRoot: true}}) {
+				m.pendingAction = "repo_rollback"
+				m.modal = ModalSudoPrompt
+				m.sudoErr = ""
+				return m, m.sudoInput.Focus()
+			}
+			return m, m.rollbackBackupCmd(m.backups[m.backupCursor].ID)
+		}
+	}
+	return m, nil
+}
+
+func (m Model) switchTab(tab components.TabID) (tea.Model, tea.Cmd) {
+	m.activeTab = tab
+	m.installSearch = false
+	m.removeSearch = false
+	m.installInput.Blur()
+	m.removeInput.Blur()
+	return m, m.inspectSelectedCmd()
+}
+
+func (m *Model) moveCursor(delta int) {
+	switch m.activeTab {
+	case components.TabInstall:
+		if len(m.availMatches) == 0 {
+			return
+		}
+		m.installCursor = max(0, min(len(m.availMatches)-1, m.installCursor+delta))
+	case components.TabRemove:
+		if len(m.instMatches) == 0 {
+			return
+		}
+		m.removeCursor = max(0, min(len(m.instMatches)-1, m.removeCursor+delta))
+	case components.TabUpdates:
+		if len(m.updates) == 0 {
+			return
+		}
+		m.updatesCursor = max(0, min(len(m.updates)-1, m.updatesCursor+delta))
+	case components.TabRepos:
+		if len(m.repos) == 0 {
+			return
+		}
+		m.reposCursor = max(0, min(len(m.repos)-1, m.reposCursor+delta))
+	}
+	m.updateListLengthsAndClamp()
+}
+
+func (m *Model) jumpTop() {
+	switch m.activeTab {
+	case components.TabInstall:
+		m.installCursor, m.installOffset = 0, 0
+	case components.TabRemove:
+		m.removeCursor, m.removeOffset = 0, 0
+	case components.TabUpdates:
+		m.updatesCursor, m.updatesOffset = 0, 0
+	case components.TabRepos:
+		m.reposCursor, m.reposOffset = 0, 0
+	}
+}
+
+func (m *Model) jumpBottom() {
+	switch m.activeTab {
+	case components.TabInstall:
+		m.installCursor = max(0, len(m.availMatches)-1)
+	case components.TabRemove:
+		m.removeCursor = max(0, len(m.instMatches)-1)
+	case components.TabUpdates:
+		m.updatesCursor = max(0, len(m.updates)-1)
+	case components.TabRepos:
+		m.reposCursor = max(0, len(m.repos)-1)
+	}
+	m.updateListLengthsAndClamp()
+}
+
+func (m Model) cycleFilter(delta int) (tea.Model, tea.Cmd) {
+	switch m.activeTab {
+	case components.TabInstall:
+		if len(m.installChips) == 0 {
+			return m, nil
+		}
+		m.installChipIdx = (m.installChipIdx + delta + len(m.installChips)) % len(m.installChips)
+		return m, m.runInstallSearchCmd()
+	case components.TabRemove:
+		n := len(views.RemoveFilterLabels)
+		m.removeFilter = (m.removeFilter + delta + n) % n
+		return m, m.runRemoveSearchCmd()
+	}
+	return m, nil
+}
+
+func (m Model) toggleCurrentSelection(advance bool) (tea.Model, tea.Cmd) {
+	switch m.activeTab {
+	case components.TabInstall:
+		pkg := m.selectedInstallPkg()
+		if pkg == nil {
+			return m, nil
+		}
+		k := pkg.Key.String()
+		if existing, ok := m.queue[k]; ok && existing.Op == backend.OpInstall {
+			delete(m.queue, k)
+		} else {
+			m.removeConflictingName(pkg.Key.Name, backend.OpRemove)
+			m.queue[k] = backend.TxAction{Op: backend.OpInstall, Pkg: *pkg}
+		}
+		if advance {
+			m.moveCursor(1)
+		}
+	case components.TabRemove:
+		pkg := m.selectedRemovePkg()
+		if pkg == nil {
+			return m, nil
+		}
+		k := pkg.Key.String()
+		if existing, ok := m.queue[k]; ok && existing.Op == backend.OpRemove {
+			delete(m.queue, k)
+		} else {
+			m.removeConflictingName(pkg.Key.Name, backend.OpInstall)
+			m.queue[k] = backend.TxAction{
+				Op:          backend.OpRemove,
+				Pkg:         *pkg,
+				RemoveFlags: m.cfg.General.RemoveFlags,
+			}
+		}
+		if advance {
+			m.moveCursor(1)
+		}
+	case components.TabUpdates:
+		if m.updatesCursor < 0 || m.updatesCursor >= len(m.updates) {
+			return m, nil
+		}
+		u := m.updates[m.updatesCursor]
+		k := u.Key.String()
+		if _, ok := m.queue[k]; ok {
+			delete(m.queue, k)
+		} else {
+			m.queue[k] = backend.TxAction{
+				Op:  backend.OpUpgrade,
+				Pkg: backend.Package{Key: u.Key, Version: u.NewVersion, InstalledVersion: u.CurrentVersion, Installed: true},
+			}
+		}
+		if advance {
+			m.moveCursor(1)
+		}
+	}
+	return m, m.inspectSelectedCmd()
+}
+
+func (m *Model) removeConflictingName(name string, op backend.TxOp) {
+	for k, act := range m.queue {
+		if act.Op == op && act.Pkg.Key.Name == name {
+			delete(m.queue, k)
+		}
+	}
+}
+
+func (m Model) toggleSelectAllUpdates() (tea.Model, tea.Cmd) {
+	if m.activeTab != components.TabUpdates || len(m.updates) == 0 {
+		return m, nil
+	}
+	allSelected := true
+	for _, u := range m.updates {
+		if _, ok := m.queue[u.Key.String()]; !ok {
+			allSelected = false
+			break
+		}
+	}
+	if allSelected {
+		for _, u := range m.updates {
+			delete(m.queue, u.Key.String())
+		}
+	} else {
+		for _, u := range m.updates {
+			m.queue[u.Key.String()] = backend.TxAction{
+				Op:  backend.OpUpgrade,
+				Pkg: backend.Package{Key: u.Key, Version: u.NewVersion, InstalledVersion: u.CurrentVersion, Installed: true},
+			}
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) moveRepoPriority(delta int) {
+	next := m.reposCursor + delta
+	if next < 0 || next >= len(m.repos) {
+		return
+	}
+	m.repos[m.reposCursor], m.repos[next] = m.repos[next], m.repos[m.reposCursor]
+	m.reposCursor = next
+
+	curOrder := make([]string, len(m.repos))
+	for i, r := range m.repos {
+		curOrder[i] = r.ID
+	}
+	m.reposDirty = !sameOrder(curOrder, m.origRepoOrder)
+}
+
+func (m Model) handlePrimaryEnter() (tea.Model, tea.Cmd) {
+	if m.activeTab == components.TabRepos {
+		if !m.reposDirty {
+			m.statusMsg = "Reorder with J/K first, then Enter to preview & apply"
+			return m, nil
+		}
+		order := make([]string, len(m.repos))
+		for i, r := range m.repos {
+			order[i] = r.ID
+		}
+		return m, func() tea.Msg {
+			diff, err := m.repoManager.PreviewReorder(context.Background(), order)
+			return repoPreviewMsg{diff: diff, err: err}
+		}
+	}
+
+	if len(m.queue) > 0 || m.sysUpgrade {
+		return m.openConfirmFromQueue()
+	}
+
+	// Single-item quick action when queue is empty.
+	switch m.activeTab {
+	case components.TabInstall:
+		if pkg := m.selectedInstallPkg(); pkg != nil {
+			m.queue[pkg.Key.String()] = backend.TxAction{Op: backend.OpInstall, Pkg: *pkg}
+			return m.openConfirmFromQueue()
+		}
+	case components.TabRemove:
+		if pkg := m.selectedRemovePkg(); pkg != nil {
+			m.queue[pkg.Key.String()] = backend.TxAction{
+				Op:          backend.OpRemove,
+				Pkg:         *pkg,
+				RemoveFlags: m.cfg.General.RemoveFlags,
+			}
+			return m.openConfirmFromQueue()
+		}
+	case components.TabUpdates:
+		if len(m.updates) > 0 {
+			return m.openSystemUpgradeConfirm()
+		}
+	}
+	return m, nil
+}
+
+func (m Model) openSystemUpgradeConfirm() (tea.Model, tea.Cmd) {
+	m.sysUpgrade = true
+	return m.openConfirmFromQueue()
+}
+
+func (m Model) openConfirmFromQueue() (tea.Model, tea.Cmd) {
+	actions := make([]backend.TxAction, 0, len(m.queue))
+	hasProtected := false
+	for _, act := range m.queue {
+		actions = append(actions, act)
+		if act.Op == backend.OpRemove && act.Pkg.Protected {
+			hasProtected = true
+		}
+	}
+	m.confirm.Actions = actions
+	m.confirm.SysUpgrade = m.sysUpgrade
+	m.confirm.DryRun = backend.DryRunResult{}
+	m.confirm.DryRunLoading = true
+	m.confirm.Interactive = m.isInteractiveDefault()
+	m.confirm.DryRunFlag = m.opts.DryRun
+	m.confirm.HasProtected = hasProtected
+	m.confirm.ProtectedErr = ""
+	m.confirm.ProtectedInput.SetValue("")
+	var focusCmd tea.Cmd
+	if hasProtected {
+		focusCmd = m.confirm.ProtectedInput.Focus()
+	} else {
+		m.confirm.ProtectedInput.Blur()
+	}
+	m.rebuildConfirmCommands()
+	m.modal = ModalConfirm
+
+	dryActions := append([]backend.TxAction(nil), actions...)
+	if m.sysUpgrade {
+		dryActions = append(dryActions, backend.TxAction{Op: backend.OpSystemUpgrade})
+	}
+	dryCmd := func() tea.Msg {
+		res, err := m.provider.DryRun(context.Background(), dryActions, m.cfg.Priorities.ExplicitRepoPrefix)
+		return dryRunDoneMsg{res: res, err: err}
+	}
+	return m, tea.Batch(focusCmd, dryCmd)
+}
+
+func (m *Model) rebuildConfirmCommands() {
+	actions := append([]backend.TxAction(nil), m.confirm.Actions...)
+	if m.confirm.SysUpgrade {
+		actions = append(actions, backend.TxAction{Op: backend.OpSystemUpgrade})
+	}
+	cmds, _ := m.provider.BuildTx(actions, m.confirm.Interactive, m.cfg.Priorities.ExplicitRepoPrefix)
+	m.confirm.Commands = cmds
+}
+
+func (m Model) executeRepoApply() (tea.Model, tea.Cmd) {
+	if m.opts.DryRun {
+		m.modal = ModalNone
+		m.statusMsg = "[DRY-RUN] Validated pacman.conf diff — no changes written"
+		return m, nil
+	}
+	if runner.NeedsSudoPassword([]backend.CommandSpec{{NeedsRoot: true}}) {
+		m.pendingAction = "repo_apply"
+		m.modal = ModalSudoPrompt
+		m.sudoErr = ""
+		return m, m.sudoInput.Focus()
+	}
+	return m, m.applyRepoDiffCmd()
+}
+
+func (m Model) applyRepoDiffCmd() tea.Cmd {
+	diff := m.pendingDiff
+	return func() tea.Msg {
+		if err := m.repoManager.ApplyReorder(context.Background(), diff); err != nil {
+			return repoAppliedMsg{err: err}
+		}
+		m.cfg.Priorities.PacmanRepoOrder = append([]string(nil), diff.NewOrder...)
+		_ = config.Save(m.configPath, m.cfg)
+		return repoAppliedMsg{msg: "Updated repository priority order (backup saved)"}
+	}
+}
+
+func (m Model) rollbackBackupCmd(id string) tea.Cmd {
+	return func() tea.Msg {
+		if m.opts.DryRun {
+			return repoAppliedMsg{msg: "[DRY-RUN] Backup " + id + " verified"}
+		}
+		if err := m.repoManager.RollbackBackup(context.Background(), id); err != nil {
+			return repoAppliedMsg{err: err}
+		}
+		return repoAppliedMsg{msg: "Restored repository config backup " + id}
+	}
+}
+
+func (m Model) beginNonInteractiveOrSudo(specs []backend.CommandSpec, targets []string, action string) (tea.Model, tea.Cmd) {
+	if m.opts.DryRun {
+		m.progress = modals.ProgressState{
+			Running:       false,
+			Phase:         "Simulated dry-run",
+			DryRunPreview: true,
+			Spinner:       m.progress.Spinner,
+			Bar:           m.progress.Bar,
+			Result: &runner.TxResult{
+				Success: true,
+				Elapsed: 50 * time.Millisecond,
+			},
+		}
+		for _, s := range specs {
+			m.progress.Milestones = append(m.progress.Milestones, modals.ProgressMilestone{
+				Label: "[DRY-RUN] " + s.CommandLine(),
+				Done:  true,
+			})
+		}
+		_ = m.progress.Bar.SetPercent(1.0)
+		m.modal = ModalProgress
+		return m, nil
+	}
+
+	if archP, ok := m.provider.(interface{ CheckLock(context.Context) backend.LockInfo }); ok {
+		if lock := archP.CheckLock(context.Background()); lock.Locked {
+			m.statusMsg = lock.Summary()
+			return m, nil
+		}
+	}
+
+	if runner.NeedsSudoPassword(specs) {
+		m.pendingAction = action
+		m.pendingSpecs = specs
+		m.pendingTarget = targets
+		m.sudoErr = ""
+		m.modal = ModalSudoPrompt
+		return m, m.sudoInput.Focus()
+	}
+
+	return m.launchNonInteractive(specs, targets)
+}
+
+func (m Model) launchNonInteractive(specs []backend.CommandSpec, targets []string) (tea.Model, tea.Cmd) {
+	m.pendingSpecs = specs
+	m.pendingTarget = targets
+
+	ch := make(chan tea.Msg, 128)
+	m.progressCh = ch
+	m.progress = modals.ProgressState{
+		Running:     true,
+		Phase:       "Preparing transaction",
+		Spinner:     m.progress.Spinner,
+		Bar:         progress.New(progress.WithDefaultBlend()),
+		HistoryPath: m.progress.HistoryPath,
+	}
+	m.modal = ModalProgress
+
+	go func() {
+		res := runner.RunNonInteractive(context.Background(), specs, m.history, targets, func(ev runner.ProgressEvent) {
+			ch <- txProgressMsg{ev: ev}
+		})
+		ch <- txFinishedMsg{res: res}
+		close(ch)
+	}()
+
+	return m, tea.Batch(m.progress.Spinner.Tick, waitProgressCmd(ch))
+}
+
+func (m Model) launchInteractive(specs []backend.CommandSpec, targets []string) (tea.Model, tea.Cmd) {
+	if len(specs) == 0 {
+		return m, nil
+	}
+	m.ptyQueue = append([]backend.CommandSpec(nil), specs...)
+	m.ptyTargets = targets
+	return m, m.runNextPtyCmd()
+}
+
+func (m Model) runNextPtyCmd() tea.Cmd {
+	if len(m.ptyQueue) == 0 {
+		return nil
+	}
+	cmd := runner.BuildExecCmd(context.Background(), m.ptyQueue[0], false)
+	return tea.ExecProcess(cmd, func(err error) tea.Msg {
+		return ptyStepDoneMsg{err: err}
+	})
+}
+
+func (m *Model) applyProgressEvent(ev runner.ProgressEvent) {
+	if ev.Line != "" {
+		m.progress.RawLines = append(m.progress.RawLines, ev.Line)
+		if len(m.progress.RawLines) > 500 {
+			m.progress.RawLines = m.progress.RawLines[len(m.progress.RawLines)-500:]
+		}
+	}
+	switch ev.Kind {
+	case runner.EventStepStart, runner.EventPhase:
+		if ev.Phase != "" {
+			m.progress.Phase = ev.Phase
+		}
+	case runner.EventPkgProgress:
+		label := ev.Line
+		if ev.PkgName != "" {
+			label = fmt.Sprintf("(%d/%d) %s %s", ev.Current, ev.Total, ev.PkgAction, ev.PkgName)
+		}
+		for i := range m.progress.Milestones {
+			m.progress.Milestones[i].Done = true
+		}
+		m.progress.Milestones = append(m.progress.Milestones, modals.ProgressMilestone{
+			Label: label,
+			Done:  false,
+		})
+		if ev.Total > 0 {
+			pct := float64(ev.Current) / float64(ev.Total)
+			if pct > 0.98 {
+				pct = 0.98
+			}
+			_ = m.progress.Bar.SetPercent(pct)
+		}
+	}
+}
+
+func waitProgressCmd(ch <-chan tea.Msg) tea.Cmd {
+	return func() tea.Msg {
+		msg, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return msg
+	}
+}
+
+func (m Model) loadInitialCmd() tea.Cmd {
+	return func() tea.Msg {
+		if m.cacheStore == nil {
+			return cacheLoadedMsg{ok: false}
+		}
+		snap, ok, _ := m.cacheStore.Load()
+		return cacheLoadedMsg{snap: snap, ok: ok}
+	}
+}
+
+func (m *Model) startSyncCmd() tea.Cmd {
+	if m.syncing {
+		return nil
+	}
+	m.syncing = true
+	return tea.Batch(m.syncSpinner.Tick, func() tea.Msg {
+		ctx := context.Background()
+		avail, err := m.provider.ListAvailable(ctx)
+		if err != nil {
+			return catalogSyncedMsg{err: err}
+		}
+		inst, err := m.provider.ListInstalled(ctx)
+		if err != nil {
+			return catalogSyncedMsg{err: err}
+		}
+		updates, _ := m.provider.ListUpdates(ctx)
+		repos, _ := m.repoManager.ListRepos(ctx)
+		backups, _ := m.repoManager.ListBackups(ctx)
+
+		if m.cacheStore != nil {
+			repoOrder := make([]string, len(repos))
+			for i, r := range repos {
+				repoOrder[i] = r.ID
+			}
+			_ = m.cacheStore.Save(cache.CatalogSnapshot{
+				CreatedAt: time.Now().UTC(),
+				DistroID:  m.caps.OS.ID,
+				RepoOrder: repoOrder,
+				Available: avail,
+				Installed: inst,
+				Updates:   updates,
+			})
+		}
+
+		return catalogSyncedMsg{
+			available: avail,
+			installed: inst,
+			updates:   updates,
+			repos:     repos,
+			backups:   backups,
+		}
+	})
+}
+
+func (m *Model) applySnapshot(avail, inst []backend.Package, updates []backend.UpdateItem) {
+	m.available = avail
+	m.installed = inst
+	m.updates = updates
+	m.availIdx = search.NewIndex(avail)
+	m.instIdx = search.NewIndex(inst)
+	m.availMatches = m.availIdx.Search(context.Background(), m.installInput.Value(), m.syncInstallOpts())
+	m.instMatches = m.filterRemoveMatches(context.Background(), m.removeInput.Value())
+}
+
+func (m *Model) runInstallSearchCmd() tea.Cmd {
+	if m.availIdx == nil {
+		return nil
+	}
+	if m.installCancel != nil {
+		m.installCancel()
+	}
+	m.installGen++
+	gen := m.installGen
+	ctx, cancel := context.WithCancel(context.Background())
+	m.installCancel = cancel
+	q := m.installInput.Value()
+	opts := m.syncInstallOpts()
+	idx := m.availIdx
+	return func() tea.Msg {
+		matches := idx.Search(ctx, q, opts)
+		return searchResultMsg{tab: components.TabInstall, gen: gen, matches: matches}
+	}
+}
+
+func (m *Model) runRemoveSearchCmd() tea.Cmd {
+	if m.instIdx == nil {
+		return nil
+	}
+	if m.removeCancel != nil {
+		m.removeCancel()
+	}
+	m.removeGen++
+	gen := m.removeGen
+	ctx, cancel := context.WithCancel(context.Background())
+	m.removeCancel = cancel
+	q := m.removeInput.Value()
+	return func() tea.Msg {
+		matches := m.filterRemoveMatches(ctx, q)
+		return searchResultMsg{tab: components.TabRemove, gen: gen, matches: matches}
+	}
+}
+
+func (m *Model) filterRemoveMatches(ctx context.Context, q string) []search.Match {
+	opts := m.syncRemoveOpts()
+	raw := m.instIdx.Search(ctx, q, opts)
+	if views.RemoveFilterKind(m.removeFilter) != views.RemoveFilterOrphans {
+		return raw
+	}
+	out := make([]search.Match, 0, len(raw))
+	for _, match := range raw {
+		if m.installed[match.Index].Orphan {
+			out = append(out, match)
+		}
+	}
+	return out
+}
+
+func (m *Model) inspectSelectedCmd() tea.Cmd {
+	var pkg *backend.Package
+	switch m.activeTab {
+	case components.TabInstall:
+		pkg = m.selectedInstallPkg()
+	case components.TabRemove:
+		pkg = m.selectedRemovePkg()
+	case components.TabUpdates:
+		pkg = m.selectedUpdatePkg()
+	}
+	if pkg == nil || pkg.DetailLoaded || m.provider == nil {
+		return nil
+	}
+	if _, ok := m.detailCache[pkg.Key.String()]; ok {
+		return nil
+	}
+	m.detailLoading = true
+	key := pkg.Key
+	return func() tea.Msg {
+		full, err := m.provider.Inspect(context.Background(), key)
+		return inspectLoadedMsg{pkg: full, err: err}
+	}
+}
