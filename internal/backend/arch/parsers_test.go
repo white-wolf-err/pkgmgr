@@ -98,3 +98,62 @@ func TestBuildTxNoPartialUpgrade(t *testing.T) {
 		t.Fatalf("expected explicit extra/jq target, got %v", cmds[0].Args)
 	}
 }
+
+func TestParseExpacAndExtendedInfo(t *testing.T) {
+	expacRaw := "extra\t0ad\t0.28.0-3\t18905825\t55574528\tCross-platform RTS game\n" +
+		"core\tzlib\t1:1.3.1-2\tlegacy description\n"
+	pkgs := parseExpacS(expacRaw, map[string]int{"core": 0, "extra": 1})
+	if len(pkgs) != 2 {
+		t.Fatalf("expected 2 packages, got %d", len(pkgs))
+	}
+	if pkgs[0].DownloadSize != 18905825 || pkgs[0].InstalledSize != 55574528 || pkgs[0].Description != "Cross-platform RTS game" {
+		t.Fatalf("unexpected 6-col expac parse: %+v", pkgs[0])
+	}
+	if pkgs[1].Description != "legacy description" {
+		t.Fatalf("unexpected 4-col fallback expac parse: %+v", pkgs[1])
+	}
+
+	qMap := parseExpacQ("pacman\t7.1.0-1\t5284823\tA library-based package manager\n")
+	if qMap["pacman"].InstalledSize != 5284823 || qMap["pacman"].Description == "" {
+		t.Fatalf("unexpected parseExpacQ: %+v", qMap)
+	}
+
+	blkRaw := `Name            : pacman
+Version         : 7.1.0-1
+Description     : Package manager
+Architecture    : x86_64
+Required By     : base  base-devel
+Optional For    : bauh
+Replaces        : pacman-contrib
+Packager        : Christian Hesse <eworm@archlinux.org>
+Build Date      : Thu Oct 15 13:57:03 2026
+Install Date    : Thu Dec 3 14:45:47 2026
+Install Script  : No
+Validated By    : Signature
+SHA-256 Sum     : eff2eca0ee72838bf97a262ae923567ac29f6f2588d137bf78d59596cde9c716
+Signatures      : 632C3CC0D1C9CAF6
+Extended Data   : pkgtype=pkg
+Backup Files    : /etc/pacman.conf [modified]
+                  /etc/makepkg.conf [unmodified]
+`
+	parsed := parsePacmanInfoBlocks(blkRaw)
+	if len(parsed) != 1 || parsed[0].Architecture != "x86_64" || len(parsed[0].RequiredBy) != 2 || parsed[0].Packager == "" || parsed[0].ValidatedBy != "Signature" {
+		t.Fatalf("unexpected extended parsePacmanInfoBlocks: %+v", parsed)
+	}
+	if parsed[0].InstallScript != "No" || parsed[0].SHA256Sum == "" || parsed[0].Signatures != "632C3CC0D1C9CAF6" || parsed[0].ExtendedData != "pkgtype=pkg" || len(parsed[0].BackupFiles) != 2 {
+		t.Fatalf("unexpected -Sii/-Qii metadata: %+v", parsed[0])
+	}
+	fileCnt, bins := parseInstalledFiles("/usr/\n/usr/bin/\n/usr/bin/pacman\n/usr/bin/makepkg\n/usr/share/doc/pacman/README\n")
+	if fileCnt != 3 || len(bins) != 2 || bins[0] != "pacman" || bins[1] != "makepkg" {
+		t.Fatalf("unexpected parseInstalledFiles: count=%d bins=%v", fileCnt, bins)
+	}
+	if FormatCompactBytes(18*1024*1024) != "18.0M" || FormatCompactBytes(512*1024) != "512K" {
+		t.Fatalf("unexpected compact bytes formatting")
+	}
+	if got := dryRunRemoveFlag("-Rns"); got != "-Rs" {
+		t.Fatalf("expected dryRunRemoveFlag(\"-Rns\") == \"-Rs\", got %q", got)
+	}
+	if got := dryRunRemoveFlag("-Rn"); got != "-R" {
+		t.Fatalf("expected dryRunRemoveFlag(\"-Rn\") == \"-R\", got %q", got)
+	}
+}

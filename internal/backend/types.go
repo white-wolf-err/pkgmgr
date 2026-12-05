@@ -44,9 +44,9 @@ func (k PkgKey) String() string {
 }
 
 // Target returns the install target passed to package managers when selecting a
-// specific source repository (for example, "extra/firefox" on pacman).
+// specific source repository (for example, "extra/firefox" on pacman or "aur/yay-bin").
 func (k PkgKey) Target(explicitPrefix bool) string {
-	if explicitPrefix && k.Repo != "" && k.Backend == "pacman" {
+	if explicitPrefix && k.Repo != "" && (k.Backend == "pacman" || k.Backend == "aur") {
 		return k.Repo + "/" + k.Name
 	}
 	return k.Name
@@ -59,12 +59,39 @@ type Package struct {
 	InstalledVersion string
 	Description      string
 	URL              string
+	Architecture     string
 	Groups           []string
 	Licenses         []string
 	DependsOn        []string
+	MakeDepends      []string
+	CheckDepends     []string
 	OptionalDeps     []string
+	RequiredBy       []string
+	OptionalFor      []string
 	Conflicts        []string
 	Provides         []string
+	Replaces         []string
+	Keywords         []string
+	Packager         string
+	Maintainer       string
+	PackageBase      string
+	AURURL           string
+	Votes            int
+	Popularity       float64
+	OutOfDate        string
+	FirstSubmitted   string
+	LastModified     string
+	BuildDate        string
+	InstallDate      string
+	InstallScript    string
+	ValidatedBy      string
+	SHA256Sum        string
+	Signatures       string
+	ExtendedData     string
+	BackupFiles      []string
+	FileCount        int
+	Binaries         []string
+	AlsoInRepos      []string
 	DownloadSize     int64
 	InstalledSize    int64
 	Installed        bool
@@ -84,6 +111,7 @@ type UpdateItem struct {
 	CurrentVersion string
 	NewVersion     string
 	DownloadSize   int64
+	Description    string
 	Ignored        bool
 }
 
@@ -155,12 +183,13 @@ type DryRunResult struct {
 
 // CommandSpec describes a single external command prepared for execution.
 type CommandSpec struct {
-	Name        string
-	Args        []string
-	NeedsRoot   bool
-	Env         []string
-	Description string
-	AllowCancel bool
+	Name          string
+	Args          []string
+	NeedsRoot     bool
+	NeedsSudoAuth bool
+	Env           []string
+	Description   string
+	AllowCancel   bool
 }
 
 // CommandLine returns a safe display string for confirmation modals and logs.

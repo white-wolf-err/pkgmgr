@@ -25,6 +25,20 @@ type SystemCapabilities struct {
 	HasExpac        bool
 	HasCheckupdates bool
 	HasPaccache     bool
+	HasParu         bool
+	HasYay          bool
+	HasMakepkg      bool
+	HasGit          bool
+	HasFlatpak      bool
+	HasApt          bool
+	HasDpkgQuery    bool
+	HasAptMark      bool
+	HasDnf          bool
+	DnfBinary       string
+	HasRpm          bool
+	HasZypper       bool
+	HasSnap         bool
+	HasApk          bool
 	HasSudo         bool
 	HasDoas         bool
 	HasPkexec       bool
@@ -88,6 +102,25 @@ func DetectSystem() SystemCapabilities {
 	caps.HasExpac = hasBin("expac")
 	caps.HasCheckupdates = hasBin("checkupdates")
 	caps.HasPaccache = hasBin("paccache")
+	caps.HasParu = hasBin("paru")
+	caps.HasYay = hasBin("yay")
+	caps.HasMakepkg = hasBin("makepkg")
+	caps.HasGit = hasBin("git")
+	caps.HasFlatpak = hasBin("flatpak")
+	caps.HasDpkgQuery = hasBin("dpkg-query")
+	caps.HasAptMark = hasBin("apt-mark")
+	caps.HasApt = hasBin("apt-get") && hasBin("apt-cache") && caps.HasDpkgQuery
+	if hasBin("dnf5") {
+		caps.HasDnf = true
+		caps.DnfBinary = "dnf5"
+	} else if hasBin("dnf") {
+		caps.HasDnf = true
+		caps.DnfBinary = "dnf"
+	}
+	caps.HasRpm = hasBin("rpm")
+	caps.HasZypper = hasBin("zypper")
+	caps.HasSnap = hasBin("snap")
+	caps.HasApk = hasBin("apk")
 	caps.HasSudo = hasBin("sudo")
 	caps.HasDoas = hasBin("doas")
 	caps.HasPkexec = hasBin("pkexec")

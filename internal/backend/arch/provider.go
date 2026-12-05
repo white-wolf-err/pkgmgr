@@ -131,7 +131,7 @@ func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error)
 
 	var pkgs []backend.Package
 	if p.opts.Caps.HasExpac && p.opts.ConfPath == "/etc/pacman.conf" {
-		out, _, code, err := p.runCmd(ctx, nil, "expac", "-S", "%r\t%n\t%v\t%d")
+		out, _, code, err := p.runCmd(ctx, nil, "expac", "-S", "%r\t%n\t%v\t%k\t%m\t%d")
 		if err == nil && code == 0 {
 			pkgs = parseExpacS(out, prioMap)
 		}
@@ -142,6 +142,21 @@ func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error)
 			return nil, fmt.Errorf("pacman -Sl failed: %s (%w)", strings.TrimSpace(stderr), err)
 		}
 		pkgs = parsePacmanSl(out, prioMap)
+		if siOut, _, siCode, _ := p.runCmd(ctx, nil, "pacman", p.confArgs("-Si")...); siCode == 0 && strings.TrimSpace(siOut) != "" {
+			siList := parsePacmanInfoBlocks(siOut)
+			siMap := make(map[string]backend.Package, len(siList))
+			for _, sp := range siList {
+				siMap[sp.Key.Repo+"/"+sp.Key.Name] = sp
+			}
+			for i := range pkgs {
+				if sp, ok := siMap[pkgs[i].Key.Repo+"/"+pkgs[i].Key.Name]; ok {
+					pkgs[i].Description = sp.Description
+					pkgs[i].DownloadSize = sp.DownloadSize
+					pkgs[i].InstalledSize = sp.InstalledSize
+					pkgs[i].Architecture = sp.Architecture
+				}
+			}
+		}
 	}
 
 	instOut, _, _, _ := p.runCmd(ctx, nil, "pacman", p.confArgs("-Q")...)
@@ -199,6 +214,25 @@ func (p *Provider) ListInstalled(ctx context.Context) ([]backend.Package, error)
 	// Map each package name to its highest-priority repository if in sync DBs.
 	repoByPkg, prioByPkg := p.primaryRepoIndex(ctx)
 
+	metaByPkg := make(map[string]installedMeta, len(installed))
+	if p.opts.Caps.HasExpac && p.opts.ConfPath == "/etc/pacman.conf" {
+		if qOut, _, qCode, qErr := p.runCmd(ctx, nil, "expac", "-Q", "%n\t%v\t%m\t%d"); qErr == nil && qCode == 0 {
+			metaByPkg = parseExpacQ(qOut)
+		}
+	}
+	if len(metaByPkg) == 0 {
+		if qiOut, _, qiCode, _ := p.runCmd(ctx, nil, "pacman", p.confArgs("-Qi")...); qiCode == 0 && strings.TrimSpace(qiOut) != "" {
+			for _, qp := range parsePacmanInfoBlocks(qiOut) {
+				metaByPkg[qp.Key.Name] = installedMeta{
+					InstalledSize: qp.InstalledSize,
+					Description:   qp.Description,
+					Architecture:  qp.Architecture,
+					URL:           qp.URL,
+				}
+			}
+		}
+	}
+
 	pkgs := make([]backend.Package, 0, len(installed))
 	for name, ver := range installed {
 		repo := repoByPkg[name]
@@ -215,6 +249,7 @@ func (p *Provider) ListInstalled(ctx context.Context) ([]backend.Package, error)
 		}
 		_, isOrphan := orphanSet[name]
 		protectReason, isProt := protected[name]
+		meta := metaByPkg[name]
 
 		pkgs = append(pkgs, backend.Package{
 			Key: backend.PkgKey{
@@ -225,6 +260,10 @@ func (p *Provider) ListInstalled(ctx context.Context) ([]backend.Package, error)
 			},
 			Version:          ver,
 			InstalledVersion: ver,
+			Description:      meta.Description,
+			Architecture:     meta.Architecture,
+			URL:              meta.URL,
+			InstalledSize:    meta.InstalledSize,
 			Installed:        true,
 			Foreign:          repo == "foreign",
 			Orphan:           isOrphan,
@@ -295,20 +334,34 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 	return updates, nil
 }
 
-// Inspect loads detailed metadata for a package via `pacman -Si` / `-Qi`.
+// Inspect loads detailed metadata for a package via `pacman -Sii` / `-Qii` / `-Qlq`.
 func (p *Provider) Inspect(ctx context.Context, key backend.PkgKey) (backend.Package, error) {
 	base := backend.Package{Key: key}
 	if key.Repo != "" && key.Repo != "foreign" {
-		out, _, code, _ := p.runCmd(ctx, nil, "pacman", p.confArgs("-Si", key.Target(true))...)
+		out, _, code, _ := p.runCmd(ctx, nil, "pacman", p.confArgs("-Sii", key.Target(true))...)
+		if code != 0 || strings.TrimSpace(out) == "" {
+			out, _, code, _ = p.runCmd(ctx, nil, "pacman", p.confArgs("-Si", key.Target(true))...)
+		}
 		if code == 0 && strings.TrimSpace(out) != "" {
 			base = parsePacmanInfo(out, base)
 		}
 	}
-	qOut, _, qCode, _ := p.runCmd(ctx, nil, "pacman", p.confArgs("-Qi", key.Name)...)
+	qOut, _, qCode, _ := p.runCmd(ctx, nil, "pacman", p.confArgs("-Qii", key.Name)...)
+	if qCode != 0 || strings.TrimSpace(qOut) == "" {
+		qOut, _, qCode, _ = p.runCmd(ctx, nil, "pacman", p.confArgs("-Qi", key.Name)...)
+	}
 	if qCode == 0 && strings.TrimSpace(qOut) != "" {
 		base.Installed = true
+		qParsed := parsePacmanInfo(qOut, backend.Package{Key: key})
 		base = parsePacmanInfo(qOut, base)
-		base.InstalledVersion = base.Version
+		if qParsed.Version != "" {
+			base.InstalledVersion = qParsed.Version
+		} else {
+			base.InstalledVersion = base.Version
+		}
+		if qlOut, _, qlCode, _ := p.runCmd(ctx, nil, "pacman", p.confArgs("-Qlq", key.Name)...); qlCode == 0 && strings.TrimSpace(qlOut) != "" {
+			base.FileCount, base.Binaries = parseInstalledFiles(qlOut)
+		}
 	}
 	if !base.DetailLoaded {
 		return base, fmt.Errorf("no package information found for %s", key.Name)
@@ -368,7 +421,7 @@ func (p *Provider) DryRun(ctx context.Context, actions []backend.TxAction, expli
 	}
 
 	if len(removeTargets) > 0 {
-		args := p.confArgs(removeFlag, "--print-format", "%n\t%v\t%s")
+		args := p.confArgs(dryRunRemoveFlag(removeFlag), "--print-format", "%n\t%v\t%s")
 		args = append(args, removeTargets...)
 		out, stderr, code, _ := p.runCmd(ctx, nil, "pacman", args...)
 		if code != 0 {
@@ -383,6 +436,15 @@ func (p *Provider) DryRun(ctx context.Context, actions []backend.TxAction, expli
 	}
 
 	return res, nil
+}
+
+func dryRunRemoveFlag(flag string) string {
+	// pacman rejects --nosave (-n) when combined with --print/--print-format.
+	cleaned := strings.ReplaceAll(strings.TrimPrefix(flag, "-"), "n", "")
+	if cleaned == "" || !strings.HasPrefix(cleaned, "R") {
+		return "-Rs"
+	}
+	return "-" + cleaned
 }
 
 func cleanPacmanErrors(stderr string) []string {
