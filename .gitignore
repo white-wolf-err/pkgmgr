@@ -1,0 +1,16 @@
+# Binaries & build outputs
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Editor / OS clutter
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Local temporary test artifacts
+/tmp/

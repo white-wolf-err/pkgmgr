@@ -1,0 +1,35 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Verify tests
+        run: go test -race ./...
+      - name: Build release artifacts
+        run: make release-artifacts VERSION="${GITHUB_REF_NAME}"
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/pkgmgr-linux-amd64
+            dist/pkgmgr-linux-amd64.tar.gz
+            dist/pkgmgr-linux-arm64
+            dist/pkgmgr-linux-arm64.tar.gz
+            dist/SHA256SUMS
