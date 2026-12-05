@@ -1,0 +1,237 @@
+// Package search implements sharded parallel fuzzy matching backed by
+// fzf's FuzzyMatchV2 algorithm with precomputed character slices and cancellation.
+package search
+
+import (
+	"context"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"unicode"
+
+	"github.com/junegunn/fzf/src/algo"
+	"github.com/junegunn/fzf/src/util"
+
+	"github.com/white-wolf-err/pkgmgr/internal/backend"
+)
+
+// FilterOptions restricts search results by repository or installation state.
+type FilterOptions struct {
+	Repo          string
+	OnlyInstalled bool
+	OnlyAvailable bool
+	OnlyNotInst   bool
+	OnlyExplicit  bool
+	OnlyDeps      bool
+	OnlyForeign   bool
+	OnlyUpgradable bool
+}
+
+// Match represents one matched package index along with match score and highlight positions.
+type Match struct {
+	Index     int
+	Score     int
+	Positions []int
+}
+
+type precomputedItem struct {
+	nameChars util.Chars
+	descLower string
+	nameLen   int
+	repoPrio  int
+	name      string
+}
+
+// Index holds a precomputed immutable snapshot of packages for fast parallel search.
+type Index struct {
+	pkgs  []backend.Package
+	items []precomputedItem
+}
+
+// NewIndex builds a search Index from pkgs. Callers must not mutate pkgs afterward.
+func NewIndex(pkgs []backend.Package) *Index {
+	items := make([]precomputedItem, len(pkgs))
+	for i, p := range pkgs {
+		items[i] = precomputedItem{
+			nameChars: util.ToChars([]byte(p.Key.Name)),
+			descLower: strings.ToLower(p.Description),
+			nameLen:   len(p.Key.Name),
+			repoPrio:  p.RepoPriority,
+			name:      p.Key.Name,
+		}
+	}
+	return &Index{pkgs: pkgs, items: items}
+}
+
+// Len returns the number of indexed packages.
+func (idx *Index) Len() int {
+	if idx == nil {
+		return 0
+	}
+	return len(idx.pkgs)
+}
+
+// Search matches query against the indexed packages in parallel across CPU shards.
+// Returned positions correspond to character offsets within Package.Key.Name.
+func (idx *Index) Search(ctx context.Context, query string, opts FilterOptions) []Match {
+	if idx == nil || len(idx.pkgs) == 0 {
+		return nil
+	}
+
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return idx.filterOnly(ctx, opts)
+	}
+
+	caseSensitive := hasUpper(query)
+	if !caseSensitive {
+		query = strings.ToLower(query)
+	}
+	pattern := []rune(query)
+	queryLower := strings.ToLower(query)
+
+	workers := max(1, runtime.NumCPU())
+	if len(idx.pkgs) < 512 {
+		workers = 1
+	}
+
+	chunkSize := (len(idx.pkgs) + workers - 1) / workers
+	shardResults := make([][]Match, workers)
+	var wg sync.WaitGroup
+
+	for w := 0; w < workers; w++ {
+		start := w * chunkSize
+		if start >= len(idx.pkgs) {
+			break
+		}
+		end := min(len(idx.pkgs), start+chunkSize)
+
+		wg.Add(1)
+		go func(shard, lo, hi int) {
+			defer wg.Done()
+			slab := util.MakeSlab(16*1024, 2048)
+			local := make([]Match, 0, 64)
+
+			for i := lo; i < hi; i++ {
+				if i&255 == 0 && ctx.Err() != nil {
+					return
+				}
+				if !matchesFilter(idx.pkgs[i], opts) {
+					continue
+				}
+
+				chars := idx.items[i].nameChars
+				res, pos := algo.FuzzyMatchV2(caseSensitive, true, true, &chars, pattern, true, slab)
+				if res.Start >= 0 {
+					var positions []int
+					if pos != nil {
+						positions = *pos
+					}
+					local = append(local, Match{
+						Index:     i,
+						Score:     res.Score,
+						Positions: positions,
+					})
+					continue
+				}
+
+				// Fallback substring check on description at lower rank so functional queries
+				// (e.g. "terminal" or "json") still discover packages smoothly.
+				if strings.Contains(idx.items[i].descLower, queryLower) {
+					local = append(local, Match{
+						Index: i,
+						Score: 1,
+					})
+				}
+			}
+			shardResults[shard] = local
+		}(w, start, end)
+	}
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	total := 0
+	for _, s := range shardResults {
+		total += len(s)
+	}
+	out := make([]Match, 0, total)
+	for _, s := range shardResults {
+		out = append(out, s...)
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		pi, pj := idx.items[out[i].Index], idx.items[out[j].Index]
+		if pi.repoPrio != pj.repoPrio {
+			return pi.repoPrio < pj.repoPrio
+		}
+		if pi.nameLen != pj.nameLen {
+			return pi.nameLen < pj.nameLen
+		}
+		return pi.name < pj.name
+	})
+	return out
+}
+
+func (idx *Index) filterOnly(ctx context.Context, opts FilterOptions) []Match {
+	out := make([]Match, 0, len(idx.pkgs))
+	for i, pkg := range idx.pkgs {
+		if i&511 == 0 && ctx.Err() != nil {
+			return nil
+		}
+		if matchesFilter(pkg, opts) {
+			out = append(out, Match{Index: i})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		pi, pj := idx.items[out[i].Index], idx.items[out[j].Index]
+		if pi.repoPrio != pj.repoPrio {
+			return pi.repoPrio < pj.repoPrio
+		}
+		if pi.nameLen != pj.nameLen {
+			return pi.nameLen < pj.nameLen
+		}
+		return pi.name < pj.name
+	})
+	return out
+}
+
+func matchesFilter(pkg backend.Package, opts FilterOptions) bool {
+	if opts.Repo != "" && pkg.Key.Repo != opts.Repo {
+		return false
+	}
+	if opts.OnlyInstalled && !pkg.Installed {
+		return false
+	}
+	if opts.OnlyNotInst && pkg.Installed {
+		return false
+	}
+	if opts.OnlyExplicit && pkg.Reason != backend.ReasonExplicit {
+		return false
+	}
+	if opts.OnlyDeps && pkg.Reason != backend.ReasonDependency {
+		return false
+	}
+	if opts.OnlyForeign && !pkg.Foreign {
+		return false
+	}
+	if opts.OnlyUpgradable && !pkg.Upgradable {
+		return false
+	}
+	return true
+}
+
+func hasUpper(s string) bool {
+	for _, r := range s {
+		if unicode.IsUpper(r) {
+			return true
+		}
+	}
+	return false
+}

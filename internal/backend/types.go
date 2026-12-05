@@ -1,0 +1,220 @@
+// Package backend defines the cross-distro package management domain model
+// and provider interfaces implemented by OS-specific backends.
+package backend
+
+import (
+	"context"
+	"fmt"
+	"strings"
+)
+
+// InstallReason records why a package is installed on the host.
+type InstallReason uint8
+
+const (
+	ReasonUnknown InstallReason = iota
+	ReasonExplicit
+	ReasonDependency
+)
+
+func (r InstallReason) String() string {
+	switch r {
+	case ReasonExplicit:
+		return "explicit"
+	case ReasonDependency:
+		return "dependency"
+	default:
+		return "unknown"
+	}
+}
+
+// PkgKey uniquely identifies a package across backends, repositories, and scopes.
+// Keeping Repo and Scope inside the key prevents collisions when multiple repos
+// or backends ship the same package name (for example, omarchy/firefox vs extra/firefox).
+type PkgKey struct {
+	Backend string
+	Repo    string
+	Scope   string
+	Name    string
+}
+
+// String returns a human-readable canonical key identifier.
+func (k PkgKey) String() string {
+	return fmt.Sprintf("%s:%s:%s:%s", k.Backend, k.Repo, k.Scope, k.Name)
+}
+
+// Target returns the install target passed to package managers when selecting a
+// specific source repository (for example, "extra/firefox" on pacman).
+func (k PkgKey) Target(explicitPrefix bool) string {
+	if explicitPrefix && k.Repo != "" && k.Backend == "pacman" {
+		return k.Repo + "/" + k.Name
+	}
+	return k.Name
+}
+
+// Package represents a catalog or installed package entry.
+type Package struct {
+	Key              PkgKey
+	Version          string
+	InstalledVersion string
+	Description      string
+	URL              string
+	Groups           []string
+	Licenses         []string
+	DependsOn        []string
+	OptionalDeps     []string
+	Conflicts        []string
+	Provides         []string
+	DownloadSize     int64
+	InstalledSize    int64
+	Installed        bool
+	Upgradable       bool
+	Foreign          bool
+	Orphan           bool
+	Protected        bool
+	ProtectReason    string
+	Reason           InstallReason
+	RepoPriority     int
+	DetailLoaded     bool
+}
+
+// UpdateItem represents a single pending package upgrade.
+type UpdateItem struct {
+	Key            PkgKey
+	CurrentVersion string
+	NewVersion     string
+	DownloadSize   int64
+	Ignored        bool
+}
+
+// RepoInfo describes an already-configured repository or remote on the host.
+type RepoInfo struct {
+	ID           string
+	Backend      string
+	Source       string
+	Detail       string
+	Priority     int
+	Enabled      bool
+	PackageCount int
+}
+
+// TxOp enumerates supported package transaction operations.
+type TxOp uint8
+
+const (
+	OpInstall TxOp = iota
+	OpRemove
+	OpUpgrade
+	OpSystemUpgrade
+	OpCleanOrphans
+	OpCleanCache
+)
+
+func (op TxOp) String() string {
+	switch op {
+	case OpInstall:
+		return "install"
+	case OpRemove:
+		return "remove"
+	case OpUpgrade:
+		return "upgrade"
+	case OpSystemUpgrade:
+		return "system-upgrade"
+	case OpCleanOrphans:
+		return "clean-orphans"
+	case OpCleanCache:
+		return "clean-cache"
+	default:
+		return "unknown"
+	}
+}
+
+// TxAction represents one queued action for a package or system operation.
+type TxAction struct {
+	Op          TxOp
+	Pkg         Package
+	RemoveFlags string
+}
+
+// DryRunItem represents a single resolved package change returned by pre-flight analysis.
+type DryRunItem struct {
+	Key       PkgKey
+	Version   string
+	SizeBytes int64
+	Action    string
+}
+
+// DryRunResult summarizes predicted effects, dependency cascades, and blockers.
+type DryRunResult struct {
+	Items                  []DryRunItem
+	NetDownloadBytes       int64
+	NetInstalledDeltaBytes int64
+	Warnings               []string
+	BlockingErrors         []string
+}
+
+// CommandSpec describes a single external command prepared for execution.
+type CommandSpec struct {
+	Name        string
+	Args        []string
+	NeedsRoot   bool
+	Env         []string
+	Description string
+	AllowCancel bool
+}
+
+// CommandLine returns a safe display string for confirmation modals and logs.
+func (c CommandSpec) CommandLine() string {
+	parts := make([]string, 0, len(c.Args)+2)
+	if c.NeedsRoot {
+		parts = append(parts, "sudo")
+	}
+	parts = append(parts, c.Name)
+	parts = append(parts, c.Args...)
+	return strings.Join(parts, " ")
+}
+
+// RepoChangeDiff describes a previewed repository priority configuration edit.
+type RepoChangeDiff struct {
+	TargetPath  string
+	UnifiedDiff string
+	BackupDir   string
+	Validated   bool
+	OldOrder    []string
+	NewOrder    []string
+	NewContent  []byte
+}
+
+// BackupEntry describes a stored configuration backup snapshot.
+type BackupEntry struct {
+	ID         string
+	Timestamp  string
+	TargetPath string
+	Summary    string
+}
+
+// PackageProvider defines the cross-distro interface every package backend implements.
+type PackageProvider interface {
+	ID() string
+	DisplayName() string
+	Available(ctx context.Context) bool
+	ListAvailable(ctx context.Context) ([]Package, error)
+	ListInstalled(ctx context.Context) ([]Package, error)
+	ListUpdates(ctx context.Context) ([]UpdateItem, error)
+	Inspect(ctx context.Context, key PkgKey) (Package, error)
+	DryRun(ctx context.Context, actions []TxAction, explicitPrefix bool) (DryRunResult, error)
+	BuildTx(actions []TxAction, interactive bool, explicitPrefix bool) ([]CommandSpec, error)
+	BuildSystemUpgrade(interactive bool) ([]CommandSpec, error)
+	BuildCleanupOrphans(pkgs []string, interactive bool) ([]CommandSpec, error)
+	BuildCleanupCache(interactive bool) ([]CommandSpec, error)
+	ProtectedPackages(ctx context.Context) (map[string]string, error)
+}
+
+// RepoManager defines repository discovery and safe priority reordering.
+type RepoManager interface {
+	ListRepos(ctx context.Context) ([]RepoInfo, error)
+	PreviewReorder(ctx context.Context, orderedIDs []string) (RepoChangeDiff, error)
+	ApplyReorder(ctx context.Context, diff RepoChangeDiff) error
+	ListBackups(ctx context.Context) ([]BackupEntry, error)
+	RollbackBackup(ctx context.Context, backupID string) error
+}
