@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/colorprofile"
 
 	"github.com/white-wolf-err/rig/internal/backend"
 	"github.com/white-wolf-err/rig/internal/cache"
@@ -25,23 +27,28 @@ import (
 
 // Options configures the root TUI Model at startup.
 type Options struct {
-	Provider      backend.PackageProvider
-	RepoManager   backend.RepoManager
-	Caps          backend.SystemCapabilities
-	Config        config.Config
-	ConfigPath    string
-	CacheStore    *cache.Store
-	History       *history.Store
-	Tracker       *history.RunTracker
-	InitialTab    components.TabID
-	InitialSource string
-	InitialQuery  string
-	InitialStatus string
-	Variant       config.UIVariant
-	DryRun        bool
-	ForceSync     bool
-	Interactive   bool
-	UpdateFocus   bool
+	Provider        backend.PackageProvider
+	RepoManager     backend.RepoManager
+	Caps            backend.SystemCapabilities
+	Config          config.Config
+	ConfigPath      string
+	CacheStore      *cache.Store
+	History         *history.Store
+	Tracker         *history.RunTracker
+	InitialTab      components.TabID
+	InitialSource   string
+	InitialQuery    string
+	InitialStatus   string
+	Variant         config.UIVariant
+	DryRun          bool
+	ForceSync       bool
+	Interactive     bool
+	UpdateFocus     bool
+	TermProfile     colorprofile.Profile
+	LiveTerminal    bool
+	NetProber       backend.NetProber
+	DisableNetProbe bool
+	ForceNetAnim    *bool
 }
 
 // Model is the root Bubble Tea v2 application model.
@@ -157,6 +164,8 @@ type Model struct {
 	ptyScroll         int
 	ptySummary        string
 	ptyResult         *runner.TxResult
+	net               *netRuntime
+	uiGen             uint64
 }
 
 type txSourceKind uint8
@@ -269,6 +278,7 @@ func NewModel(opts Options) Model {
 	}
 	m.applyInitialSourceChip()
 	m.syncInputWidths()
+	m.initNetwork()
 	return m
 }
 
@@ -276,7 +286,9 @@ func NewModel(opts Options) Model {
 func (m Model) Init() tea.Cmd {
 	return tea.Batch(
 		tea.RequestBackgroundColor,
+		tea.RequestForegroundColor,
 		m.syncSpinner.Tick,
+		m.startNetworkCmds(),
 		m.loadInitialCmd(),
 	)
 }
@@ -355,6 +367,17 @@ func (m *Model) rebuildTheme() {
 	modalSt := themeInputStyles(m.theme, false)
 	m.confirm.ProtectedInput.SetStyles(modalSt)
 	m.sudoInput.SetStyles(modalSt)
+	if m.net != nil && m.net.machine != nil {
+		m.net.termColors.TrueColor = m.net.trueColor && !m.theme.Mono
+		m.net.machine.Configure(
+			time.Now(),
+			m.cfg.Network.Enabled,
+			m.isNetAnimated(),
+			m.cfg.Network.Style,
+			m.cfg.Network.Host,
+			time.Duration(m.cfg.Network.IntervalMs)*time.Millisecond,
+		)
+	}
 }
 
 func (m *Model) queueCounts() (ins, rem, upg int) {

@@ -12,6 +12,7 @@ import (
 	"github.com/white-wolf-err/rig/internal/backend"
 	"github.com/white-wolf-err/rig/internal/backend/arch"
 	"github.com/white-wolf-err/rig/internal/config"
+	"github.com/white-wolf-err/rig/internal/netstatus"
 	"github.com/white-wolf-err/rig/internal/ui/theme"
 )
 
@@ -31,6 +32,8 @@ type HeaderState struct {
 	Variant     config.UIVariant
 	ActiveTab   TabID
 	UpdateCount int
+	Network     netstatus.Snapshot
+	TermColors  HeaderTerminalColors
 	Interactive bool
 	DryRun      bool
 	Syncing     bool
@@ -144,7 +147,7 @@ func RenderHeader(th theme.Theme, width int, st HeaderState) string {
 		tabRow := strings.Join(tabParts, "  ")
 		compact := leftBrand + "  " + th.Rule.Render("│") + "  " + tabRow
 		if lipgloss.Width(compact)+lipgloss.Width(rightStr)+2 <= width {
-			return joinSpaceBetween(compact, rightStr, width)
+			return composeHeaderWithNetwork(th, width, compact, rightStr, "", false, st.Network, st.TermColors)
 		}
 	}
 
@@ -156,8 +159,7 @@ func RenderHeader(th theme.Theme, width int, st HeaderState) string {
 		tabSep = " " + th.Muted.Render("·") + " "
 	}
 	tabRow := strings.Join(tabParts, tabSep)
-	topLine := joinSpaceBetween(leftBrand, rightStr, width)
-	return topLine + "\n" + ansi.Truncate(tabRow, width, "…")
+	return composeHeaderWithNetwork(th, width, leftBrand, rightStr, tabRow, true, st.Network, st.TermColors)
 }
 
 // SearchFilterBarOpts configures the TUI-native Search + Filter bar.

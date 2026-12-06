@@ -13,6 +13,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/colorprofile"
 
 	"github.com/white-wolf-err/rig/internal/app"
 	"github.com/white-wolf-err/rig/internal/appmeta"
@@ -212,6 +213,8 @@ func main() {
 		ForceSync:     opts.Sync,
 		Interactive:   opts.Interactive,
 		UpdateFocus:   opts.UpdateTab,
+		TermProfile:   colorprofile.Detect(os.Stdout, os.Environ()),
+		LiveTerminal:  true,
 	})
 
 	prog := tea.NewProgram(m)

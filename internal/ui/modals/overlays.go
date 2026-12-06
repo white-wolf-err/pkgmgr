@@ -188,6 +188,9 @@ func RenderSettings(th theme.Theme, cfg config.Config, cursor, width, height int
 		{"Icon Set", string(cfg.General.IconMode)},
 		{"Preferred Repo", prefRepo},
 		{"Explicit repo/pkg", fmt.Sprintf("%v", cfg.Priorities.ExplicitRepoPrefix)},
+		{"Network Status", boolOnOff(cfg.Network.Enabled)},
+		{"Network Style", string(cfg.Network.Style)},
+		{"Network Anim", boolOnOff(cfg.Network.Animation)},
 	}
 
 	footer := wrapModalLines([]string{
@@ -224,6 +227,13 @@ func RenderSettings(th theme.Theme, cfg config.Config, cursor, width, height int
 	}
 	lines = append(lines, footer...)
 	return renderModalLines(th, boxW, availH, lines)
+}
+
+func boolOnOff(v bool) string {
+	if v {
+		return "on"
+	}
+	return "off"
 }
 
 // CleanupState captures the active scope and candidate counts for RenderCleanup.

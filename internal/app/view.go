@@ -54,11 +54,14 @@ func (m Model) renderChromeTop(w, h int) (header, filterBar string, headerLines,
 		totalShown = len(m.repos)
 	}
 
+	netSnap, netColors := m.currentNetSnapshot()
 	header = components.RenderHeader(m.theme, w, components.HeaderState{
 		DistroLabel: m.caps.OS.PrettyName,
 		Variant:     m.cfg.General.UIVariant,
 		ActiveTab:   m.activeTab,
 		UpdateCount: len(m.updates),
+		Network:     netSnap,
+		TermColors:  netColors,
 		Interactive: m.isInteractiveDefault(),
 		DryRun:      m.opts.DryRun,
 		Syncing:     m.syncing,
@@ -89,6 +92,41 @@ func (m Model) renderChromeTop(w, h int) (header, filterBar string, headerLines,
 }
 
 func (m Model) renderMainLayout(w, h int) (string, int) {
+	if m.net != nil && !m.syncing {
+		key := m.bodyCacheKey(w, h)
+		m.net.mu.Lock()
+		hit := m.net.cachedOk && m.net.cachedKey == key
+		cachedFilt := m.net.cachedFilt
+		cachedBody := m.net.cachedBody
+		cachedFoot := m.net.cachedFoot
+		cachedPack := m.net.cachedPack
+		m.net.mu.Unlock()
+		if hit {
+			totalShown := m.headerTotalShown()
+			netSnap, netColors := m.currentNetSnapshot()
+			header := components.RenderHeader(m.theme, w, components.HeaderState{
+				DistroLabel: m.caps.OS.PrettyName,
+				Variant:     m.cfg.General.UIVariant,
+				ActiveTab:   m.activeTab,
+				UpdateCount: len(m.updates),
+				Network:     netSnap,
+				TermColors:  netColors,
+				Interactive: m.isInteractiveDefault(),
+				DryRun:      m.opts.DryRun,
+				Syncing:     m.syncing,
+				SyncSpinner: m.syncSpinner.View(),
+				StatusNote:  m.statusMsg,
+				TotalShown:  totalShown,
+			})
+			headerLines := strings.Count(header, "\n") + 1
+			spacerLines := m.chromeSpacingLines(h)
+			if spacerLines > 0 {
+				return lipgloss.JoinVertical(lipgloss.Left, header, "", cachedFilt, cachedBody, cachedFoot), headerLines + spacerLines + cachedPack
+			}
+			return lipgloss.JoinVertical(lipgloss.Left, header, cachedFilt, cachedBody, cachedFoot), headerLines + cachedPack
+		}
+	}
+
 	header, filterBar, headerLines, spacerLines, filterLines, cursorX, cursorY := m.renderChromeTop(w, h)
 	footerLines := 2
 	bodyH := max(6, h-headerLines-spacerLines-filterLines-footerLines)
@@ -98,10 +136,37 @@ func (m Model) renderMainLayout(w, h int) (string, int) {
 	ins, rem, upg := m.queueCounts()
 	footer := components.RenderQueueFooter(m.theme, w, ins, rem, upg, m.sysUpgrade, m.contextualHints())
 
+	if m.net != nil && !m.syncing {
+		key := m.bodyCacheKey(w, h)
+		m.net.mu.Lock()
+		m.net.cachedKey = key
+		m.net.cachedFilt = filterBar
+		m.net.cachedBody = body
+		m.net.cachedFoot = footer
+		m.net.cachedPack = cursorY + (cursorX << 16)
+		m.net.cachedOk = true
+		m.net.mu.Unlock()
+	}
+
 	if spacerLines > 0 {
 		return lipgloss.JoinVertical(lipgloss.Left, header, "", filterBar, body, footer), headerLines + spacerLines + cursorY + (cursorX << 16)
 	}
 	return lipgloss.JoinVertical(lipgloss.Left, header, filterBar, body, footer), headerLines + cursorY + (cursorX << 16)
+}
+
+func (m Model) headerTotalShown() int {
+	switch m.activeTab {
+	case components.TabInstall:
+		return len(m.availMatches)
+	case components.TabRemove:
+		return len(m.instMatches)
+	case components.TabUpdates:
+		return len(m.updates)
+	case components.TabRepos:
+		return len(m.repos)
+	default:
+		return 0
+	}
 }
 
 func (m Model) searchBeamCursor(packedOffset int) *tea.Cursor {

@@ -11,6 +11,8 @@ import (
 
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/colorprofile"
+	uv "github.com/charmbracelet/ultraviolet"
 
 	"github.com/white-wolf-err/rig/internal/appmeta"
 	"github.com/white-wolf-err/rig/internal/backend"
@@ -104,6 +106,51 @@ type ptyFinishedMsg struct {
 // Update handles Bubble Tea messages, Vim navigation, search updates, and transactions.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case netAnimTickMsg:
+		if m.net == nil || msg.seq != m.net.animSeq || !m.cfg.Network.Enabled {
+			return m, nil
+		}
+		now := time.Now()
+		m.net.machine.Step(now)
+		return m, m.scheduleNextNetTickCmd(now)
+
+	case netProbeScheduleMsg:
+		if m.net == nil || msg.seq != m.net.probeSeq || !m.cfg.Network.Enabled {
+			return m, nil
+		}
+		return m, m.runNetProbeCmd(msg.seq)
+
+	case netProbeDoneMsg:
+		if m.net == nil || msg.seq != m.net.probeSeq || !m.cfg.Network.Enabled {
+			return m, nil
+		}
+		now := time.Now()
+		m.net.machine.ApplyProbe(now, msg.res)
+		cmds := []tea.Cmd{m.scheduleNextProbeCmd(msg.seq)}
+		if m.net.animSeq == 0 {
+			m.net.animSeq++
+		}
+		if cmd := m.scheduleNextNetTickCmd(now); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		return m, tea.Batch(cmds...)
+	}
+
+	m.uiGen++
+
+	switch msg := msg.(type) {
+	case tea.ColorProfileMsg:
+		if m.opts.TermProfile == 0 && m.net != nil {
+			tc := msg.Profile == colorprofile.TrueColor
+			m.net.trueColor = tc
+			return m, m.reconfigureNetwork()
+		}
+		return m, nil
+
+	case uv.UnknownOscEvent:
+		m.applyOSC4PaletteReply(string(msg))
+		return m, nil
+
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -127,6 +174,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.tracker != nil {
 			m.tracker.EndSession("interrupted", "SIGINT", "process received SIGINT")
 		}
+		m.stopNetwork()
 		return m, tea.Quit
 
 	case tea.PasteMsg:
@@ -139,6 +187,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.BackgroundColorMsg:
 		m.isDark = msg.IsDark()
+		if m.net != nil {
+			m.net.termColors.Bg = msg.Color
+			m.net.termColors.HasBg = msg.Color != nil
+		}
 		m.rebuildTheme()
 		return m, nil
 
@@ -483,6 +535,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.tracker != nil {
 			m.tracker.EndSession("interrupted", "SIGINT", "user pressed Ctrl+C")
 		}
+		m.stopNetwork()
 		return m, tea.Quit
 	}
 
@@ -518,6 +571,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.tracker != nil {
 			m.tracker.EndSession("closed", "", "")
 		}
+		m.stopNetwork()
 		return m, tea.Quit
 	case "esc":
 		if m.activeTab == components.TabInstall {
@@ -956,7 +1010,7 @@ func (m Model) handleConfirmKey(msg tea.KeyPressMsg, key string) (tea.Model, tea
 }
 
 func (m Model) handleSettingsKey(key string) (tea.Model, tea.Cmd) {
-	const numRows = 8
+	const numRows = 11
 	switch key {
 	case "esc", "s", "q":
 		m.modal = ModalNone
@@ -971,12 +1025,12 @@ func (m Model) handleSettingsKey(key string) (tea.Model, tea.Cmd) {
 		if key == "h" || key == "left" {
 			delta = -1
 		}
-		needResort, needResync := m.cycleSetting(m.settingsCur, delta)
+		needResort, needResync, netCmd := m.cycleSetting(m.settingsCur, delta)
 		_ = config.Save(m.configPath, m.cfg)
 		if needResync {
 			m.detailCache = make(map[string]backend.Package)
 			m.rebuildInstallChips(m.repos)
-			return m, m.forceSyncAfterMutationCmd()
+			return m, tea.Batch(netCmd, m.forceSyncAfterMutationCmd())
 		}
 		if needResort {
 			m.detailCache = make(map[string]backend.Package)
@@ -989,8 +1043,9 @@ func (m Model) handleSettingsKey(key string) (tea.Model, tea.Cmd) {
 			m.installCursor, m.installOffset = 0, 0
 			m.removeCursor, m.removeOffset = 0, 0
 			m.updateListLengthsAndClamp()
-			return m, m.inspectSelectedCmd()
+			return m, tea.Batch(netCmd, m.inspectSelectedCmd())
 		}
+		return m, netCmd
 	}
 	return m, nil
 }
@@ -1005,7 +1060,7 @@ func (m *Model) cycleVariant(delta int) {
 	m.cfg.General.UIVariant = config.UIVariants[(idx+delta+len(config.UIVariants))%len(config.UIVariants)]
 }
 
-func (m *Model) cycleSetting(row, delta int) (needResort bool, needResync bool) {
+func (m *Model) cycleSetting(row, delta int) (needResort bool, needResync bool, netCmd tea.Cmd) {
 	switch row {
 	case 0:
 		if m.cfg.General.ExecutionMode == config.ExecNonInteractive {
@@ -1034,7 +1089,7 @@ func (m *Model) cycleSetting(row, delta int) (needResort bool, needResync bool) 
 		if setter, ok := m.provider.(interface{ SetAURHelper(string) }); ok {
 			setter.SetAURHelper(string(m.cfg.General.AURHelper))
 		}
-		return false, true
+		return false, true, nil
 	case 3:
 		m.cycleVariant(delta)
 		m.syncInputWidths()
@@ -1071,11 +1126,27 @@ func (m *Model) cycleSetting(row, delta int) (needResort bool, needResync bool) 
 			}
 		}
 		m.cfg.Priorities.PreferredRepo = choices[(idx+delta+len(choices))%len(choices)]
-		return true, false
+		return true, false, nil
 	case 7:
 		m.cfg.Priorities.ExplicitRepoPrefix = !m.cfg.Priorities.ExplicitRepoPrefix
+	case 8:
+		m.cfg.Network.Enabled = !m.cfg.Network.Enabled
+		return false, false, m.reconfigureNetwork()
+	case 9:
+		styles := config.NetworkStyles
+		idx := 0
+		for i, st := range styles {
+			if st == m.cfg.Network.Style {
+				idx = i
+			}
+		}
+		m.cfg.Network.Style = styles[(idx+delta+len(styles))%len(styles)]
+		return false, false, m.reconfigureNetwork()
+	case 10:
+		m.cfg.Network.Animation = !m.cfg.Network.Animation
+		return false, false, m.reconfigureNetwork()
 	}
-	return false, false
+	return false, false, nil
 }
 
 func (m Model) handleCleanupKey(key string) (tea.Model, tea.Cmd) {
@@ -1804,6 +1875,7 @@ func (m Model) interruptProgressTx() (tea.Model, tea.Cmd) {
 	if m.tracker != nil {
 		m.tracker.EndSession("interrupted", "SIGINT", "user pressed Ctrl+C")
 	}
+	m.stopNetwork()
 	return m, tea.Quit
 }
 
@@ -2150,7 +2222,7 @@ func (m Model) applyInteractiveFinished(res runner.TxResult) (tea.Model, tea.Cmd
 func (m Model) handleInteractiveModalKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.Cmd) {
 	if m.interactiveSess == nil {
 		m.modal = ModalNone
-		return m, nil
+		return m, m.scheduleNextNetTickCmd(time.Now())
 	}
 	_, _, _, rows, _, _ := modals.InteractiveModalDims(max(40, m.width), max(14, m.height))
 	halfPage := max(1, rows/2)
@@ -2207,7 +2279,7 @@ func (m Model) handleInteractiveModalKey(msg tea.KeyPressMsg, key string) (tea.M
 		m.quickQueueKey = ""
 		m.quickSysUpgrade = false
 		m.pruneStaleQueue()
-		return m, m.inspectSelectedCmd()
+		return m, tea.Batch(m.inspectSelectedCmd(), m.scheduleNextNetTickCmd(time.Now()))
 	}
 	return m, nil
 }

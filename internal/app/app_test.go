@@ -171,6 +171,16 @@ func (f *fakeBackend) ListBackups(context.Context) ([]backend.BackupEntry, error
 }
 func (f *fakeBackend) RollbackBackup(context.Context, string) error { return nil }
 
+type fakeNetProber struct {
+	target backend.NetProbeTarget
+	res    backend.ProbeResult
+}
+
+func (f fakeNetProber) Target() backend.NetProbeTarget { return f.target }
+func (f fakeNetProber) Probe(context.Context) backend.ProbeResult {
+	return f.res
+}
+
 func newTestModel(t *testing.T, dryRun bool) Model {
 	t.Helper()
 	fb := &fakeBackend{
@@ -203,6 +213,13 @@ func newTestModel(t *testing.T, dryRun bool) Model {
 		t.Fatalf("history store: %v", err)
 	}
 
+	netTarget := backend.NetProbeTarget{
+		Address:     "pkgs.omarchy.org:443",
+		Host:        "pkgs.omarchy.org",
+		Port:        "443",
+		DisplayHost: "PKGS.OMARCHY.ORG",
+		Source:      "test",
+	}
 	return NewModel(Options{
 		Provider:    fb,
 		RepoManager: fb,
@@ -213,6 +230,14 @@ func newTestModel(t *testing.T, dryRun bool) Model {
 		History:     histStore,
 		InitialTab:  components.TabInstall,
 		DryRun:      dryRun,
+		NetProber: fakeNetProber{
+			target: netTarget,
+			res: backend.ProbeResult{
+				CheckedAt: time.Now(),
+				Target:    netTarget,
+				Latency:   18 * time.Millisecond,
+			},
+		},
 	})
 }
 

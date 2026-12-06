@@ -52,10 +52,40 @@ const (
 // UIVariants lists all supported layout presets in cycle order.
 var UIVariants = []UIVariant{VariantModern, VariantMinimal, VariantWorkbench, VariantCompact}
 
+// NetworkStyle selects the visual animation variation for the header network status widget.
+type NetworkStyle string
+
+const (
+	NetworkStyleReel      NetworkStyle = "reel"
+	NetworkStyleMinimal   NetworkStyle = "minimal"
+	NetworkStyleTelemetry NetworkStyle = "telemetry"
+	NetworkStyleStatic    NetworkStyle = "static"
+)
+
+// NetworkStyles lists all supported network header variations in cycle order.
+var NetworkStyles = []NetworkStyle{
+	NetworkStyleReel,
+	NetworkStyleMinimal,
+	NetworkStyleTelemetry,
+	NetworkStyleStatic,
+}
+
 // Config represents persisted user preferences stored in config.toml.
 type Config struct {
 	General    GeneralConfig    `toml:"general"`
 	Priorities PrioritiesConfig `toml:"priorities"`
+	Network    NetworkConfig    `toml:"network"`
+}
+
+// NetworkConfig configures the background network probe and header widget behavior.
+type NetworkConfig struct {
+	Enabled         bool         `toml:"enabled"`
+	Animation       bool         `toml:"animation"`
+	RespectExecMode bool         `toml:"respect_exec_mode"`
+	Style           NetworkStyle `toml:"style"`
+	Host            string       `toml:"host"`
+	IntervalMs      int          `toml:"interval_ms"`
+	TimeoutMs       int          `toml:"timeout_ms"`
 }
 
 // AURHelperMode selects AUR helper binary preference or disables AUR integration.
@@ -113,6 +143,15 @@ func Default() Config {
 			PacmanRepoOrder:    nil,
 			PreferredRepo:      "auto",
 			ExplicitRepoPrefix: true,
+		},
+		Network: NetworkConfig{
+			Enabled:         true,
+			Animation:       true,
+			RespectExecMode: false,
+			Style:           NetworkStyleReel,
+			Host:            "",
+			IntervalMs:      5000,
+			TimeoutMs:       1500,
 		},
 	}
 }
@@ -200,6 +239,18 @@ func (c *Config) Normalize() {
 	}
 	if c.Priorities.PreferredRepo == "" {
 		c.Priorities.PreferredRepo = "auto"
+	}
+
+	switch c.Network.Style {
+	case NetworkStyleReel, NetworkStyleMinimal, NetworkStyleTelemetry, NetworkStyleStatic:
+	default:
+		c.Network.Style = NetworkStyleReel
+	}
+	if c.Network.IntervalMs <= 0 {
+		c.Network.IntervalMs = 5000
+	}
+	if c.Network.TimeoutMs <= 0 {
+		c.Network.TimeoutMs = 1500
 	}
 }
 
