@@ -412,7 +412,13 @@ func (m *MultiProvider) BuildTx(actions []TxAction, interactive bool, explicitPr
 	var aurProv PackageProvider
 	for _, ex := range extras {
 		if ex.ID() == "aur" {
-			aurProv = ex
+			hasHelper := true
+			if hc, ok := ex.(interface{ HelperBinary() string }); ok {
+				hasHelper = hc.HelperBinary() != ""
+			}
+			if hasHelper {
+				aurProv = ex
+			}
 			break
 		}
 	}
@@ -503,6 +509,13 @@ func (m *MultiProvider) BuildSystemUpgrade(interactive bool) ([]CommandSpec, err
 	usedAUR := false
 	for _, ex := range extras {
 		if ex.ID() == "aur" {
+			hasHelper := true
+			if hc, ok := ex.(interface{ HelperBinary() string }); ok {
+				hasHelper = hc.HelperBinary() != ""
+			}
+			if !hasHelper {
+				break
+			}
 			specs, err := ex.BuildSystemUpgrade(interactive)
 			if err != nil {
 				return nil, err
@@ -703,4 +716,147 @@ func (m *MultiRepoManager) RollbackBackup(ctx context.Context, backupID string) 
 		return fmt.Errorf("no repo manager configured")
 	}
 	return m.managers[0].RollbackBackup(ctx, backupID)
+}
+
+// ListPrimaryCatalog loads only the primary OS backend's available catalog,
+// installed packages, and configured repositories quickly (without remote/AUR/updates)
+// so cold-start UI renders immediately while extras & updates load asynchronously.
+func (m *MultiProvider) ListPrimaryCatalog(ctx context.Context, rm RepoManager) (avail []Package, inst []Package, repos []RepoInfo, err error) {
+	if m.primary == nil || !m.primary.Available(ctx) {
+		return nil, nil, nil, nil
+	}
+	var wg sync.WaitGroup
+	var availErr, instErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if fast, ok := m.primary.(CatalogFastProvider); ok {
+			avail, availErr = fast.ListAvailableFast(ctx)
+		} else {
+			avail, availErr = m.primary.ListAvailable(ctx)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		inst, instErr = m.primary.ListInstalled(ctx)
+	}()
+	if mrm, ok := rm.(*MultiRepoManager); ok && len(mrm.managers) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			repos, _ = mrm.managers[0].ListRepos(ctx)
+		}()
+	} else if rm != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			repos, _ = rm.ListRepos(ctx)
+		}()
+	}
+	wg.Wait()
+	if availErr != nil {
+		return nil, nil, nil, availErr
+	}
+	if instErr != nil {
+		return nil, nil, nil, instErr
+	}
+	return avail, inst, repos, nil
+}
+
+// SyncAllFast synchronizes all primary + extra backends concurrently, fetching
+// updates only once in parallel across backends instead of redundantly inside
+// each ListAvailable call.
+func (m *MultiProvider) SyncAllFast(
+	ctx context.Context,
+	rm RepoManager,
+) (avail []Package, inst []Package, updates []UpdateItem, repos []RepoInfo, backups []BackupEntry, err error) {
+	listFast := func(p PackageProvider) ([]Package, error) {
+		if fast, ok := p.(CatalogFastProvider); ok {
+			return fast.ListAvailableFast(ctx)
+		}
+		return p.ListAvailable(ctx)
+	}
+
+	extras := m.activeExtras(ctx)
+	var wg sync.WaitGroup
+	var primaryAvail, primaryInst []Package
+	var primaryAvailErr, primaryInstErr error
+
+	if m.primary != nil && m.primary.Available(ctx) {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			primaryAvail, primaryAvailErr = listFast(m.primary)
+		}()
+		go func() {
+			defer wg.Done()
+			primaryInst, primaryInstErr = m.primary.ListInstalled(ctx)
+		}()
+	}
+
+	extraAvail := make([][]Package, len(extras))
+	extraInst := make([][]Package, len(extras))
+	for i, ex := range extras {
+		wg.Add(1)
+		go func(idx int, p PackageProvider) {
+			defer wg.Done()
+			extraAvail[idx], _ = listFast(p)
+		}(i, ex)
+		if ex.ID() != "aur" {
+			wg.Add(1)
+			go func(idx int, p PackageProvider) {
+				defer wg.Done()
+				extraInst[idx], _ = p.ListInstalled(ctx)
+			}(i, ex)
+		}
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		updates, _ = m.ListUpdates(ctx)
+	}()
+
+	if rm != nil {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			repos, _ = rm.ListRepos(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			backups, _ = rm.ListBackups(ctx)
+		}()
+	}
+	wg.Wait()
+
+	if primaryAvailErr != nil && len(extras) == 0 {
+		return nil, nil, nil, nil, nil, primaryAvailErr
+	}
+	if primaryInstErr != nil && len(extras) == 0 {
+		return nil, nil, nil, nil, nil, primaryInstErr
+	}
+
+	avail = append(avail, primaryAvail...)
+	for _, ea := range extraAvail {
+		avail = append(avail, ea...)
+	}
+
+	inst = append(inst, primaryInst...)
+	for _, ex := range extras {
+		if ex.ID() == "aur" {
+			if checker, ok := ex.(interface{ HasPackage(string) bool }); ok {
+				for i := range inst {
+					if inst[i].Foreign && checker.HasPackage(inst[i].Key.Name) {
+						inst[i].Key.Backend = ex.ID()
+						inst[i].Key.Repo = ex.ID()
+					}
+				}
+			}
+		}
+	}
+	for _, ei := range extraInst {
+		inst = append(inst, ei...)
+	}
+	return avail, inst, updates, repos, backups, nil
 }

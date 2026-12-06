@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -43,9 +44,15 @@ func hasDoasBin() bool {
 }
 
 // NeedsSudoPassword reports whether root elevation is needed and `sudo -n`
-// cannot authenticate without prompting.
+// cannot authenticate inside a new detached session without prompting.
 func NeedsSudoPassword(specs []backend.CommandSpec) bool {
-	if os.Geteuid() == 0 {
+	return NeedsSudoPrompt(specs, false)
+}
+
+// NeedsSudoPrompt reports whether any command requires sudo/doas elevation
+// inside a detached PTY session and no cached session password is available yet.
+func NeedsSudoPrompt(specs []backend.CommandSpec, hasCachedPass bool) bool {
+	if os.Geteuid() == 0 || hasCachedPass {
 		return false
 	}
 	needsRoot := false
@@ -60,16 +67,17 @@ func NeedsSudoPassword(specs []backend.CommandSpec) bool {
 	}
 	if !hasSudoBin() && hasDoasBin() {
 		cmd := exec.Command("doas", "-n", "true")
+		setDetachedSession(cmd)
 		return cmd.Run() != nil
 	}
 	cmd := exec.Command("sudo", "-n", "true")
+	setDetachedSession(cmd)
 	return cmd.Run() != nil
 }
 
-// ValidateSudoPassword primes sudo's credential cache using a single non-PTY
-// `sudo -S -v` check so subsequent non-interactive commands run cleanly.
+// ValidateSudoPassword verifies the user's sudo password via `sudo -S -k -v`.
 func ValidateSudoPassword(ctx context.Context, password string) error {
-	cmd := exec.CommandContext(ctx, "sudo", "-S", "-p", "", "-v")
+	cmd := exec.CommandContext(ctx, "sudo", "-S", "-k", "-p", "", "-v")
 	cmd.Stdin = strings.NewReader(password + "\n")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -79,9 +87,45 @@ func ValidateSudoPassword(ctx context.Context, password string) error {
 	return nil
 }
 
+// IsAuthFailure reports whether captured runner output failed due to a sudo authentication failure.
+func IsAuthFailure(lines []string) bool {
+	for _, l := range lines {
+		lo := strings.ToLower(l)
+		if strings.Contains(lo, "incorrect password") ||
+			strings.Contains(lo, "a password is required") ||
+			strings.Contains(lo, "authentication failure") {
+			return true
+		}
+	}
+	return false
+}
+
+func createAskpassHelper() (dir, script string, err error) {
+	dir, err = os.MkdirTemp("", "pkgmgr-askpass-*")
+	if err != nil {
+		return "", "", err
+	}
+	_ = os.Chmod(dir, 0o700)
+	script = filepath.Join(dir, "askpass.sh")
+	// Read password strictly from environment so plaintext never touches disk.
+	body := "#!/bin/sh\nexec printf '%s\\n' \"$PKGMGR_SUDO_PASS\"\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", "", err
+	}
+	return dir, script, nil
+}
+
 // BuildExecCmd creates an *exec.Cmd ready for interactive `tea.ExecProcess` or
 // non-interactive execution.
 func BuildExecCmd(ctx context.Context, spec backend.CommandSpec, nonInteractive bool) *exec.Cmd {
+	return BuildExecCmdWithAuth(ctx, spec, nonInteractive, "", "")
+}
+
+// BuildExecCmdWithAuth builds an *exec.Cmd wired with optional SUDO_ASKPASS
+// elevation so both direct `sudo <cmd>` and helpers (`yay`, `paru`) authenticate
+// seamlessly inside newly allocated PTYs without passwordless sudoers rules.
+func BuildExecCmdWithAuth(ctx context.Context, spec backend.CommandSpec, nonInteractive bool, askpassPath string, sudoPass string) *exec.Cmd {
 	var cmd *exec.Cmd
 	if spec.NeedsRoot && os.Geteuid() != 0 {
 		elevBin := "sudo"
@@ -90,15 +134,29 @@ func BuildExecCmd(ctx context.Context, spec backend.CommandSpec, nonInteractive 
 		}
 		args := make([]string, 0, len(spec.Args)+3)
 		if nonInteractive {
-			args = append(args, "-n")
+			if elevBin == "sudo" && askpassPath != "" {
+				args = append(args, "-A")
+			} else {
+				args = append(args, "-n")
+			}
 		}
 		args = append(args, spec.Name)
 		args = append(args, spec.Args...)
 		cmd = exec.CommandContext(ctx, elevBin, args...)
 	} else {
-		cmd = exec.CommandContext(ctx, spec.Name, spec.Args...)
+		args := append([]string(nil), spec.Args...)
+		if nonInteractive && askpassPath != "" && spec.NeedsSudoAuth && os.Geteuid() != 0 {
+			base := filepath.Base(spec.Name)
+			if base == "yay" || base == "paru" {
+				args = append([]string{"--sudoflags", "-A"}, args...)
+			}
+		}
+		cmd = exec.CommandContext(ctx, spec.Name, args...)
 	}
 	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
+	if askpassPath != "" && sudoPass != "" {
+		cmd.Env = append(cmd.Env, "SUDO_ASKPASS="+askpassPath, "PKGMGR_SUDO_PASS="+sudoPass)
+	}
 	cmd.Env = append(cmd.Env, spec.Env...)
 	return cmd
 }
@@ -129,9 +187,45 @@ func RunNonInteractiveTracked(
 	cancel context.CancelFunc,
 	emit func(ProgressEvent),
 ) TxResult {
+	return RunNonInteractiveWithAuth(ctx, specs, store, tracker, runID, operation, targets, planned, cancel, "", emit)
+}
+
+// RunNonInteractiveWithAuth executes command specs sequentially inside fresh PTYs,
+// supplying session-scoped SUDO_ASKPASS credentials when sudoPass is provided.
+func RunNonInteractiveWithAuth(
+	ctx context.Context,
+	specs []backend.CommandSpec,
+	store *history.Store,
+	tracker *history.RunTracker,
+	runID string,
+	operation string,
+	targets []string,
+	planned []string,
+	cancel context.CancelFunc,
+	sudoPass string,
+	emit func(ProgressEvent),
+) TxResult {
 	start := time.Now()
 	var res TxResult
 	seenApplied := make(map[string]struct{})
+
+	var askpassDir, askpassPath string
+	if sudoPass != "" {
+		needAuth := false
+		for _, s := range specs {
+			if s.NeedsRoot || s.NeedsSudoAuth {
+				needAuth = true
+				break
+			}
+		}
+		if needAuth {
+			if dir, path, err := createAskpassHelper(); err == nil {
+				askpassDir = dir
+				askpassPath = path
+				defer os.RemoveAll(askpassDir)
+			}
+		}
+	}
 
 	cmdParts := make([]string, 0, len(specs))
 	for _, s := range specs {
@@ -154,7 +248,7 @@ func RunNonInteractiveTracked(
 			})
 		}
 
-		cmd := BuildExecCmd(ctx, spec, true)
+		cmd := BuildExecCmdWithAuth(ctx, spec, true, askpassPath, sudoPass)
 		cmd.Cancel = func() error {
 			return interruptCmd(cmd)
 		}

@@ -212,4 +212,11 @@ func TestMultiProviderRoutesFlatpakRemoveAndSysUpgrade(t *testing.T) {
 	if err != nil || len(sysSpecs) != 2 || sysSpecs[0].Name != "pacman" || sysSpecs[1].Name != "flatpak" {
 		t.Fatalf("expected BuildSystemUpgrade to include pacman + flatpak when flatpak has updates, got %+v err=%v", sysSpecs, err)
 	}
+
+	// Fast primary catalog loads primary before extras & updates.
+	availPrimary, _, _, err := mp.ListPrimaryCatalog(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListPrimaryCatalog failed: %v", err)
+	}
+	_ = availPrimary
 }

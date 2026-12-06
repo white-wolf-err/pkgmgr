@@ -46,6 +46,20 @@ type SystemCapabilities struct {
 	DBusAvailable   bool
 }
 
+// IsArchBased reports whether the host OS is Arch Linux or an Arch derivative
+// (e.g., Omarchy, CachyOS, EndeavourOS, Manjaro, Garuda) or provides pacman.
+func (c SystemCapabilities) IsArchBased() bool {
+	if c.OS.ID == "arch" || c.HasPacman {
+		return true
+	}
+	for _, like := range c.OS.IDLike {
+		if like == "arch" {
+			return true
+		}
+	}
+	return false
+}
+
 // ParseOSRelease parses key=value pairs from an os-release stream.
 func ParseOSRelease(r io.Reader) OSRelease {
 	var out OSRelease

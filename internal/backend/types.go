@@ -239,6 +239,13 @@ type PackageProvider interface {
 	ProtectedPackages(ctx context.Context) (map[string]string, error)
 }
 
+// CatalogFastProvider is an optional interface implemented by backends that can
+// return their available catalog quickly without blocking on remote update checks
+// when updates are fetched separately in parallel.
+type CatalogFastProvider interface {
+	ListAvailableFast(ctx context.Context) ([]Package, error)
+}
+
 // RepoManager defines repository discovery and safe priority reordering.
 type RepoManager interface {
 	ListRepos(ctx context.Context) ([]RepoInfo, error)

@@ -126,6 +126,16 @@ func priorityMap(order []string) map[string]int {
 // ListAvailable fetches all configured repository packages, cross-referenced
 // accurately against installed packages and pending updates.
 func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error) {
+	return p.listAvailableCore(ctx, true)
+}
+
+// ListAvailableFast fetches configured repository packages and local installed
+// state quickly without blocking on checkupdates.
+func (p *Provider) ListAvailableFast(ctx context.Context) ([]backend.Package, error) {
+	return p.listAvailableCore(ctx, false)
+}
+
+func (p *Provider) listAvailableCore(ctx context.Context, withUpdates bool) ([]backend.Package, error) {
 	order := p.repoOrder(ctx)
 	prioMap := priorityMap(order)
 
@@ -166,10 +176,13 @@ func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error)
 	depOut, _, _, _ := p.runCmd(ctx, nil, "pacman", p.confArgs("-Qdq")...)
 	depSet := parseNameSet(depOut)
 
-	updates, _ := p.ListUpdates(ctx)
-	updateSet := make(map[string]bool, len(updates))
-	for _, u := range updates {
-		updateSet[u.Key.Name] = true
+	var updateSet map[string]bool
+	if withUpdates {
+		updates, _ := p.ListUpdates(ctx)
+		updateSet = make(map[string]bool, len(updates))
+		for _, u := range updates {
+			updateSet[u.Key.Name] = true
+		}
 	}
 
 	for i := range pkgs {
@@ -183,7 +196,7 @@ func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error)
 				pkgs[i].Reason = backend.ReasonDependency
 			}
 		}
-		if updateSet[name] && pkgs[i].Installed && pkgs[i].Version != pkgs[i].InstalledVersion {
+		if len(updateSet) > 0 && updateSet[name] && pkgs[i].Installed && pkgs[i].Version != pkgs[i].InstalledVersion {
 			pkgs[i].Upgradable = true
 		}
 	}

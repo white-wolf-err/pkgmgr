@@ -183,4 +183,28 @@ func TestProviderMetaCacheETagAndBuildTx(t *testing.T) {
 	if _, err := pRoot.BuildTx(act, false, true); err == nil || !strings.Contains(err.Error(), "cannot run as root") {
 		t.Fatalf("expected root safety rejection for AUR builds, got err=%v", err)
 	}
+
+	// Missing AUR helper on Arch: still allows browse/remove, blocks install with actionable guidance.
+	pNoHelper := NewProvider(Options{
+		CacheDir:           cacheDir,
+		MetaURL:            srv.URL,
+		Caps:               backend.SystemCapabilities{OS: backend.OSRelease{ID: "arch"}, HasPacman: true},
+		AllowWithoutHelper: true,
+		GetEUID:            func() int { return 1000 },
+	})
+	if !pNoHelper.Available(ctx) || pNoHelper.HelperBinary() != "" {
+		t.Fatalf("expected read-only AUR availability without helper")
+	}
+	dryNoHelper, err := pNoHelper.DryRun(ctx, act, true)
+	if err != nil || len(dryNoHelper.BlockingErrors) == 0 || !strings.Contains(dryNoHelper.BlockingErrors[0], "No AUR helper") {
+		t.Fatalf("expected blocking error on install without AUR helper, got %+v err=%v", dryNoHelper, err)
+	}
+	// Non-Arch distro: Available must be false even if AllowWithoutHelper is true.
+	pNonArch := NewProvider(Options{
+		Caps:               backend.SystemCapabilities{OS: backend.OSRelease{ID: "ubuntu"}, HasApt: true},
+		AllowWithoutHelper: true,
+	})
+	if pNonArch.Available(ctx) {
+		t.Fatalf("expected AUR unavailable on non-Arch distro")
+	}
 }

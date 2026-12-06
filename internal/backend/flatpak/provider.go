@@ -61,6 +61,16 @@ func (p *Provider) listRemotes(ctx context.Context) ([]remoteEntry, error) {
 }
 
 func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error) {
+	return p.listAvailableCore(ctx, true)
+}
+
+// ListAvailableFast returns remote Flatpak apps and installed status without
+// invoking flatpak remote-ls --updates twice during progressive TUI sync.
+func (p *Provider) ListAvailableFast(ctx context.Context) ([]backend.Package, error) {
+	return p.listAvailableCore(ctx, false)
+}
+
+func (p *Provider) listAvailableCore(ctx context.Context, withUpdates bool) ([]backend.Package, error) {
 	if !p.Available(ctx) {
 		return nil, nil
 	}
@@ -80,11 +90,14 @@ func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error)
 		instMap[ip.Key.String()] = ip
 		instMap[ip.Key.Scope+":"+ip.Key.Name] = ip
 	}
-	ups, _ := p.ListUpdates(ctx)
-	updSet := make(map[string]bool, len(ups))
-	for _, u := range ups {
-		updSet[u.Key.String()] = true
-		updSet[u.Key.Name] = true
+	var updSet map[string]bool
+	if withUpdates {
+		ups, _ := p.ListUpdates(ctx)
+		updSet = make(map[string]bool, len(ups))
+		for _, u := range ups {
+			updSet[u.Key.String()] = true
+			updSet[u.Key.Name] = true
+		}
 	}
 	for i := range all {
 		pk := &all[i]
@@ -97,7 +110,7 @@ func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error)
 			pk.InstalledVersion = ip.InstalledVersion
 			pk.Reason = backend.ReasonExplicit
 		}
-		if pk.Installed && (updSet[pk.Key.String()] || updSet[pk.Key.Name]) {
+		if pk.Installed && len(updSet) > 0 && (updSet[pk.Key.String()] || updSet[pk.Key.Name]) {
 			pk.Upgradable = true
 		}
 	}
@@ -311,6 +324,23 @@ func (p *Provider) ProtectedPackages(context.Context) (map[string]string, error)
 	return nil, nil
 }
 
+func (p *Provider) listRemoteAppCounts(ctx context.Context) map[string]int {
+	counts := make(map[string]int)
+	for _, scope := range []string{"user", "system"} {
+		out, _, code, _ := backend.RunLocaleCmd(ctx, nil, "flatpak", "remote-ls", "--"+scope, "--app", "--columns=origin:full")
+		if code != 0 || strings.TrimSpace(out) == "" {
+			continue
+		}
+		for _, line := range strings.Split(out, "\n") {
+			origin := strings.TrimSpace(line)
+			if origin != "" {
+				counts[origin+":"+scope]++
+			}
+		}
+	}
+	return counts
+}
+
 // ListRepos returns configured Flatpak remotes ordered highest priority first.
 func (p *Provider) ListRepos(ctx context.Context) ([]backend.RepoInfo, error) {
 	if !p.Available(ctx) {
@@ -323,12 +353,7 @@ func (p *Provider) ListRepos(ctx context.Context) ([]backend.RepoInfo, error) {
 	sort.SliceStable(remotes, func(i, j int) bool {
 		return remotes[i].Priority > remotes[j].Priority
 	})
-	counts := make(map[string]int)
-	if apps, err := p.ListAvailable(ctx); err == nil {
-		for _, a := range apps {
-			counts[a.Key.Repo+":"+a.Key.Scope]++
-		}
-	}
+	counts := p.listRemoteAppCounts(ctx)
 
 	out := make([]backend.RepoInfo, 0, len(remotes))
 	for i, r := range remotes {

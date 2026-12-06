@@ -88,6 +88,13 @@ func interruptCmd(cmd *exec.Cmd) error {
 	return cmd.Process.Signal(os.Interrupt)
 }
 
+func setDetachedSession(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+}
+
 func extractExitStatus(waitErr error) (exitCode int, interrupted bool) {
 	exitCode = 1
 	var exitErr *exec.ExitError

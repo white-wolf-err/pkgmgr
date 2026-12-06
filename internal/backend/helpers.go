@@ -208,6 +208,19 @@ func WriteSystemConfig(ctx context.Context, targetPath string, content []byte, m
 		return err
 	}
 	modeStr := fmt.Sprintf("%03o", mode.Perm())
+	if pw := sudoPasswordFromCtx(ctx); pw != "" {
+		if askDir, askScript, aErr := createAskpassScript(); aErr == nil {
+			defer os.RemoveAll(askDir)
+			cmd := exec.CommandContext(ctx, "sudo", "-A", "install", "-D", "-m", modeStr, tmpName, targetPath)
+			cmd.Env = append(os.Environ(), "SUDO_ASKPASS="+askScript, "PKGMGR_SUDO_PASS="+pw)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				return fmt.Errorf("sudo -A install %s failed: %s (%w)", targetPath, strings.TrimSpace(stderr.String()), err)
+			}
+			return nil
+		}
+	}
 	cmd := exec.CommandContext(ctx, "sudo", "-n", "install", "-D", "-m", modeStr, tmpName, targetPath)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -215,6 +228,40 @@ func WriteSystemConfig(ctx context.Context, targetPath string, content []byte, m
 		return fmt.Errorf("sudo install %s failed: %s (%w)", targetPath, strings.TrimSpace(stderr.String()), err)
 	}
 	return nil
+}
+
+type sudoPassCtxKey struct{}
+
+// WithSudoPassword attaches a session-scoped sudo password to ctx for
+// privileged WriteSystemConfig operations when sudo -n lacks a TTY ticket.
+func WithSudoPassword(ctx context.Context, password string) context.Context {
+	if password == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, sudoPassCtxKey{}, password)
+}
+
+func sudoPasswordFromCtx(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	pw, _ := ctx.Value(sudoPassCtxKey{}).(string)
+	return pw
+}
+
+func createAskpassScript() (dir, script string, err error) {
+	dir, err = os.MkdirTemp("", "pkgmgr-cfg-askpass-*")
+	if err != nil {
+		return "", "", err
+	}
+	_ = os.Chmod(dir, 0o700)
+	script = filepath.Join(dir, "askpass.sh")
+	body := "#!/bin/sh\nexec printf '%s\\n' \"$PKGMGR_SUDO_PASS\"\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", "", err
+	}
+	return dir, script, nil
 }
 
 // RunningKernelRelease returns /proc/sys/kernel/osrelease trimmed, or "".

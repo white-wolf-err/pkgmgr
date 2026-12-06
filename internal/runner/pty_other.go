@@ -27,6 +27,8 @@ func interruptCmd(cmd *exec.Cmd) error {
 	return cmd.Process.Signal(os.Interrupt)
 }
 
+func setDetachedSession(_ *exec.Cmd) {}
+
 func extractExitStatus(waitErr error) (exitCode int, interrupted bool) {
 	exitCode = 1
 	var exitErr *exec.ExitError

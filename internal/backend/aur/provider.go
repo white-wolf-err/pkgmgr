@@ -133,10 +133,23 @@ func (p *Provider) HelperBinary() string {
 }
 
 func (p *Provider) Available(_ context.Context) bool {
+	if !p.opts.Caps.IsArchBased() {
+		return false
+	}
 	if p.opts.AllowWithoutHelper {
 		return p.opts.Caps.HasPacman
 	}
 	return p.opts.Caps.HasPacman && p.HelperBinary() != ""
+}
+
+// HasCachedMeta reports whether aur-meta.json.gz already exists locally on disk.
+func (p *Provider) HasCachedMeta() bool {
+	path := p.metaCachePath()
+	if path == "" {
+		return false
+	}
+	st, err := os.Stat(path)
+	return err == nil && st.Size() > 0
 }
 
 // HasPackage reports whether pkgName is a known AUR package from the cached/loaded index.
@@ -307,6 +320,16 @@ func (p *Provider) refreshMetaFile(ctx context.Context, cachePath string) error 
 // ListAvailable loads AUR catalog entries from packages-meta-ext-v1.json.gz (with
 // `<helper> -Sl aur` fallback) and reconciles installed/update status against pacman -Qm.
 func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error) {
+	return p.listAvailableCore(ctx, true)
+}
+
+// ListAvailableFast loads AUR catalog entries and local foreign installed state without
+// re-running `<helper> -Qua` when updates are fetched concurrently elsewhere.
+func (p *Provider) ListAvailableFast(ctx context.Context) ([]backend.Package, error) {
+	return p.listAvailableCore(ctx, false)
+}
+
+func (p *Provider) listAvailableCore(ctx context.Context, withUpdates bool) ([]backend.Package, error) {
 	if !p.Available(ctx) {
 		return nil, nil
 	}
@@ -350,10 +373,13 @@ func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error)
 	depOut, _, _, _ := p.runCmd(ctx, "pacman", p.pacmanConfArgs("-Qdq")...)
 	depSet := parseNameSet(depOut)
 
-	updates, _ := p.ListUpdates(ctx)
-	updateSet := make(map[string]bool, len(updates))
-	for _, u := range updates {
-		updateSet[u.Key.Name] = true
+	var updateSet map[string]bool
+	if withUpdates {
+		updates, _ := p.ListUpdates(ctx)
+		updateSet = make(map[string]bool, len(updates))
+		for _, u := range updates {
+			updateSet[u.Key.Name] = true
+		}
 	}
 
 	for i := range pkgs {
@@ -367,7 +393,7 @@ func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error)
 			} else if _, isDep := depSet[name]; isDep {
 				pkgs[i].Reason = backend.ReasonDependency
 			}
-			if updateSet[name] {
+			if len(updateSet) > 0 && updateSet[name] {
 				pkgs[i].Upgradable = true
 			}
 		}
@@ -508,18 +534,20 @@ func (p *Provider) DryRun(ctx context.Context, actions []backend.TxAction, _ boo
 	var removeTargets []string
 	removeFlag := "-Rs"
 
-	helper := p.HelperBinary()
-	if helper == "" && !p.opts.AllowWithoutHelper {
-		res.BlockingErrors = append(res.BlockingErrors, "No AUR helper (paru or yay) found on PATH")
-		return res, nil
-	}
-	if p.isRoot() {
-		for _, a := range actions {
-			if a.Op == backend.OpInstall || a.Op == backend.OpUpgrade || a.Op == backend.OpSystemUpgrade {
-				res.BlockingErrors = append(res.BlockingErrors, "AUR builds (makepkg/yay/paru) cannot run directly as root")
-				break
-			}
+	hasBuildOp := false
+	for _, a := range actions {
+		if a.Op == backend.OpInstall || a.Op == backend.OpUpgrade || a.Op == backend.OpSystemUpgrade {
+			hasBuildOp = true
+			break
 		}
+	}
+
+	helper := p.HelperBinary()
+	if helper == "" && hasBuildOp {
+		res.BlockingErrors = append(res.BlockingErrors, "No AUR helper (yay or paru) found on PATH — install yay or paru manually (e.g. git clone + makepkg -si) to install or upgrade AUR packages.")
+	}
+	if p.isRoot() && hasBuildOp {
+		res.BlockingErrors = append(res.BlockingErrors, "AUR builds (makepkg/yay/paru) cannot run directly as root")
 	}
 
 	for _, a := range actions {
