@@ -367,10 +367,11 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 // Inspect loads detailed metadata for a package via `pacman -Sii` / `-Qii` / `-Qlq`.
 func (p *Provider) Inspect(ctx context.Context, key backend.PkgKey) (backend.Package, error) {
 	base := backend.Package{Key: key}
-	if key.Repo != "" && key.Repo != "foreign" {
-		out, _, code, _ := p.runCmd(ctx, nil, "pacman", p.confArgs("-Sii", key.Target(true))...)
+	if key.Repo != "foreign" {
+		target := key.Target(key.Repo != "")
+		out, _, code, _ := p.runCmd(ctx, nil, "pacman", p.confArgs("-Sii", target)...)
 		if code != 0 || strings.TrimSpace(out) == "" {
-			out, _, code, _ = p.runCmd(ctx, nil, "pacman", p.confArgs("-Si", key.Target(true))...)
+			out, _, code, _ = p.runCmd(ctx, nil, "pacman", p.confArgs("-Si", target)...)
 		}
 		if code == 0 && strings.TrimSpace(out) != "" {
 			base = parsePacmanInfo(out, base)

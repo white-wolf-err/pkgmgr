@@ -164,10 +164,8 @@ func main() {
 	if repoMgr != nil {
 		repos, _ = repoMgr.ListRepos(context.Background())
 	}
-	initialSource, initialStatus, err := cli.ResolveSourceFlags(
-		caps, cfg, cfgPath, opts.Source,
-		opts.Aur, opts.Flatpak, opts.Snap, opts.Pacman, opts.Apt, opts.Dnf, opts.Zypper, opts.Apk,
-		repos,
+	initialSource, initialStatus, err := cli.ResolveOptionsSource(
+		caps, cfg, cfgPath, opts, repos,
 	)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", appmeta.Name, err)

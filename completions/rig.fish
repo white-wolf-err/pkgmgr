@@ -38,7 +38,7 @@ function __rig_fzf_complete
     end
     set -a args "$cur"
 
-    set -l fzf_opts --multi --height=70% --layout=reverse --border --delimiter=\t --with-nth=1,2 --tiebreak=begin,length --preview="$bin info {1}" --preview-window=right:55%:wrap
+    set -l fzf_opts --multi --height=70% --layout=reverse --border --delimiter=\t --with-nth=1,2 --tiebreak=begin,length --preview="CLICOLOR_FORCE=1 $bin info {1}" --preview-window=right:55%:wrap
     if set -q NO_COLOR; and test -n "$NO_COLOR"
         set -a fzf_opts --color=bw
     end

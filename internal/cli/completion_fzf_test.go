@@ -831,3 +831,94 @@ func TestSearchOrphansListUpdatesCacheInvalidationReinstallAndRollback(t *testin
 		}
 	}
 }
+
+func TestInstallerFlagFzfTabCompletionAndScriptsParity(t *testing.T) {
+	ctx := context.Background()
+	env, _, _, _, out := buildTestEnv(t)
+
+	// 1. ResolvePrimaryNativeSource + ResolveOptionsSource maps --installer / --native per distro.
+	for _, tc := range []struct {
+		caps backend.SystemCapabilities
+		want string
+	}{
+		{backend.SystemCapabilities{OS: backend.OSRelease{PrettyName: "Omarchy"}, HasPacman: true}, "pacman"},
+		{backend.SystemCapabilities{OS: backend.OSRelease{PrettyName: "Ubuntu"}, HasApt: true}, "apt"},
+		{backend.SystemCapabilities{OS: backend.OSRelease{PrettyName: "Fedora"}, HasDnf: true}, "dnf"},
+		{backend.SystemCapabilities{OS: backend.OSRelease{PrettyName: "openSUSE"}, HasZypper: true}, "zypper"},
+		{backend.SystemCapabilities{OS: backend.OSRelease{PrettyName: "Alpine"}, HasApk: true}, "apk"},
+	} {
+		for _, flag := range []string{"--installer", "--native"} {
+			opts, err := ParseArgs([]string{flag})
+			if err != nil || !opts.Installer {
+				t.Fatalf("ParseArgs(%s) failed: opts=%+v err=%v", flag, opts, err)
+			}
+			got, _, err := ResolveOptionsSource(tc.caps, config.Default(), "/tmp/cfg.toml", opts, nil)
+			if err != nil || got != tc.want {
+				t.Fatalf("distro=%s flag=%s: got=%q want=%q err=%v", tc.caps.OS.PrettyName, flag, got, tc.want, err)
+			}
+		}
+	}
+
+	// 2. RIG_COMPLETE_SHELL=fzf-tab activates fuzzy substring + --installer source scoping.
+	t.Setenv("RIG_COMPLETE_SHELL", "fzf-tab")
+	out.Reset()
+	cOpts, _ := ParseArgs([]string{"__complete", "install", "--installer", "jail"})
+	if err := Run(ctx, cOpts, env); err != nil {
+		t.Fatalf("__complete --installer failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "firejail\t") || strings.Contains(out.String(), "firefox-nightly") {
+		t.Fatalf("expected fzf-tab --installer fuzzy substring match for firejail only, got:\n%s", out.String())
+	}
+
+	// Also verify --apt completion on Debian capability host.
+	debApt := &fakeProvider{
+		id:   "apt",
+		name: "APT",
+		avail: []backend.Package{
+			{Key: backend.PkgKey{Backend: "apt", Repo: "main", Scope: "system", Name: "curl"}, Version: "8.5.0"},
+		},
+	}
+	debEnv := env
+	debEnv.Caps = backend.SystemCapabilities{OS: backend.OSRelease{ID: "debian", PrettyName: "Debian"}, HasApt: true}
+	debEnv.Provider = backend.NewMultiProvider(debApt)
+	debEnv.CacheStore = nil
+	out.Reset()
+	debComp, _ := ParseArgs([]string{"__complete", "install", "--installer", "cu"})
+	if err := Run(ctx, debComp, debEnv); err != nil {
+		t.Fatalf("apt --installer completion failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "curl\t") {
+		t.Fatalf("expected curl completion under Debian --installer, got:\n%s", out.String())
+	}
+
+	// 3. Static completion files under completions/ stay in sync with CompletionScript().
+	files := []struct {
+		shell string
+		path  string
+	}{
+		{"zsh", filepath.Join("..", "..", "completions", "_rig")},
+		{"bash", filepath.Join("..", "..", "completions", "rig.bash")},
+		{"fish", filepath.Join("..", "..", "completions", "rig.fish")},
+		{"nushell", filepath.Join("..", "..", "completions", "rig.nu")},
+	}
+	for _, f := range files {
+		want, ok := CompletionScript(f.shell)
+		if !ok {
+			t.Fatalf("CompletionScript(%q) missing", f.shell)
+		}
+		disk, err := os.ReadFile(f.path)
+		if err != nil {
+			t.Fatalf("read %s: %v", f.path, err)
+		}
+		if string(disk) != want {
+			t.Fatalf("%s out of sync with CompletionScript(%q); regenerate completions/", f.path, f.shell)
+		}
+	}
+
+	// 4. Fast `info --installed` works directly from cache.
+	out.Reset()
+	infoOpts, _ := ParseArgs([]string{"info", "--installed", "firefox"})
+	if err := Run(ctx, infoOpts, env); err != nil || !strings.Contains(out.String(), "pacman:omarchy/firefox") {
+		t.Fatalf("fast info --installed failed: err=%v out=%q", err, out.String())
+	}
+}

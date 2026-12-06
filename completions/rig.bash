@@ -51,7 +51,7 @@ _rig_fzf_readline() {
     --delimiter=$'\t'
     --with-nth=1,2
     --tiebreak=begin,length
-    --preview="$bin info {1}"
+    --preview="CLICOLOR_FORCE=1 $bin info {1}"
     --preview-window=right:55%:wrap
   )
   [[ -n "${NO_COLOR:-}" ]] && fzf_opts+=(--color=bw)
@@ -79,7 +79,7 @@ _fzf_complete_rig() {
       words[-1]="${prefix%\*\*}"
     fi
   fi
-  _fzf_complete --multi --reverse --delimiter=$'\t' --with-nth=1,2 --preview='rig info {1}' -- "$@" < <(
+  _fzf_complete --multi --reverse --delimiter=$'\t' --with-nth=1,2 --preview='CLICOLOR_FORCE=1 rig info {1}' -- "$@" < <(
     RIG_COMPLETE_SHELL=fzf command "${COMP_WORDS[0]:-rig}" __complete "${words[@]}" 2>/dev/null
   )
 }

@@ -38,6 +38,8 @@ func newStyler(w io.Writer) styler {
 	if os.Getenv("NO_COLOR") == "" && strings.ToLower(os.Getenv("TERM")) != "dumb" {
 		if f, ok := w.(*os.File); ok && term.IsTerminal(f.Fd()) {
 			isColor = true
+		} else if os.Getenv("CLICOLOR_FORCE") == "1" {
+			isColor = true
 		}
 	}
 	th := theme.New(config.ThemeTerminal, config.IconAuto, true)
@@ -132,7 +134,8 @@ func FormatHelp(w io.Writer) string {
 	b.WriteString("\n" + s.render(s.sec, "Source Filters:") + "\n")
 	srcFlags := [][2]string{
 		{"--source <source>", "Filter by backend, status, or repo (aur, flatpak, extra...)"},
-		{"--pacman / --apt", "Use native OS package manager (also --dnf / --zypper / --apk)"},
+		{"--installer, --native", "Use this distro's native OS package manager (pacman/apt/dnf/zypper/apk)"},
+		{"--pacman / --apt", "Pin specific native OS backend (also --dnf / --zypper / --apk)"},
 		{"--aur / --flatpak", "Restrict selection or browse to AUR or Flatpak"},
 		{"--snap", "Restrict selection or browse to Snap packages"},
 	}
@@ -182,6 +185,8 @@ func FormatHelp(w io.Writer) string {
 	b.WriteString("\n" + s.render(s.sec, "Examples:") + "\n")
 	examples := [][2]string{
 		{appmeta.Name, "Open interactive TUI"},
+		{appmeta.Name + " --installer", "Open TUI filtered to the host distro's native package manager"},
+		{appmeta.Name + " --update", "Open TUI Updates tab ready for system update"},
 		{appmeta.Name + " --source aur --search yay", "Open TUI filtered to AUR searching yay"},
 		{appmeta.Name + ` search "[aur] / size: 100MB - 500MB"`, "Filter AUR packages between 100MB and 500MB"},
 		{appmeta.Name + ` search "@installed / size:>50MB"`, "List installed packages larger than 50MB"},

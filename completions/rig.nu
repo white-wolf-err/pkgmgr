@@ -37,7 +37,7 @@ export def "rig-fzf" [
     return []
   }
   $raw.stdout
-  | fzf --multi --height=70% --layout=reverse --border --delimiter="\t" --with-nth=1,2 --tiebreak=begin,length --preview="rig info {1}" --preview-window="right:55%:wrap"
+  | fzf --multi --height=70% --layout=reverse --border --delimiter="\t" --with-nth=1,2 --tiebreak=begin,length --preview="CLICOLOR_FORCE=1 rig info {1}" --preview-window="right:55%:wrap"
   | lines
   | where { |line| ($line | str trim | str length) > 0 }
   | each { |line| ($line | split row "\t" | first) }

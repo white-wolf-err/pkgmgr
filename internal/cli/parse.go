@@ -46,6 +46,7 @@ type Options struct {
 	Dnf       bool
 	Zypper    bool
 	Apk       bool
+	Installer bool
 	UpdateTab bool
 
 	Interactive       bool
@@ -270,6 +271,8 @@ func applyLongFlag(opts *Options, name, val string, hasEq bool) error {
 		opts.Zypper = b
 	case "apk":
 		opts.Apk = b
+	case "installer", "native":
+		opts.Installer = b
 	case "update":
 		opts.UpdateTab = b
 	case "interactive":

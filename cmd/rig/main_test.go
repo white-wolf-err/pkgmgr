@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/cli"
 	"github.com/white-wolf-err/rig/internal/config"
 	"github.com/white-wolf-err/rig/internal/history"
 )
@@ -176,6 +177,9 @@ func TestResolveSourceFlagsAndArchChecks(t *testing.T) {
 	cfgOff.General.AURHelper = config.AUROff
 	if _, _, err := resolveSourceFlags(omarchyNoHelper, cfgOff, "/tmp/cfg.toml", "", true, false, false, false, false, false, false, false); err == nil || !strings.Contains(err.Error(), "disabled in config") {
 		t.Fatalf("expected --aur error when aur_helper=off, got err=%v", err)
+	}
+	if opts, err := cli.ParseArgs([]string{"--installer"}); err != nil || !opts.Installer {
+		t.Fatalf("expected --installer parsed cleanly, got %+v err=%v", opts, err)
 	}
 }
 

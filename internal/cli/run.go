@@ -35,6 +35,40 @@ type Env struct {
 	Hooks       RunnerHooks
 }
 
+// ResolvePrimaryNativeSource returns the detected primary native OS backend ID (or "" if none).
+func ResolvePrimaryNativeSource(caps backend.SystemCapabilities) string {
+	switch {
+	case caps.HasPacman:
+		return "pacman"
+	case caps.HasApt:
+		return "apt"
+	case caps.HasDnf:
+		return "dnf"
+	case caps.HasZypper:
+		return "zypper"
+	case caps.HasApk:
+		return "apk"
+	default:
+		return ""
+	}
+}
+
+// ResolveOptionsSource validates mutually exclusive source flags (including --installer/--native)
+// and returns the normalized source filter plus any non-fatal advisory note.
+func ResolveOptionsSource(
+	caps backend.SystemCapabilities,
+	cfg config.Config,
+	cfgPath string,
+	opts Options,
+	repos []backend.RepoInfo,
+) (source string, statusNote string, err error) {
+	return resolveSourceFlagsAll(
+		caps, cfg, cfgPath, opts.Source,
+		opts.Aur, opts.Flatpak, opts.Snap, opts.Pacman, opts.Apt, opts.Dnf, opts.Zypper, opts.Apk, opts.Installer,
+		repos,
+	)
+}
+
 // ResolveSourceFlags validates mutually exclusive source flags and returns the
 // normalized source identifier plus any non-fatal advisory note.
 // When repos is non-empty, unknown --source values that are not backends,
@@ -47,6 +81,21 @@ func ResolveSourceFlags(
 	aurFlag, flatpakFlag, snapFlag, pacmanFlag, aptFlag, dnfFlag, zypperFlag, apkFlag bool,
 	repos []backend.RepoInfo,
 ) (source string, statusNote string, err error) {
+	return resolveSourceFlagsAll(
+		caps, cfg, cfgPath, sourceFlag,
+		aurFlag, flatpakFlag, snapFlag, pacmanFlag, aptFlag, dnfFlag, zypperFlag, apkFlag, false,
+		repos,
+	)
+}
+
+func resolveSourceFlagsAll(
+	caps backend.SystemCapabilities,
+	cfg config.Config,
+	cfgPath string,
+	sourceFlag string,
+	aurFlag, flatpakFlag, snapFlag, pacmanFlag, aptFlag, dnfFlag, zypperFlag, apkFlag, installerFlag bool,
+	repos []backend.RepoInfo,
+) (source string, statusNote string, err error) {
 	selected := 0
 	pick := func(name string) {
 		selected++
@@ -54,6 +103,13 @@ func ResolveSourceFlags(
 	}
 	if strings.TrimSpace(sourceFlag) != "" {
 		pick(strings.ToLower(strings.TrimSpace(sourceFlag)))
+	}
+	if installerFlag {
+		native := ResolvePrimaryNativeSource(caps)
+		if native == "" {
+			return "", "", fmt.Errorf("--installer requested, but no supported native OS package manager was found on %s", caps.OS.PrettyName)
+		}
+		pick(native)
 	}
 	if aurFlag {
 		pick("aur")
@@ -206,15 +262,13 @@ func Run(ctx context.Context, opts Options, env Env) error {
 		return runComplete(ctx, opts, env)
 	}
 
+	fastSingleInfo := opts.Command == CmdInfo && len(opts.Args) == 1 && !opts.Fzf && !opts.Sync && !opts.Interactive
+
 	var repos []backend.RepoInfo
-	if env.RepoManager != nil {
+	if env.RepoManager != nil && !fastSingleInfo {
 		repos, _ = env.RepoManager.ListRepos(ctx)
 	}
-	sourceFilter, note, err := ResolveSourceFlags(
-		env.Caps, env.Config, env.ConfigPath, opts.Source,
-		opts.Aur, opts.Flatpak, opts.Snap, opts.Pacman, opts.Apt, opts.Dnf, opts.Zypper, opts.Apk,
-		repos,
-	)
+	sourceFilter, note, err := ResolveOptionsSource(env.Caps, env.Config, env.ConfigPath, opts, repos)
 	if err != nil {
 		return err
 	}
@@ -936,6 +990,15 @@ func runSearch(ctx context.Context, opts Options, env Env, sourceFilter string, 
 }
 
 func runInfo(ctx context.Context, opts Options, env Env, sourceFilter string, repos []backend.RepoInfo, st styler) error {
+	if opts.OnlyInstalled && sourceFilter == "" {
+		sourceFilter = "installed"
+	}
+	if len(opts.Args) == 1 && !opts.Fzf && !opts.Sync && !opts.Interactive {
+		if tryFastInfo(ctx, opts.Args[0], env, sourceFilter, st) {
+			return nil
+		}
+	}
+
 	avail, _, loadedRepos, fromCache, err := loadCatalog(ctx, env, sourceFilter, repos, opts.Sync, true)
 	if err != nil {
 		return err
@@ -992,6 +1055,101 @@ func runInfo(ctx context.Context, opts Options, env Env, sourceFilter string, re
 			chosen = full
 		}
 		printPackageInfo(env.Out, st, chosen, alts)
+	}
+	return nil
+}
+
+func tryFastInfo(ctx context.Context, raw string, env Env, sourceFilter string, st styler) bool {
+	if env.Provider == nil {
+		return false
+	}
+	pt := parseTarget(raw)
+	if strings.TrimSpace(pt.Name) == "" {
+		return false
+	}
+
+	targetBackend := pt.BackendHint
+	if targetBackend == "" && isBackendID(sourceFilter) {
+		targetBackend = sourceFilter
+	}
+	primaryID := primaryBackendID(env.Provider)
+
+	// Fast path 1: direct backend Inspect when backend or repo is known (avoids loading 140k GOB).
+	if targetBackend != "" {
+		prov := env.Provider
+		if mp, ok := env.Provider.(*backend.MultiProvider); ok {
+			prov = mp.ProviderForBackend(ctx, targetBackend)
+		}
+		if prov != nil && (prov.ID() == targetBackend || targetBackend != "") {
+			pkg, err := prov.Inspect(ctx, backend.PkgKey{
+				Backend: targetBackend,
+				Repo:    pt.RepoHint,
+				Scope:   pt.ScopeHint,
+				Name:    pt.Name,
+			})
+			if err == nil && pkg.Key.Name != "" && (pkg.DetailLoaded || pkg.Version != "") {
+				printPackageInfo(env.Out, st, pkg, nil)
+				return true
+			}
+		}
+	}
+
+	// Fast path 2: read cached catalog metadata without spawning ListInstalled subprocesses.
+	if env.CacheStore != nil {
+		if snap, ok, _ := env.CacheStore.Load(); ok && (len(snap.Available) > 0 || len(snap.Installed) > 0) {
+			if sourceFilter == "installed" && len(snap.Installed) > 0 {
+				if chosenInst, altsInst, iErr := resolveInstallCandidates(ctx, raw, snap.Installed, "", primaryID, snap.Repos, env.Config, false, env.In, env.Out, st); iErr == nil {
+					if full, err := env.Provider.Inspect(ctx, chosenInst.Key); err == nil && full.Key.Name != "" {
+						chosenInst = full
+					}
+					printPackageInfo(env.Out, st, chosenInst, altsInst)
+					return true
+				}
+			}
+			pool := snap.Available
+			chosen, alts, rErr := resolveInstallCandidates(ctx, raw, pool, sourceFilter, primaryID, snap.Repos, env.Config, false, env.In, env.Out, st)
+			if rErr == nil {
+				if full, iErr := env.Provider.Inspect(ctx, chosen.Key); iErr == nil && full.Key.Name != "" {
+					chosen = full
+				}
+				printPackageInfo(env.Out, st, chosen, alts)
+				return true
+			}
+			// Also check cached installed packages (useful for `remove` or foreign AUR packages).
+			if len(snap.Installed) > 0 {
+				if chosenInst, altsInst, iErr := resolveInstallCandidates(ctx, raw, snap.Installed, sourceFilter, primaryID, snap.Repos, env.Config, false, env.In, env.Out, st); iErr == nil {
+					if full, err := env.Provider.Inspect(ctx, chosenInst.Key); err == nil && full.Key.Name != "" {
+						chosenInst = full
+					}
+					printPackageInfo(env.Out, st, chosenInst, altsInst)
+					return true
+				}
+			}
+		}
+	}
+
+	// Fast path 3: fallback to direct native primary backend Inspect when no cache exists yet.
+	if sourceFilter == "" && primaryID != "" && pt.BackendHint == "" {
+		if prov := providerByID(ctx, env.Provider, primaryID); prov != nil {
+			if pkg, err := prov.Inspect(ctx, backend.PkgKey{Backend: primaryID, Repo: pt.RepoHint, Name: pt.Name}); err == nil && pkg.Key.Name != "" && (pkg.DetailLoaded || pkg.Version != "") {
+				printPackageInfo(env.Out, st, pkg, nil)
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func providerByID(ctx context.Context, p backend.PackageProvider, id string) backend.PackageProvider {
+	if p == nil || id == "" {
+		return nil
+	}
+	if mp, ok := p.(*backend.MultiProvider); ok {
+		return mp.ProviderForBackend(ctx, id)
+	}
+	if p.ID() == id {
+		return p
 	}
 	return nil
 }

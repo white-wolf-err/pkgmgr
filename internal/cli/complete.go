@@ -39,6 +39,8 @@ var completionSubcommands = []completionItem{
 }
 
 var completionLongFlags = []completionItem{
+	{Value: "--installer", Desc: "Use host distro's native OS package manager"},
+	{Value: "--native", Desc: "Alias for --installer (native OS package manager)"},
 	{Value: "--aur", Desc: "Restrict selection or browse to AUR"},
 	{Value: "--flatpak", Desc: "Restrict selection or browse to Flatpak"},
 	{Value: "--pacman", Desc: "Use native pacman backend"},
@@ -165,9 +167,14 @@ type completeState struct {
 }
 
 func parseCompleteState(args []string) completeState {
+	return parseCompleteStateWithCaps(args, backend.SystemCapabilities{})
+}
+
+func parseCompleteStateWithCaps(args []string, caps backend.SystemCapabilities) completeState {
+	shellEnv := strings.ToLower(strings.TrimSpace(os.Getenv("RIG_COMPLETE_SHELL")))
 	st := completeState{
 		usedTargets: make(map[string]bool),
-		fzfMode:     strings.EqualFold(strings.TrimSpace(os.Getenv("RIG_COMPLETE_SHELL")), "fzf"),
+		fzfMode:     shellEnv == "fzf" || shellEnv == "fzf-tab",
 	}
 	var prior []string
 	if len(args) > 0 {
@@ -217,6 +224,10 @@ func parseCompleteState(args []string) completeState {
 			switch body {
 			case "aur", "flatpak", "snap", "pacman", "apt", "dnf", "zypper", "apk":
 				rawSource = body
+			case "installer", "native":
+				if native := ResolvePrimaryNativeSource(caps); native != "" {
+					rawSource = native
+				}
 			}
 			continue
 		}
@@ -251,7 +262,7 @@ func parseCompleteState(args []string) completeState {
 }
 
 func runComplete(ctx context.Context, opts Options, env Env) error {
-	st := parseCompleteState(opts.Args)
+	st := parseCompleteStateWithCaps(opts.Args, env.Caps)
 
 	// 1. Flag values (--source, --tab, --variant, or --flag=value).
 	if st.expectFlag != "" {
