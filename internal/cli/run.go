@@ -289,7 +289,11 @@ func loadCatalog(
 			return nil, nil, loadedRepos, false, err
 		}
 		if needInstalled {
-			inst, err = p.ListInstalled(ctx)
+			if strings.EqualFold(sourceFilter, "aur") && mp.PrimaryProvider() != nil {
+				inst, err = mp.PrimaryProvider().ListInstalled(ctx)
+			} else {
+				inst, err = p.ListInstalled(ctx)
+			}
 			if err != nil {
 				return nil, nil, loadedRepos, false, err
 			}
@@ -310,8 +314,8 @@ func loadCatalog(
 				liveInst, lErr := env.Provider.ListInstalled(ctx)
 				if lErr == nil {
 					inst = liveInst
-					reconcileInstalledState(avail, inst)
 				}
+				reconcileInstalledState(avail, inst)
 			}
 			avail = applyPreferredPriority(avail, loadedRepos, env.Config.Priorities.PreferredRepo)
 			return avail, inst, loadedRepos, true, nil
@@ -325,6 +329,7 @@ func loadCatalog(
 		}
 		avail = a
 		inst = i
+		reconcileInstalledState(avail, inst)
 		if len(r) > 0 {
 			loadedRepos = r
 		}
@@ -370,23 +375,47 @@ func loadCatalog(
 func reconcileInstalledState(avail []backend.Package, inst []backend.Package) {
 	byKey := make(map[string]backend.Package, len(inst))
 	byBackendName := make(map[string]backend.Package, len(inst))
+	foreignByName := make(map[string]backend.Package)
 	for _, p := range inst {
 		byKey[p.Key.String()] = p
 		byBackendName[p.Key.Backend+"|"+p.Key.Name] = p
+		if p.Foreign || p.Key.Backend == "aur" {
+			foreignByName[p.Key.Name] = p
+		}
+	}
+	apply := func(dst *backend.Package, ip backend.Package) {
+		dst.Installed = true
+		if ip.InstalledVersion != "" {
+			dst.InstalledVersion = ip.InstalledVersion
+		} else {
+			dst.InstalledVersion = ip.Version
+		}
+		if ip.Reason != backend.ReasonUnknown {
+			dst.Reason = ip.Reason
+		}
+		dst.Protected = dst.Protected || ip.Protected
+		dst.Orphan = dst.Orphan || ip.Orphan
+		if dst.InstalledSize <= 0 && ip.InstalledSize > 0 {
+			dst.InstalledSize = ip.InstalledSize
+		}
+		if dst.DownloadSize <= 0 && ip.DownloadSize > 0 {
+			dst.DownloadSize = ip.DownloadSize
+		}
 	}
 	for i := range avail {
 		if ip, ok := byKey[avail[i].Key.String()]; ok {
-			avail[i].Installed = true
-			avail[i].InstalledVersion = ip.Version
-			avail[i].Reason = ip.Reason
-			avail[i].Protected = avail[i].Protected || ip.Protected
+			apply(&avail[i], ip)
 			continue
 		}
 		if ip, ok := byBackendName[avail[i].Key.Backend+"|"+avail[i].Key.Name]; ok && avail[i].Key.Repo != "" && ip.Key.Repo != "" {
 			if avail[i].Key.Repo == ip.Key.Repo {
-				avail[i].Installed = true
-				avail[i].InstalledVersion = ip.Version
-				avail[i].Reason = ip.Reason
+				apply(&avail[i], ip)
+				continue
+			}
+		}
+		if avail[i].Key.Backend == "aur" {
+			if ip, ok := foreignByName[avail[i].Key.Name]; ok {
+				apply(&avail[i], ip)
 			}
 		}
 	}

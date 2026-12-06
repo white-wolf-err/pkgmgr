@@ -533,3 +533,107 @@ func TestCompletionScriptsMatchFilesAndHelpFilters(t *testing.T) {
 		}
 	}
 }
+
+func TestReconcileInstalledStateCopiesInstalledSize(t *testing.T) {
+	const aurSize int64 = 450 << 20
+	avail := []backend.Package{
+		{
+			Key:           backend.PkgKey{Backend: "aur", Repo: "aur", Scope: "system", Name: "antigravity-manager-bin"},
+			Version:       "1.0.0-1",
+			InstalledSize: 0,
+		},
+		{
+			Key:           backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "firefox"},
+			Version:       "161.0-1",
+			InstalledSize: 0,
+		},
+		{
+			Key:           backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "firefox"},
+			Version:       "158.0-1",
+			InstalledSize: 0,
+		},
+	}
+	inst := []backend.Package{
+		{
+			// Simulated live pacman -Qm / expac -Q entry when aurNames is not loaded yet.
+			Key:           backend.PkgKey{Backend: "pacman", Repo: "foreign", Scope: "system", Name: "antigravity-manager-bin"},
+			Version:       "1.0.0-1",
+			Installed:     true,
+			Foreign:       true,
+			Reason:        backend.ReasonExplicit,
+			InstalledSize: aurSize,
+		},
+		{
+			Key:           backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "firefox"},
+			Version:       "161.0-1",
+			Installed:     true,
+			Reason:        backend.ReasonExplicit,
+			InstalledSize: 254 << 20,
+		},
+	}
+
+	reconcileInstalledState(avail, inst)
+
+	if !avail[0].Installed || avail[0].InstalledSize != aurSize {
+		t.Fatalf("expected AUR pkg to reconcile Installed=true and InstalledSize=%d, got %+v", aurSize, avail[0])
+	}
+	if !avail[1].Installed || avail[1].InstalledSize != 254<<20 {
+		t.Fatalf("expected omarchy/firefox to reconcile InstalledSize, got %+v", avail[1])
+	}
+	if avail[2].Installed || avail[2].InstalledSize != 0 {
+		t.Fatalf("overlapping extra/firefox must NOT be marked installed or steal omarchy size, got %+v", avail[2])
+	}
+
+	// Verify loadCatalog propagates InstalledSize from SyncAllFast & CacheStore.Load paths.
+	ctx := context.Background()
+	pac := &fakeProvider{
+		id:        "pacman",
+		name:      "Pacman",
+		avail:     []backend.Package{avail[1], avail[2]},
+		installed: inst,
+	}
+	aur := &fakeProvider{
+		id:    "aur",
+		name:  "AUR",
+		avail: []backend.Package{avail[0]},
+	}
+	cacheStore, err := cache.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := Env{
+		Provider:   backend.NewMultiProvider(pac, aur),
+		Caps:       backend.SystemCapabilities{OS: backend.OSRelease{ID: "omarchy", IDLike: []string{"arch"}}, HasPacman: true, HasYay: true},
+		Config:     config.Default(),
+		CacheStore: cacheStore,
+	}
+
+	// SyncAllFast path (cache miss)
+	gotAvail, _, _, fromCache, err := loadCatalog(ctx, env, "", nil, false, true)
+	if err != nil || fromCache {
+		t.Fatalf("loadCatalog SyncAllFast failed: fromCache=%v err=%v", fromCache, err)
+	}
+	foundAUR := false
+	for _, p := range gotAvail {
+		if p.Key.Name == "antigravity-manager-bin" {
+			foundAUR = true
+			if p.InstalledSize != aurSize || !p.Installed {
+				t.Fatalf("SyncAllFast path missing reconciled AUR InstalledSize: %+v", p)
+			}
+		}
+	}
+	if !foundAUR {
+		t.Fatalf("expected antigravity-manager-bin in catalog")
+	}
+
+	// CacheStore.Load path (cache hit)
+	gotCached, _, _, fromCache2, err := loadCatalog(ctx, env, "", nil, false, true)
+	if err != nil || !fromCache2 {
+		t.Fatalf("loadCatalog cache hit failed: fromCache=%v err=%v", fromCache2, err)
+	}
+	for _, p := range gotCached {
+		if p.Key.Name == "antigravity-manager-bin" && p.InstalledSize != aurSize {
+			t.Fatalf("CacheStore.Load path missing reconciled AUR InstalledSize: %+v", p)
+		}
+	}
+}
