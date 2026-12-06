@@ -95,4 +95,12 @@ License         : GPL-3.0-or-later
 	if err != nil || len(reposAfter) != 2 || reposAfter[0].ID != "updates" || reposAfter[1].ID != "fedora" {
 		t.Fatalf("expected updates then fedora after DNF5 override apply, got: %+v err=%v", reposAfter, err)
 	}
+	reSpecs, err := p5.BuildReinstall([]string{"bash", "jq"}, false)
+	if err != nil || len(reSpecs) != 1 || !strings.Contains(reSpecs[0].CommandLine(), "dnf5 reinstall -y bash jq") {
+		t.Fatalf("unexpected DNF BuildReinstall: %+v err=%v", reSpecs, err)
+	}
+	rpmParsed := parseRpmInstalled("gpg-pubkey\t6d45bfc5-64ed\t0\t(none)\tgpg key\nbash\t5.3.0-1\t8000\tx86_64\tBourne Again shell\n", nil, nil, nil)
+	if len(rpmParsed) != 1 || rpmParsed[0].Key.Name != "bash" {
+		t.Fatalf("expected gpg-pubkey skipped in parseRpmInstalled, got %+v", rpmParsed)
+	}
 }

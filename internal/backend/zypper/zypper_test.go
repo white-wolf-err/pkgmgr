@@ -60,4 +60,8 @@ func TestZypperXMLParsersAndBuildTx(t *testing.T) {
 	if !p.Available(context.Background()) {
 		t.Fatalf("expected Available=true")
 	}
+	reSpecs, err := p.BuildReinstall([]string{"bash", "jq"}, false)
+	if err != nil || len(reSpecs) != 1 || !strings.Contains(reSpecs[0].CommandLine(), "zypper --non-interactive install --force -y bash jq") {
+		t.Fatalf("unexpected Zypper BuildReinstall: %+v err=%v", reSpecs, err)
+	}
 }

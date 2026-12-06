@@ -93,4 +93,11 @@ Package files:
 	if !strings.Contains(specs[0].CommandLine(), "purge --auto-remove -y nano") {
 		t.Fatalf("expected purge --auto-remove for -Rns, got %s", specs[0].CommandLine())
 	}
+	reSpecs, err := p.BuildReinstall([]string{"nano", "jq"}, false)
+	if err != nil || len(reSpecs) != 1 || !strings.Contains(reSpecs[0].CommandLine(), "apt-get install --reinstall -y nano jq") {
+		t.Fatalf("unexpected APT BuildReinstall: %+v err=%v", reSpecs, err)
+	}
+	if _, err := p.BuildReinstall(nil, false); err == nil {
+		t.Fatalf("expected error on empty APT reinstall list")
+	}
 }

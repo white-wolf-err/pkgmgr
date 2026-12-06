@@ -77,6 +77,9 @@ func parseRpmInstalled(raw string, userSet, orphanSet map[string]struct{}, prot 
 			continue
 		}
 		name := strings.TrimSpace(parts[0])
+		if name == "" || name == "gpg-pubkey" {
+			continue
+		}
 		ver := strings.TrimSpace(parts[1])
 		var sz int64
 		var arch, summary string

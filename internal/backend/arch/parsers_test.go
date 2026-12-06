@@ -1,6 +1,7 @@
 package arch
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/white-wolf-err/pkgmgr/internal/backend"
@@ -155,5 +156,24 @@ Backup Files    : /etc/pacman.conf [modified]
 	}
 	if got := dryRunRemoveFlag("-Rn"); got != "-R" {
 		t.Fatalf("expected dryRunRemoveFlag(\"-Rn\") == \"-R\", got %q", got)
+	}
+}
+
+func TestBuildReinstallAndCleanupCache(t *testing.T) {
+	p := NewProvider(Options{Caps: backend.SystemCapabilities{HasPacman: true, HasPaccache: true}})
+	specs, err := p.BuildReinstall([]string{"bash", "pacman"}, false)
+	if err != nil || len(specs) != 1 || specs[0].Name != "pacman" {
+		t.Fatalf("unexpected BuildReinstall result: %+v err=%v", specs, err)
+	}
+	cmd := specs[0].CommandLine()
+	if !strings.Contains(cmd, "pacman -S --noconfirm --noprogressbar bash pacman") || strings.Contains(cmd, "--needed") {
+		t.Fatalf("expected pacman -S without --needed, got %s", cmd)
+	}
+	if _, err := p.BuildReinstall(nil, false); err == nil {
+		t.Fatalf("expected error on empty reinstall package list")
+	}
+	cacheSpecs, err := p.BuildCleanupCache(false)
+	if err != nil || len(cacheSpecs) != 1 || cacheSpecs[0].Name != "paccache" {
+		t.Fatalf("unexpected BuildCleanupCache result: %+v err=%v", cacheSpecs, err)
 	}
 }

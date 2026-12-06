@@ -116,15 +116,20 @@ func RenderSettings(th theme.Theme, cfg config.Config, cursor int, width int) st
 	return th.ModalBox.Width(maxW).Render(b.String())
 }
 
-// RenderCleanup renders orphan removal and cache cleaning choices.
-func RenderCleanup(th theme.Theme, orphanCount int, cursor int, width int) string {
+// RenderCleanup renders orphan removal, cache cleaning, and native reinstallation choices.
+func RenderCleanup(th theme.Theme, orphanCount int, nativeCount int, cursor int, width int) string {
 	maxW := min(max(46, width-6), 72)
 	var b strings.Builder
 	b.WriteString(th.Title.Render("System Cleanup") + "\n\n")
 
+	reinstallLabel := "Reinstall All Native Packages"
+	if nativeCount > 0 {
+		reinstallLabel = fmt.Sprintf("Reinstall All Native Packages (%d pkgs)", nativeCount)
+	}
 	options := []string{
 		fmt.Sprintf("Remove Unused Orphans (%d found)", orphanCount),
 		"Clean Package Cache",
+		reinstallLabel,
 	}
 	for i, opt := range options {
 		if i == cursor {

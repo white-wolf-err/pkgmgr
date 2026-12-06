@@ -87,13 +87,17 @@ func (m *MultiProvider) Available(ctx context.Context) bool {
 
 // CheckLock forwards database lockfile checks to primary and active providers.
 func (m *MultiProvider) CheckLock(ctx context.Context) LockInfo {
-	if checker, ok := m.primary.(interface{ CheckLock(context.Context) LockInfo }); ok {
+	if checker, ok := m.primary.(interface {
+		CheckLock(context.Context) LockInfo
+	}); ok {
 		if info := checker.CheckLock(ctx); info.Locked {
 			return info
 		}
 	}
 	for _, ex := range m.activeExtras(ctx) {
-		if checker, ok := ex.(interface{ CheckLock(context.Context) LockInfo }); ok {
+		if checker, ok := ex.(interface {
+			CheckLock(context.Context) LockInfo
+		}); ok {
 			if info := checker.CheckLock(ctx); info.Locked {
 				return info
 			}
@@ -543,6 +547,98 @@ func (m *MultiProvider) BuildSystemUpgrade(interactive bool) ([]CommandSpec, err
 		}
 	}
 	return cmds, nil
+}
+
+// PrimaryID returns the primary native OS backend identifier (e.g. "pacman", "apt").
+func (m *MultiProvider) PrimaryID() string {
+	if m.primary == nil {
+		return ""
+	}
+	return m.primary.ID()
+}
+
+// PrimaryProvider returns the primary native OS PackageProvider (may be nil).
+func (m *MultiProvider) PrimaryProvider() PackageProvider {
+	return m.primary
+}
+
+// ProviderForBackend returns an available primary or extra provider by backend ID.
+func (m *MultiProvider) ProviderForBackend(ctx context.Context, id string) PackageProvider {
+	if m.primary != nil && m.primary.ID() == id && m.primary.Available(ctx) {
+		return m.primary
+	}
+	return m.providerByID(id)
+}
+
+// BuildSystemUpgradeFor builds an upgrade for one backend ID (or all backends when empty).
+func (m *MultiProvider) BuildSystemUpgradeFor(ctx context.Context, backendID string, interactive bool) ([]CommandSpec, error) {
+	if backendID == "" {
+		return m.BuildSystemUpgrade(interactive)
+	}
+	p := m.ProviderForBackend(ctx, backendID)
+	if p == nil || !p.Available(ctx) {
+		return nil, fmt.Errorf("backend %q is not available on this system", backendID)
+	}
+	return p.BuildSystemUpgrade(interactive)
+}
+
+// BuildReinstall delegates native package reinstallation to the primary backend.
+func (m *MultiProvider) BuildReinstall(pkgs []string, interactive bool) ([]CommandSpec, error) {
+	if m.primary == nil {
+		return nil, fmt.Errorf("no primary backend configured")
+	}
+	rp, ok := m.primary.(ReinstallProvider)
+	if !ok {
+		return nil, fmt.Errorf("reinstall is not supported on %s", m.primary.DisplayName())
+	}
+	return rp.BuildReinstall(pkgs, interactive)
+}
+
+// BuildReinstallAll builds reinstall commands for all non-foreign native packages.
+// When installed is empty, it queries the primary backend directly.
+func (m *MultiProvider) BuildReinstallAll(ctx context.Context, installed []Package, interactive bool) ([]CommandSpec, []string, error) {
+	if m.primary == nil {
+		return nil, nil, fmt.Errorf("no primary backend configured")
+	}
+	rp, ok := m.primary.(ReinstallProvider)
+	if !ok {
+		return nil, nil, fmt.Errorf("reinstall is not supported on %s", m.primary.DisplayName())
+	}
+	if len(installed) == 0 {
+		var err error
+		installed, err = m.primary.ListInstalled(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	names := NativeInstalledNames(m.primary.ID(), installed)
+	if len(names) == 0 && m.primary.ID() != "apk" {
+		return nil, nil, fmt.Errorf("no native installed packages found to reinstall")
+	}
+	specs, err := rp.BuildReinstall(names, interactive)
+	return specs, names, err
+}
+
+// NativeInstalledNames returns sorted deduplicated names of non-foreign installed packages
+// belonging to primaryID (or all non-foreign packages if primaryID is empty).
+func NativeInstalledNames(primaryID string, pkgs []Package) []string {
+	seen := make(map[string]struct{}, len(pkgs))
+	out := make([]string, 0, len(pkgs))
+	for _, p := range pkgs {
+		if p.Foreign || p.Key.Name == "" {
+			continue
+		}
+		if primaryID != "" && p.Key.Backend != primaryID {
+			continue
+		}
+		if _, dup := seen[p.Key.Name]; dup {
+			continue
+		}
+		seen[p.Key.Name] = struct{}{}
+		out = append(out, p.Key.Name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (m *MultiProvider) BuildCleanupOrphans(pkgs []string, interactive bool) ([]CommandSpec, error) {

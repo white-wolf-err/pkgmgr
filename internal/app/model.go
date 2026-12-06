@@ -67,11 +67,11 @@ type Model struct {
 	pendingG  bool
 
 	// Catalog & search state
-	available      []backend.Package
-	installed      []backend.Package
-	updates        []backend.UpdateItem
-	availIdx       *search.Index
-	instIdx        *search.Index
+	available       []backend.Package
+	installed       []backend.Package
+	updates         []backend.UpdateItem
+	availIdx        *search.Index
+	instIdx         *search.Index
 	availMatches    []search.Match
 	instMatches     []search.Match
 	byPkgName       map[string][]backend.Package
@@ -80,8 +80,8 @@ type Model struct {
 	detailScroll    int
 	searchNavigated bool
 	syncing         bool
-	syncSpinner    spinner.Model
-	statusMsg      string
+	syncSpinner     spinner.Model
+	statusMsg       string
 
 	// Install tab
 	installInput   textinput.Model
@@ -94,13 +94,13 @@ type Model struct {
 	installCancel  context.CancelFunc
 
 	// Remove tab
-	removeInput   textinput.Model
-	removeSearch  bool
-	removeFilter  int
-	removeCursor  int
-	removeOffset  int
-	removeGen     uint64
-	removeCancel  context.CancelFunc
+	removeInput  textinput.Model
+	removeSearch bool
+	removeFilter int
+	removeCursor int
+	removeOffset int
+	removeGen    uint64
+	removeCancel context.CancelFunc
 
 	// Updates tab
 	updatesCursor int
@@ -465,6 +465,7 @@ func (m *Model) rebuildInstallChips(repos []backend.RepoInfo) {
 		{Label: "Updates", OnlyUpd: true},
 		{Label: "Not Installed", NotIn: true},
 	}
+	var repoChips []views.InstallFilterChip
 	seenRepo := make(map[string]bool)
 	for _, r := range repos {
 		repoID := chipRepoID(r)
@@ -472,24 +473,39 @@ func (m *Model) rebuildInstallChips(repos []backend.RepoInfo) {
 			continue
 		}
 		seenRepo[repoID] = true
-		chips = append(chips, views.InstallFilterChip{
+		repoChips = append(repoChips, views.InstallFilterChip{
 			Label: repoID,
 			Repo:  repoID,
 		})
 	}
 	if m.hasAURChip() && !seenRepo["aur"] {
 		seenRepo["aur"] = true
-		chips = append(chips, views.InstallFilterChip{
+		repoChips = append(repoChips, views.InstallFilterChip{
 			Label: "aur",
 			Repo:  "aur",
 		})
 	}
 	for _, extraRepo := range m.extraSourceChips(seenRepo) {
-		chips = append(chips, views.InstallFilterChip{
+		repoChips = append(repoChips, views.InstallFilterChip{
 			Label: extraRepo,
 			Repo:  extraRepo,
 		})
 	}
+	if pref := strings.TrimSpace(m.cfg.Priorities.PreferredRepo); pref != "" && pref != "auto" {
+		for i, c := range repoChips {
+			if c.Repo == pref || c.Label == pref {
+				if i > 0 {
+					reordered := make([]views.InstallFilterChip, 0, len(repoChips))
+					reordered = append(reordered, c)
+					reordered = append(reordered, repoChips[:i]...)
+					reordered = append(reordered, repoChips[i+1:]...)
+					repoChips = reordered
+				}
+				break
+			}
+		}
+	}
+	chips = append(chips, repoChips...)
 	// If launched with a backend filter spanning multiple repos (e.g. --pacman/--apt/--flatpak),
 	// ensure a dedicated chip exists for that backend when needed.
 	if src := strings.ToLower(strings.TrimSpace(m.opts.InitialSource)); src != "" {
@@ -585,35 +601,42 @@ func (m *Model) hasAURChip() bool {
 	return false
 }
 
+func (m *Model) preferZeroPrio() bool {
+	pref := strings.TrimSpace(m.cfg.Priorities.PreferredRepo)
+	return pref != "" && pref != "auto"
+}
+
 func (m *Model) syncInstallOpts() search.FilterOptions {
 	if m.installChipIdx < 0 || m.installChipIdx >= len(m.installChips) {
-		return search.FilterOptions{}
+		return search.FilterOptions{PrioritizeZeroPrio: m.preferZeroPrio()}
 	}
 	c := m.installChips[m.installChipIdx]
 	return search.FilterOptions{
-		Repo:           c.Repo,
-		Backend:        c.Backend,
-		OnlyInstalled:  c.OnlyIn,
-		OnlyNotInst:    c.NotIn,
-		OnlyUpgradable: c.OnlyUpd,
+		Repo:               c.Repo,
+		Backend:            c.Backend,
+		OnlyInstalled:      c.OnlyIn,
+		OnlyNotInst:        c.NotIn,
+		OnlyUpgradable:     c.OnlyUpd,
+		PrioritizeZeroPrio: m.preferZeroPrio(),
 	}
 }
 
 func (m *Model) syncRemoveOpts() search.FilterOptions {
+	pref := m.preferZeroPrio()
 	switch views.RemoveFilterKind(m.removeFilter) {
 	case views.RemoveFilterAll:
-		return search.FilterOptions{}
+		return search.FilterOptions{PrioritizeZeroPrio: pref}
 	case views.RemoveFilterExplicit:
-		return search.FilterOptions{OnlyExplicit: true}
+		return search.FilterOptions{OnlyExplicit: true, PrioritizeZeroPrio: pref}
 	case views.RemoveFilterDeps:
-		return search.FilterOptions{OnlyDeps: true}
+		return search.FilterOptions{OnlyDeps: true, PrioritizeZeroPrio: pref}
 	case views.RemoveFilterForeign:
-		return search.FilterOptions{OnlyForeign: true}
+		return search.FilterOptions{OnlyForeign: true, PrioritizeZeroPrio: pref}
 	case views.RemoveFilterOrphans:
 		// Orphan matching handled via synthetic filter in runRemoveSearch.
-		return search.FilterOptions{}
+		return search.FilterOptions{PrioritizeZeroPrio: pref}
 	default:
-		return search.FilterOptions{}
+		return search.FilterOptions{PrioritizeZeroPrio: pref}
 	}
 }
 
@@ -767,6 +790,16 @@ func countOrphans(pkgs []backend.Package) int {
 		}
 	}
 	return n
+}
+
+func nativeInstalledPackages(pkgs []backend.Package, provider backend.PackageProvider) []string {
+	primaryID := ""
+	if p, ok := provider.(interface{ PrimaryID() string }); ok {
+		primaryID = p.PrimaryID()
+	} else if provider != nil && provider.ID() != "multi" {
+		primaryID = provider.ID()
+	}
+	return backend.NativeInstalledNames(primaryID, pkgs)
 }
 
 func stringsJoinTargets(actions []backend.TxAction, sysUpgrade bool) []string {

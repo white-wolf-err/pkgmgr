@@ -281,6 +281,26 @@ func (p *Provider) BuildCleanupCache(_ bool) ([]backend.CommandSpec, error) {
 	}}, nil
 }
 
+// BuildReinstall produces an Alpine APK reinstallation command (`apk fix --reinstall`).
+func (p *Provider) BuildReinstall(pkgs []string, interactive bool) ([]backend.CommandSpec, error) {
+	args := []string{"fix", "--reinstall"}
+	if !interactive {
+		args = append(args, "--no-interactive")
+	}
+	desc := "Reinstall all APK packages"
+	if len(pkgs) > 0 {
+		args = append(args, pkgs...)
+		desc = fmt.Sprintf("Reinstall %d APK package(s)", len(pkgs))
+	}
+	return []backend.CommandSpec{{
+		Name:        "apk",
+		Args:        args,
+		NeedsRoot:   os.Geteuid() != 0,
+		Description: desc,
+		AllowCancel: true,
+	}}, nil
+}
+
 func (p *Provider) ProtectedPackages(context.Context) (map[string]string, error) {
 	return map[string]string{
 		"alpine-baselayout": "Core Alpine base system",

@@ -347,6 +347,25 @@ func (p *Provider) BuildCleanupCache(_ bool) ([]backend.CommandSpec, error) {
 	}}, nil
 }
 
+// BuildReinstall produces a DNF reinstallation command for native RPM packages.
+func (p *Provider) BuildReinstall(pkgs []string, interactive bool) ([]backend.CommandSpec, error) {
+	if len(pkgs) == 0 {
+		return nil, fmt.Errorf("no native packages specified to reinstall")
+	}
+	args := []string{"reinstall"}
+	if !interactive {
+		args = append(args, "-y")
+	}
+	args = append(args, pkgs...)
+	return []backend.CommandSpec{{
+		Name:        p.dnfBin(),
+		Args:        args,
+		NeedsRoot:   os.Geteuid() != 0,
+		Description: fmt.Sprintf("Reinstall %d DNF package(s)", len(pkgs)),
+		AllowCancel: true,
+	}}, nil
+}
+
 func (p *Provider) ProtectedPackages(ctx context.Context) (map[string]string, error) {
 	out := map[string]string{
 		"dnf":     "DNF package manager",

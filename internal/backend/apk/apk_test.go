@@ -71,4 +71,12 @@ etc/securetty
 	if err := p.ApplyReorder(context.Background(), diff); err != nil {
 		t.Fatalf("ApplyReorder failed: %v", err)
 	}
+	reAll, err := p.BuildReinstall(nil, false)
+	if err != nil || len(reAll) != 1 || !strings.Contains(reAll[0].CommandLine(), "apk fix --reinstall --no-interactive") {
+		t.Fatalf("unexpected APK BuildReinstall all: %+v err=%v", reAll, err)
+	}
+	reOne, err := p.BuildReinstall([]string{"busybox"}, true)
+	if err != nil || len(reOne) != 1 || !strings.Contains(reOne[0].CommandLine(), "apk fix --reinstall busybox") {
+		t.Fatalf("unexpected APK BuildReinstall interactive: %+v err=%v", reOne, err)
+	}
 }

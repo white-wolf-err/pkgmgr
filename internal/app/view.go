@@ -229,7 +229,7 @@ func (m Model) renderActiveModal(w, h int) string {
 	case ModalSettings:
 		box = modals.RenderSettings(m.theme, m.cfg, m.settingsCur, w)
 	case ModalCleanup:
-		box = modals.RenderCleanup(m.theme, countOrphans(m.installed), m.cleanupCur, w)
+		box = modals.RenderCleanup(m.theme, countOrphans(m.installed), len(nativeInstalledPackages(m.installed, m.provider)), m.cleanupCur, w)
 	case ModalBackups:
 		box = modals.RenderBackups(m.theme, m.backups, m.backupCursor, w)
 	case ModalRepoDiff:

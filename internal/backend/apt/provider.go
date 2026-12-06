@@ -349,6 +349,28 @@ func (p *Provider) BuildCleanupCache(_ bool) ([]backend.CommandSpec, error) {
 	}}, nil
 }
 
+// BuildReinstall produces an apt-get install --reinstall command for native APT packages.
+func (p *Provider) BuildReinstall(pkgs []string, interactive bool) ([]backend.CommandSpec, error) {
+	if len(pkgs) == 0 {
+		return nil, fmt.Errorf("no native packages specified to reinstall")
+	}
+	args := []string{"install", "--reinstall"}
+	var env []string
+	if !interactive {
+		args = append(args, "-y")
+		env = []string{"DEBIAN_FRONTEND=noninteractive"}
+	}
+	args = append(args, pkgs...)
+	return []backend.CommandSpec{{
+		Name:        "apt-get",
+		Args:        args,
+		NeedsRoot:   os.Geteuid() != 0,
+		Env:         env,
+		Description: fmt.Sprintf("Reinstall %d APT package(s)", len(pkgs)),
+		AllowCancel: true,
+	}}, nil
+}
+
 func (p *Provider) ProtectedPackages(ctx context.Context) (map[string]string, error) {
 	out := map[string]string{
 		"apt":  "APT package manager",

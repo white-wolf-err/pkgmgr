@@ -99,6 +99,9 @@ func (p *Provider) ListInstalled(ctx context.Context) ([]backend.Package, error)
 				continue
 			}
 			name := strings.TrimSpace(parts[0])
+			if name == "" || name == "gpg-pubkey" {
+				continue
+			}
 			ver := strings.TrimSpace(parts[1])
 			var sz int64
 			var arch, summary string
@@ -346,6 +349,29 @@ func (p *Provider) BuildCleanupCache(_ bool) ([]backend.CommandSpec, error) {
 		Args:        []string{"--non-interactive", "clean"},
 		NeedsRoot:   os.Geteuid() != 0,
 		Description: "Clean Zypper package cache",
+		AllowCancel: true,
+	}}, nil
+}
+
+// BuildReinstall produces a forced Zypper reinstallation command for native packages.
+func (p *Provider) BuildReinstall(pkgs []string, interactive bool) ([]backend.CommandSpec, error) {
+	if len(pkgs) == 0 {
+		return nil, fmt.Errorf("no native packages specified to reinstall")
+	}
+	var args []string
+	if !interactive {
+		args = append(args, "--non-interactive")
+	}
+	args = append(args, "install", "--force")
+	if !interactive {
+		args = append(args, "-y")
+	}
+	args = append(args, pkgs...)
+	return []backend.CommandSpec{{
+		Name:        "zypper",
+		Args:        args,
+		NeedsRoot:   os.Geteuid() != 0,
+		Description: fmt.Sprintf("Reinstall %d Zypper package(s)", len(pkgs)),
 		AllowCancel: true,
 	}}, nil
 }

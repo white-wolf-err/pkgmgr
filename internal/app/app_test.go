@@ -31,8 +31,8 @@ type fakeBackend struct {
 	backups   []backend.BackupEntry
 }
 
-func (f *fakeBackend) ID() string                    { return "pacman" }
-func (f *fakeBackend) DisplayName() string           { return "Pacman" }
+func (f *fakeBackend) ID() string                     { return "pacman" }
+func (f *fakeBackend) DisplayName() string            { return "Pacman" }
 func (f *fakeBackend) Available(context.Context) bool { return true }
 
 func (f *fakeBackend) ListAvailable(context.Context) ([]backend.Package, error) {
@@ -98,6 +98,10 @@ func (f *fakeBackend) BuildCleanupOrphans(pkgs []string, _ bool) ([]backend.Comm
 
 func (f *fakeBackend) BuildCleanupCache(bool) ([]backend.CommandSpec, error) {
 	return []backend.CommandSpec{{Name: "paccache", Args: []string{"-rk2"}}}, nil
+}
+
+func (f *fakeBackend) BuildReinstall(pkgs []string, _ bool) ([]backend.CommandSpec, error) {
+	return []backend.CommandSpec{{Name: "pacman", Args: append([]string{"-S", "--noconfirm"}, pkgs...)}}, nil
 }
 
 func (f *fakeBackend) ProtectedPackages(context.Context) (map[string]string, error) {
@@ -614,9 +618,9 @@ func TestLongPackageNamesTiledDescriptionHiddenAndRichDetails(t *testing.T) {
 	m := newTestModel(t, true)
 	pkgs := []backend.Package{
 		{
-			Key:         backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "aarch64-linux-gnu-binutils"},
-			Version:     "2.47-1",
-			Description: "A set of programs to assemble and manipulate binary and object files for the ARM64 target",
+			Key:          backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "aarch64-linux-gnu-binutils"},
+			Version:      "2.47-1",
+			Description:  "A set of programs to assemble and manipulate binary and object files for the ARM64 target",
 			DownloadSize: 2800 * 1024,
 			RepoPriority: 3,
 		},
@@ -793,4 +797,97 @@ func TestLongPackageNamesTiledDescriptionHiddenAndRichDetails(t *testing.T) {
 	if mSync2.installChips[mSync2.installChipIdx].Label != "aur" || len(mSync2.availMatches) != 1 || mSync2.available[mSync2.availMatches[0].Index].Key.Name != "yay-bin" {
 		t.Fatalf("expected active chip to remain 'aur' and show yay-bin after flathub insertion, got chip=%+v matches=%+v", mSync2.installChips[mSync2.installChipIdx], mSync2.availMatches)
 	}
+}
+
+func TestLivePreferredRepoResortAcrossPackagesAndChips(t *testing.T) {
+	fb := &fakeBackend{
+		available: []backend.Package{
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "0ad"}, Version: "0.28.0-3", RepoPriority: 1},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "core", Scope: "system", Name: "acl"}, Version: "2.3.2-1", RepoPriority: 2},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "1password"}, Version: "8.12.48-1", RepoPriority: 3},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "aether"}, Version: "4.33.0-1", RepoPriority: 3},
+		},
+		installed: []backend.Package{
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "0ad"}, Installed: true, RepoPriority: 1},
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "1password"}, Installed: true, RepoPriority: 3},
+		},
+		repos: []backend.RepoInfo{
+			{ID: "extra", Backend: "pacman", Source: "/etc/pacman.conf", Priority: 1},
+			{ID: "core", Backend: "pacman", Source: "/etc/pacman.conf", Priority: 2},
+			{ID: "omarchy", Backend: "pacman", Source: "/etc/pacman.conf", Priority: 3},
+		},
+	}
+	cacheStore, err := cache.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("cache store: %v", err)
+	}
+	histStore, err := history.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("history store: %v", err)
+	}
+	m := NewModel(Options{
+		Provider:    fb,
+		RepoManager: fb,
+		Caps:        backend.SystemCapabilities{OS: backend.OSRelease{ID: "omarchy"}, HasPacman: true},
+		Config:      config.Default(),
+		ConfigPath:  filepath.Join(t.TempDir(), "config.toml"),
+		CacheStore:  cacheStore,
+		History:     histStore,
+		InitialTab:  components.TabInstall,
+		DryRun:      true,
+	})
+	ns, _ := m.Update(primarySyncedMsg{
+		repos:     fb.repos,
+		available: fb.available,
+		installed: fb.installed,
+	})
+	m1 := ns.(Model)
+	// In auto mode, extra/0ad sorts first alphabetically before omarchy/1password.
+	if m1.available[m1.availMatches[0].Index].Key.Name != "0ad" {
+		t.Fatalf("expected extra/0ad first in auto mode, got %s", m1.available[m1.availMatches[0].Index].Key.String())
+	}
+
+	// Open Settings -> row 6 (Preferred Repo) -> cycle to omarchy -> closes Esc.
+	// Sorting and filter chips must update immediately in-place.
+	ns, _ = m1.Update(tea.KeyPressMsg{Text: "s", Code: 's'})
+	m2 := ns.(Model)
+	m2.settingsCur = 6
+	ns, _ = m2.Update(tea.KeyPressMsg{Text: "h", Code: 'h'}) // auto -> omarchy (wraps from 0 to last)
+	m3 := ns.(Model)
+	if m3.cfg.Priorities.PreferredRepo != "omarchy" {
+		t.Fatalf("expected PreferredRepo=omarchy, got %q", m3.cfg.Priorities.PreferredRepo)
+	}
+	if len(m3.availMatches) == 0 || m3.available[m3.availMatches[0].Index].Key.Repo != "omarchy" {
+		t.Fatalf("expected omarchy package immediately sorted first after changing setting, got %+v", m3.available[m3.availMatches[0].Index].Key)
+	}
+	if m3.installChips[4].Label != "omarchy" {
+		t.Fatalf("expected 'omarchy' moved to first repo chip, got chips=%+v", m3.installChips)
+	}
+	// Reset back to auto -> extra/0ad returns to top.
+	ns, _ = m3.Update(tea.KeyPressMsg{Text: "l", Code: 'l'}) // omarchy -> auto
+	m4 := ns.(Model)
+	if m4.cfg.Priorities.PreferredRepo != "auto" || m4.available[m4.availMatches[0].Index].Key.Name != "0ad" {
+		t.Fatalf("expected reset to auto to restore extra/0ad first, got pref=%q top=%s", m4.cfg.Priorities.PreferredRepo, m4.available[m4.availMatches[0].Index].Key.String())
+	}
+}
+
+func TestCleanupModalIncludesReinstallAll(t *testing.T) {
+	m := newTestModel(t, true)
+	tm := teatest.NewTestModel(t, m, teatest.WithInitialTermSize(120, 36))
+	waitOutputContains(t, tm, "1 Install")
+
+	// Switch to Remove tab (2 Remove), open System Cleanup with 'c'.
+	tm.Send(tea.KeyPressMsg{Code: tea.KeyTab})
+	waitOutputContains(t, tm, "ripgrep")
+	tm.Type("c")
+	waitOutputContainsAll(t, tm, "System Cleanup", "Reinstall All Native Packages")
+
+	// Move down twice to option 2 and press Enter (in DryRun mode).
+	tm.Type("jj")
+	tm.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitOutputContainsAll(t, tm, "[DRY-RUN]", "pacman -S")
+	tm.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
+
+	tm.Type("q")
+	tm.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 }

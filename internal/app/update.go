@@ -850,7 +850,27 @@ func (m Model) handleSettingsKey(key string) (tea.Model, tea.Cmd) {
 			m.applyPreferredRepoPriority()
 			m.availIdx = search.NewIndex(m.available)
 			m.instIdx = search.NewIndex(m.installed)
-			return m, tea.Batch(m.runInstallSearchCmd(), m.runRemoveSearchCmd())
+			m.rebuildInstallChips(m.repos)
+			if m.installCancel != nil {
+				m.installCancel()
+				m.installCancel = nil
+			}
+			if m.removeCancel != nil {
+				m.removeCancel()
+				m.removeCancel = nil
+			}
+			m.installGen++
+			m.removeGen++
+			if m.availIdx != nil {
+				m.availMatches = m.availIdx.Search(context.Background(), m.installInput.Value(), m.syncInstallOpts())
+			}
+			if m.instIdx != nil {
+				m.instMatches = m.filterRemoveMatches(context.Background(), m.removeInput.Value())
+			}
+			m.installCursor, m.installOffset = 0, 0
+			m.removeCursor, m.removeOffset = 0, 0
+			m.updateListLengthsAndClamp()
+			return m, m.inspectSelectedCmd()
 		}
 	}
 	return m, nil
@@ -939,15 +959,19 @@ func (m *Model) cycleSetting(row, delta int) (needResort bool, needResync bool) 
 }
 
 func (m Model) handleCleanupKey(key string) (tea.Model, tea.Cmd) {
+	const numCleanupOpts = 3
 	switch key {
 	case "esc", "q":
 		m.modal = ModalNone
-	case "j", "down", "k", "up":
-		m.cleanupCur = 1 - m.cleanupCur
+	case "j", "down":
+		m.cleanupCur = (m.cleanupCur + 1) % numCleanupOpts
+	case "k", "up":
+		m.cleanupCur = (m.cleanupCur + numCleanupOpts - 1) % numCleanupOpts
 	case "enter":
 		m.modal = ModalNone
 		interactive := m.isInteractiveDefault()
-		if m.cleanupCur == 0 {
+		switch m.cleanupCur {
+		case 0:
 			orphans := hasPendingOrphans(m.installed)
 			specs, err := m.provider.BuildCleanupOrphans(orphans, interactive)
 			if err != nil {
@@ -958,16 +982,33 @@ func (m Model) handleCleanupKey(key string) (tea.Model, tea.Cmd) {
 				return m.launchInteractive(specs, orphans)
 			}
 			return m.beginNonInteractiveOrSudo(specs, orphans, "tx")
+		case 1:
+			specs, err := m.provider.BuildCleanupCache(interactive)
+			if err != nil {
+				m.statusMsg = err.Error()
+				return m, nil
+			}
+			if interactive && !m.opts.DryRun {
+				return m.launchInteractive(specs, []string{"clean-cache"})
+			}
+			return m.beginNonInteractiveOrSudo(specs, []string{"clean-cache"}, "tx")
+		case 2:
+			rp, ok := m.provider.(backend.ReinstallProvider)
+			if !ok {
+				m.statusMsg = "Native package reinstallation is not supported on this backend."
+				return m, nil
+			}
+			native := nativeInstalledPackages(m.installed, m.provider)
+			specs, err := rp.BuildReinstall(native, interactive)
+			if err != nil {
+				m.statusMsg = err.Error()
+				return m, nil
+			}
+			if interactive && !m.opts.DryRun {
+				return m.launchInteractive(specs, []string{"reinstall-all"})
+			}
+			return m.beginNonInteractiveOrSudo(specs, []string{"reinstall-all"}, "tx")
 		}
-		specs, err := m.provider.BuildCleanupCache(interactive)
-		if err != nil {
-			m.statusMsg = err.Error()
-			return m, nil
-		}
-		if interactive && !m.opts.DryRun {
-			return m.launchInteractive(specs, []string{"clean-cache"})
-		}
-		return m.beginNonInteractiveOrSudo(specs, []string{"clean-cache"}, "tx")
 	}
 	return m, nil
 }
@@ -1429,7 +1470,9 @@ func (m Model) beginNonInteractiveOrSudo(specs []backend.CommandSpec, targets []
 		return m, nil
 	}
 
-	if archP, ok := m.provider.(interface{ CheckLock(context.Context) backend.LockInfo }); ok {
+	if archP, ok := m.provider.(interface {
+		CheckLock(context.Context) backend.LockInfo
+	}); ok {
 		if lock := archP.CheckLock(context.Background()); lock.Locked {
 			m.statusMsg = lock.Summary()
 			return m, nil
@@ -1495,7 +1538,9 @@ func (m Model) launchInteractive(specs []backend.CommandSpec, targets []string) 
 	if len(specs) == 0 {
 		return m, nil
 	}
-	if archP, ok := m.provider.(interface{ CheckLock(context.Context) backend.LockInfo }); ok {
+	if archP, ok := m.provider.(interface {
+		CheckLock(context.Context) backend.LockInfo
+	}); ok {
 		if lock := archP.CheckLock(context.Background()); lock.Locked {
 			m.statusMsg = lock.Summary()
 			return m, nil

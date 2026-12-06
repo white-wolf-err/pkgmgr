@@ -254,3 +254,9 @@ type RepoManager interface {
 	ListBackups(ctx context.Context) ([]BackupEntry, error)
 	RollbackBackup(ctx context.Context, backupID string) error
 }
+
+// ReinstallProvider is an optional capability for backends that support
+// reinstalling installed native packages.
+type ReinstallProvider interface {
+	BuildReinstall(pkgs []string, interactive bool) ([]CommandSpec, error)
+}

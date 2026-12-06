@@ -7,18 +7,19 @@ import (
 )
 
 type stubProvider struct {
-	id         string
-	name       string
-	available  bool
-	avail      []Package
-	installed  []Package
-	updates    []UpdateItem
-	inspectPkg Package
-	dryRes     DryRunResult
-	buildSpecs []CommandSpec
-	sysSpecs   []CommandSpec
-	hasPkgs    map[string]bool
-	helperPref string
+	id             string
+	name           string
+	available      bool
+	avail          []Package
+	installed      []Package
+	updates        []UpdateItem
+	inspectPkg     Package
+	dryRes         DryRunResult
+	buildSpecs     []CommandSpec
+	sysSpecs       []CommandSpec
+	reinstallSpecs []CommandSpec
+	hasPkgs        map[string]bool
+	helperPref     string
 }
 
 func (s *stubProvider) ID() string          { return s.id }
@@ -52,6 +53,12 @@ func (s *stubProvider) BuildCleanupOrphans([]string, bool) ([]CommandSpec, error
 }
 func (s *stubProvider) BuildCleanupCache(bool) ([]CommandSpec, error) {
 	return nil, nil
+}
+func (s *stubProvider) BuildReinstall(pkgs []string, _ bool) ([]CommandSpec, error) {
+	if len(s.reinstallSpecs) > 0 {
+		return s.reinstallSpecs, nil
+	}
+	return []CommandSpec{{Name: s.id, Args: append([]string{"reinstall"}, pkgs...)}}, nil
 }
 func (s *stubProvider) ProtectedPackages(context.Context) (map[string]string, error) {
 	return map[string]string{"pacman": "HoldPkg"}, nil
@@ -219,4 +226,37 @@ func TestMultiProviderRoutesFlatpakRemoveAndSysUpgrade(t *testing.T) {
 		t.Fatalf("ListPrimaryCatalog failed: %v", err)
 	}
 	_ = availPrimary
+}
+
+func TestMultiProviderBuildReinstallAllSkipsForeignAndExtras(t *testing.T) {
+	ctx := context.Background()
+	pac := &stubProvider{
+		id:        "pacman",
+		name:      "Pacman",
+		available: true,
+		installed: []Package{
+			{Key: PkgKey{Backend: "pacman", Repo: "core", Name: "bash"}, Installed: true},
+			{Key: PkgKey{Backend: "pacman", Repo: "extra", Name: "jq"}, Installed: true},
+			{Key: PkgKey{Backend: "pacman", Repo: "foreign", Name: "yay-bin"}, Installed: true, Foreign: true},
+		},
+	}
+	fp := &stubProvider{
+		id:        "flatpak",
+		name:      "Flatpak",
+		available: true,
+		installed: []Package{
+			{Key: PkgKey{Backend: "flatpak", Repo: "flathub", Name: "org.mozilla.firefox"}, Installed: true},
+		},
+	}
+	mp := NewMultiProvider(pac, fp)
+	specs, names, err := mp.BuildReinstallAll(ctx, nil, false)
+	if err != nil {
+		t.Fatalf("BuildReinstallAll failed: %v", err)
+	}
+	if len(names) != 2 || names[0] != "bash" || names[1] != "jq" {
+		t.Fatalf("expected only non-foreign pacman packages [bash jq], got %v", names)
+	}
+	if len(specs) != 1 || specs[0].CommandLine() != "pacman reinstall bash jq" {
+		t.Fatalf("unexpected reinstall specs: %+v", specs)
+	}
 }

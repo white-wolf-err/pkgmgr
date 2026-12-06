@@ -103,3 +103,34 @@ func TestSearchBackendFilter(t *testing.T) {
 		t.Fatalf("expected only flatpak backend match, got %+v", matches)
 	}
 }
+
+func TestSearchPrioritizeZeroPrio(t *testing.T) {
+	pkgs := []backend.Package{
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Name: "0ad"}, RepoPriority: 2},
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "core", Name: "bash"}, RepoPriority: 1},
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Name: "1password"}, RepoPriority: 0},
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Name: "zeta"}, RepoPriority: 0},
+		{Key: backend.PkgKey{Backend: "aur", Repo: "aur", Name: "010editor"}, RepoPriority: 1000},
+	}
+	idx := NewIndex(pkgs)
+
+	// Without PrioritizeZeroPrio (e.g. "auto"), primary repos sort alphabetically.
+	autoAll := idx.Search(context.Background(), "", FilterOptions{})
+	if pkgs[autoAll[0].Index].Key.Name != "0ad" {
+		t.Fatalf("expected 0ad first in auto mode, got %s", pkgs[autoAll[0].Index].Key.String())
+	}
+
+	// With PrioritizeZeroPrio (explicit PreferredRepo), repoPrio==0 comes first,
+	// followed by other primary repos, followed by secondary repos (>= 900).
+	prefAll := idx.Search(context.Background(), "", FilterOptions{PrioritizeZeroPrio: true})
+	got := make([]string, len(prefAll))
+	for i, m := range prefAll {
+		got[i] = pkgs[m.Index].Key.Repo + "/" + pkgs[m.Index].Key.Name
+	}
+	want := []string{"omarchy/1password", "omarchy/zeta", "extra/0ad", "core/bash", "aur/010editor"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("order mismatch at %d: got %v want %v", i, got, want)
+		}
+	}
+}

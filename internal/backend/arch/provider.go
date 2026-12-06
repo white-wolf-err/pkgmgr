@@ -606,6 +606,25 @@ func (p *Provider) BuildCleanupCache(interactive bool) ([]backend.CommandSpec, e
 	}}, nil
 }
 
+// BuildReinstall produces a pacman -S command (without --needed) for native packages.
+func (p *Provider) BuildReinstall(pkgs []string, interactive bool) ([]backend.CommandSpec, error) {
+	if len(pkgs) == 0 {
+		return nil, fmt.Errorf("no native packages specified to reinstall")
+	}
+	args := p.confArgs("-S")
+	if !interactive {
+		args = append(args, "--noconfirm", "--noprogressbar")
+	}
+	args = append(args, pkgs...)
+	return []backend.CommandSpec{{
+		Name:        "pacman",
+		Args:        args,
+		NeedsRoot:   os.Geteuid() != 0,
+		Description: fmt.Sprintf("Reinstall %d native package(s)", len(pkgs)),
+		AllowCancel: true,
+	}}, nil
+}
+
 // ProtectedPackages gathers HoldPkg entries and the running kernel package name.
 func (p *Provider) ProtectedPackages(ctx context.Context) (map[string]string, error) {
 	out := make(map[string]string)

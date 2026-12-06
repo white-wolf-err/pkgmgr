@@ -18,14 +18,15 @@ import (
 
 // FilterOptions restricts search results by repository, backend, or installation state.
 type FilterOptions struct {
-	Repo           string
-	Backend        string
-	OnlyInstalled  bool
-	OnlyNotInst    bool
-	OnlyExplicit   bool
-	OnlyDeps       bool
-	OnlyForeign    bool
-	OnlyUpgradable bool
+	Repo               string
+	Backend            string
+	OnlyInstalled      bool
+	OnlyNotInst        bool
+	OnlyExplicit       bool
+	OnlyDeps           bool
+	OnlyForeign        bool
+	OnlyUpgradable     bool
+	PrioritizeZeroPrio bool
 }
 
 // Match represents one matched package index along with match score and highlight positions.
@@ -170,6 +171,13 @@ func (idx *Index) Search(ctx context.Context, query string, opts FilterOptions) 
 			return out[i].Score > out[j].Score
 		}
 		pi, pj := idx.items[out[i].Index], idx.items[out[j].Index]
+		if opts.PrioritizeZeroPrio && opts.Repo == "" && opts.Backend == "" {
+			prefI := pi.repoPrio == 0
+			prefJ := pj.repoPrio == 0
+			if prefI != prefJ {
+				return prefI
+			}
+		}
 		if pi.nameLower == pj.nameLower && pi.repoPrio != pj.repoPrio {
 			return pi.repoPrio < pj.repoPrio
 		}
@@ -199,10 +207,17 @@ func (idx *Index) filterOnly(ctx context.Context, opts FilterOptions) []Match {
 	}
 	sort.Slice(out, func(i, j int) bool {
 		pi, pj := idx.items[out[i].Index], idx.items[out[j].Index]
-		// When browsing all sources without an explicit repo filter, show primary OS
-		// repository packages before secondary catalogs (AUR/Flatpak/Snap, prio >= 900)
-		// so installed and core distro packages are immediately visible at the top.
+		// When browsing all sources without an explicit repo filter, show an
+		// explicitly preferred repository (repoPrio == 0) first, then primary OS
+		// repositories, then secondary catalogs (AUR/Flatpak/Snap, prio >= 900).
 		if opts.Repo == "" && opts.Backend == "" {
+			if opts.PrioritizeZeroPrio {
+				prefI := pi.repoPrio == 0
+				prefJ := pj.repoPrio == 0
+				if prefI != prefJ {
+					return prefI
+				}
+			}
 			secI := pi.repoPrio >= 900
 			secJ := pj.repoPrio >= 900
 			if secI != secJ {
