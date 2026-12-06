@@ -26,6 +26,7 @@ type FilterOptions struct {
 	OnlyDeps           bool
 	OnlyForeign        bool
 	OnlyUpgradable     bool
+	OnlyOrphan         bool
 	PrioritizeZeroPrio bool
 }
 
@@ -76,23 +77,29 @@ func (idx *Index) Len() int {
 }
 
 // Search matches query against the indexed packages in parallel across CPU shards.
-// Returned positions correspond to character offsets within Package.Key.Name.
+// Structured inline filters in query (e.g. "[aur] / size: 350MB - 550MB") are
+// parsed and combined via AND with opts. Returned positions correspond to character
+// offsets within Package.Key.Name.
 func (idx *Index) Search(ctx context.Context, query string, opts FilterOptions) []Match {
 	if idx == nil || len(idx.pkgs) == 0 {
 		return nil
 	}
 
-	query = strings.TrimSpace(query)
-	if query == "" {
-		return idx.filterOnly(ctx, opts)
+	pq := ParseQuery(query)
+	text := pq.Text
+	hasInline := pq.HasFilters()
+	hasSourceFilter := opts.Repo != "" || opts.Backend != "" || pq.HasSourceFilter()
+
+	if text == "" {
+		return idx.filterOnly(ctx, opts, pq, hasInline, hasSourceFilter)
 	}
 
-	caseSensitive := hasUpper(query)
+	caseSensitive := hasUpper(text)
 	if !caseSensitive {
-		query = strings.ToLower(query)
+		text = strings.ToLower(text)
 	}
-	pattern := []rune(query)
-	queryLower := strings.ToLower(query)
+	pattern := []rune(text)
+	queryLower := strings.ToLower(text)
 
 	workers := max(1, runtime.NumCPU())
 	if len(idx.pkgs) < 512 {
@@ -121,6 +128,9 @@ func (idx *Index) Search(ctx context.Context, query string, opts FilterOptions) 
 					return
 				}
 				if !matchesFilter(idx.pkgs[i], opts) {
+					continue
+				}
+				if hasInline && !pq.Matches(idx.pkgs[i]) {
 					continue
 				}
 
@@ -171,7 +181,7 @@ func (idx *Index) Search(ctx context.Context, query string, opts FilterOptions) 
 			return out[i].Score > out[j].Score
 		}
 		pi, pj := idx.items[out[i].Index], idx.items[out[j].Index]
-		if opts.PrioritizeZeroPrio && opts.Repo == "" && opts.Backend == "" {
+		if opts.PrioritizeZeroPrio && !hasSourceFilter {
 			prefI := pi.repoPrio == 0
 			prefJ := pj.repoPrio == 0
 			if prefI != prefJ {
@@ -195,22 +205,26 @@ func (idx *Index) Search(ctx context.Context, query string, opts FilterOptions) 
 	return out
 }
 
-func (idx *Index) filterOnly(ctx context.Context, opts FilterOptions) []Match {
+func (idx *Index) filterOnly(ctx context.Context, opts FilterOptions, pq ParsedQuery, hasInline, hasSourceFilter bool) []Match {
 	out := make([]Match, 0, len(idx.pkgs))
 	for i, pkg := range idx.pkgs {
 		if i&511 == 0 && ctx.Err() != nil {
 			return nil
 		}
-		if matchesFilter(pkg, opts) {
-			out = append(out, Match{Index: i})
+		if !matchesFilter(pkg, opts) {
+			continue
 		}
+		if hasInline && !pq.Matches(pkg) {
+			continue
+		}
+		out = append(out, Match{Index: i})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		pi, pj := idx.items[out[i].Index], idx.items[out[j].Index]
 		// When browsing all sources without an explicit repo filter, show an
 		// explicitly preferred repository (repoPrio == 0) first, then primary OS
 		// repositories, then secondary catalogs (AUR/Flatpak/Snap, prio >= 900).
-		if opts.Repo == "" && opts.Backend == "" {
+		if !hasSourceFilter {
 			if opts.PrioritizeZeroPrio {
 				prefI := pi.repoPrio == 0
 				prefJ := pj.repoPrio == 0
@@ -236,10 +250,10 @@ func (idx *Index) filterOnly(ctx context.Context, opts FilterOptions) []Match {
 }
 
 func matchesFilter(pkg backend.Package, opts FilterOptions) bool {
-	if opts.Repo != "" && pkg.Key.Repo != opts.Repo {
+	if opts.Repo != "" && !strings.EqualFold(pkg.Key.Repo, opts.Repo) && !strings.EqualFold(stripRepoScope(pkg.Key.Repo), opts.Repo) {
 		return false
 	}
-	if opts.Backend != "" && pkg.Key.Backend != opts.Backend {
+	if opts.Backend != "" && !strings.EqualFold(pkg.Key.Backend, opts.Backend) {
 		return false
 	}
 	if opts.OnlyInstalled && !pkg.Installed {
@@ -258,6 +272,9 @@ func matchesFilter(pkg backend.Package, opts FilterOptions) bool {
 		return false
 	}
 	if opts.OnlyUpgradable && !pkg.Upgradable {
+		return false
+	}
+	if opts.OnlyOrphan && !pkg.Orphan {
 		return false
 	}
 	return true
