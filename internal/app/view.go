@@ -244,12 +244,15 @@ func (m Model) renderActiveModal(w, h int) string {
 		if m.interactiveSess != nil {
 			vp := m.interactiveSess.Viewport(m.ptyScroll)
 			box = modals.RenderInteractivePTY(m.theme, modals.InteractiveModalState{
-				Viewport:     vp,
-				Running:      m.interactiveSess.IsRunning(),
-				Result:       m.ptyResult,
-				SpinnerView:  m.progress.Spinner.View(),
-				ScrollOffset: m.ptyScroll,
-				StepSummary:  m.ptySummary,
+				Viewport:            vp,
+				Running:             m.interactiveSess.IsRunning(),
+				Result:              m.ptyResult,
+				SpinnerView:         m.progress.Spinner.View(),
+				ScrollOffset:        m.ptyScroll,
+				StepSummary:         m.ptySummary,
+				DryRunDownloadBytes: m.confirm.DryRun.NetDownloadBytes,
+				DryRunDeltaBytes:    m.confirm.DryRun.NetInstalledDeltaBytes,
+				DryRunItems:         m.confirm.DryRun.Items,
 			}, w, h)
 		}
 	case ModalHistory:

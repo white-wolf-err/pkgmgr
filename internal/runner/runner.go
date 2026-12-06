@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
@@ -19,6 +20,18 @@ import (
 	"github.com/white-wolf-err/pkgmgr/internal/backend"
 	"github.com/white-wolf-err/pkgmgr/internal/history"
 )
+
+// TxStats captures structured counts and byte deltas observed across a transaction.
+type TxStats struct {
+	InstalledCount      int
+	UpgradedCount       int
+	RemovedCount        int
+	FailedCount         int
+	DownloadBytes       int64
+	HasDownloadBytes    bool
+	InstalledDeltaBytes int64
+	HasSizeDelta        bool
+}
 
 // TxResult captures the final outcome of a transaction execution.
 type TxResult struct {
@@ -28,9 +41,30 @@ type TxResult struct {
 	ExitCode         int
 	Elapsed          time.Duration
 	Lines            []string
+	ErrorLines       []string
 	AppliedPackages  []string
+	Stats            TxStats
 	ErrorSummary     string
 	CommandsExecuted []string
+}
+
+type forceStopCtxKey struct{}
+
+// WithForceStop attaches a channel to ctx that, when closed, immediately
+// escalates cancellation to SIGTERM/SIGKILL on the running child process group.
+func WithForceStop(ctx context.Context, ch <-chan struct{}) context.Context {
+	if ch == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, forceStopCtxKey{}, ch)
+}
+
+func forceStopFromCtx(ctx context.Context) <-chan struct{} {
+	if ctx == nil {
+		return nil
+	}
+	ch, _ := ctx.Value(forceStopCtxKey{}).(<-chan struct{})
+	return ch
 }
 
 func hasSudoBin() bool {
@@ -87,13 +121,24 @@ func ValidateSudoPassword(ctx context.Context, password string) error {
 	return nil
 }
 
+func isPasswordPromptLine(line string) bool {
+	lo := strings.ToLower(strings.TrimSpace(line))
+	if strings.Contains(lo, "[sudo] password") {
+		return true
+	}
+	return strings.Contains(lo, "doas (") && strings.Contains(lo, "password")
+}
+
 // IsAuthFailure reports whether captured runner output failed due to a sudo authentication failure.
 func IsAuthFailure(lines []string) bool {
 	for _, l := range lines {
 		lo := strings.ToLower(l)
 		if strings.Contains(lo, "incorrect password") ||
 			strings.Contains(lo, "a password is required") ||
-			strings.Contains(lo, "authentication failure") {
+			strings.Contains(lo, "authentication failure") ||
+			strings.Contains(lo, "timed out reading password") ||
+			strings.Contains(lo, "no password was provided") ||
+			isPasswordPromptLine(lo) {
 			return true
 		}
 	}
@@ -145,10 +190,15 @@ func BuildExecCmdWithAuth(ctx context.Context, spec backend.CommandSpec, nonInte
 		cmd = exec.CommandContext(ctx, elevBin, args...)
 	} else {
 		args := append([]string(nil), spec.Args...)
-		if nonInteractive && askpassPath != "" && spec.NeedsSudoAuth && os.Geteuid() != 0 {
+		if nonInteractive && spec.NeedsSudoAuth && os.Geteuid() != 0 {
 			base := filepath.Base(spec.Name)
 			if base == "yay" || base == "paru" {
-				args = append([]string{"--sudoflags", "-A"}, args...)
+				if askpassPath != "" {
+					args = append([]string{"--sudoflags", "-A"}, args...)
+				} else {
+					// Fail immediately instead of blocking 5 minutes on sudo passwd_timeout.
+					args = append([]string{"--sudoflags", "-n"}, args...)
+				}
 			}
 		}
 		cmd = exec.CommandContext(ctx, spec.Name, args...)
@@ -236,6 +286,7 @@ func RunNonInteractiveWithAuth(
 		runID = tracker.BeginOperation(operation, "non_interactive", fullCmd, targets, planned, cancel)
 	}
 
+	forceCh := forceStopFromCtx(ctx)
 	for i, spec := range specs {
 		res.CommandsExecuted = append(res.CommandsExecuted, spec.CommandLine())
 		if emit != nil {
@@ -248,36 +299,71 @@ func RunNonInteractiveWithAuth(
 			})
 		}
 
-		cmd := BuildExecCmdWithAuth(ctx, spec, true, askpassPath, sudoPass)
-		cmd.Cancel = func() error {
-			return interruptCmd(cmd)
-		}
-		cmd.WaitDelay = 3 * time.Second
+		stepCtx, stepCancel := context.WithCancel(ctx)
+		stepDone := make(chan struct{})
+		var authPromptDetected atomic.Bool
+		var cancelOnce sync.Once
 
 		var reader io.ReadCloser
 		var closeAfterStart io.Closer
+		var masterFile *os.File
 
 		master, slave, ptyErr := openPTY()
 		if ptyErr == nil {
-			attachPTY(cmd, slave)
+			masterFile = master
 			reader = master
 			closeAfterStart = slave
 		} else {
 			pr, pw := io.Pipe()
-			cmd.Stdout = pw
-			cmd.Stderr = pw
 			reader = pr
 			closeAfterStart = pw
 		}
 
+		cmd := BuildExecCmdWithAuth(stepCtx, spec, true, askpassPath, sudoPass)
+		if ptyErr == nil {
+			attachPTY(cmd, slave)
+		} else {
+			pw := closeAfterStart.(*io.PipeWriter)
+			cmd.Stdout = pw
+			cmd.Stderr = pw
+		}
+		cmd.Cancel = func() error {
+			cancelOnce.Do(func() {
+				if masterFile != nil {
+					sendPTYByte(masterFile, 0x03)
+				}
+				_ = interruptCmdGroup(masterFile, cmd)
+				termDelay := 400 * time.Millisecond
+				if authPromptDetected.Load() {
+					termDelay = 80 * time.Millisecond
+				}
+				go escalateStop(masterFile, cmd, stepDone, forceCh, termDelay, 350*time.Millisecond, nil)
+			})
+			return nil
+		}
+		cmd.WaitDelay = 1500 * time.Millisecond
+
 		if err := cmd.Start(); err != nil {
+			close(stepDone)
+			stepCancel()
 			_ = closeAfterStart.Close()
 			_ = reader.Close()
 			res.ExitCode = -1
-			res.ErrorSummary = err.Error()
+			res.UserAborted = errors.Is(ctx.Err(), context.Canceled)
+			status := "failed"
+			sig := ""
+			if res.UserAborted {
+				res.ExitCode = 130
+				res.ErrorSummary = "Transaction interrupted by user (SIGINT)"
+				status = "interrupted"
+				sig = "SIGINT"
+			} else {
+				res.ErrorSummary = err.Error()
+			}
 			res.Elapsed = time.Since(start)
+			FinalizeTxStats(&res, targets)
 			if tracker != nil && runID != "" {
-				tracker.FinishOperation(runID, "failed", false, res.ExitCode, res.ErrorSummary, "", res.AppliedPackages)
+				tracker.FinishOperation(runID, status, false, res.ExitCode, res.ErrorSummary, sig, res.AppliedPackages)
 			} else {
 				RecordHistory(store, "non_interactive", spec.CommandLine(), targets, res)
 			}
@@ -285,10 +371,9 @@ func RunNonInteractiveWithAuth(
 		}
 		_ = closeAfterStart.Close()
 
-		var wg sync.WaitGroup
-		wg.Add(1)
+		readDone := make(chan struct{})
 		go func() {
-			defer wg.Done()
+			defer close(readDone)
 			scanOutput(reader, func(line string) {
 				res.Lines = append(res.Lines, line)
 				ev := ParsePacmanLine(line)
@@ -305,25 +390,53 @@ func RunNonInteractiveWithAuth(
 				if emit != nil && ev.Line != "" {
 					emit(ev)
 				}
+				if sudoPass == "" && isPasswordPromptLine(line) {
+					if authPromptDetected.CompareAndSwap(false, true) {
+						if emit != nil {
+							emit(ProgressEvent{
+								Kind: EventError,
+								Line: "Sudo/doas password prompt detected — interrupting to prompt for credentials",
+							})
+						}
+						stepCancel()
+					}
+				}
 			})
 		}()
 
 		waitErr := cmd.Wait()
-		// Close PTY master after child exits so Linux EIO/EOF unblocks scanner cleanly.
-		wg.Wait()
-		_ = reader.Close()
+		close(stepDone)
+		stepCancel()
+
+		// Allow buffered PTY bytes to flush, then close reader to unblock if a grandchild held slave.
+		if masterFile != nil {
+			select {
+			case <-readDone:
+				_ = reader.Close()
+			case <-time.After(200 * time.Millisecond):
+				_ = reader.Close()
+				<-readDone
+			}
+		} else {
+			_ = reader.Close()
+			<-readDone
+		}
 
 		if waitErr != nil {
+			authPrompted := authPromptDetected.Load()
 			exitCode, signaledInt := extractExitStatus(waitErr)
 			res.ExitCode = exitCode
-			res.UserAborted = signaledInt || errors.Is(ctx.Err(), context.Canceled)
-			res.RetryInteractive = !res.UserAborted && SuggestInteractiveRetry(res.Lines)
-			if res.UserAborted {
+			res.UserAborted = !authPrompted && (signaledInt || errors.Is(ctx.Err(), context.Canceled))
+			res.RetryInteractive = !res.UserAborted && !authPrompted && !IsAuthFailure(res.Lines) && SuggestInteractiveRetry(res.Lines)
+			if authPrompted {
+				res.ErrorSummary = "Administrator authentication required (sudo password needed)"
+			} else if res.UserAborted {
 				res.ErrorSummary = "Transaction interrupted by user (SIGINT)"
 			} else {
 				res.ErrorSummary = extractLastError(res.Lines, waitErr.Error())
 			}
 			res.Elapsed = time.Since(start)
+			FinalizeTxStats(&res, targets)
 			status := "failed"
 			sig := ""
 			if res.UserAborted {
@@ -341,6 +454,7 @@ func RunNonInteractiveWithAuth(
 
 	res.Success = true
 	res.Elapsed = time.Since(start)
+	FinalizeTxStats(&res, targets)
 	if len(specs) > 0 {
 		if tracker != nil && runID != "" {
 			tracker.FinishOperation(runID, "success", true, 0, "", "", res.AppliedPackages)
@@ -349,6 +463,58 @@ func RunNonInteractiveWithAuth(
 		}
 	}
 	return res
+}
+
+func escalateStop(
+	master *os.File,
+	cmd *exec.Cmd,
+	stepDone <-chan struct{},
+	forceCh <-chan struct{},
+	termDelay time.Duration,
+	killDelay time.Duration,
+	onEscalate func(),
+) {
+	if cmd == nil {
+		return
+	}
+	if termDelay > 0 {
+		timer := time.NewTimer(termDelay)
+		select {
+		case <-stepDone:
+			timer.Stop()
+			return
+		case <-forceCh:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+
+	select {
+	case <-stepDone:
+		return
+	default:
+	}
+	if onEscalate != nil {
+		onEscalate()
+	}
+	_ = terminateCmdGroup(master, cmd)
+
+	if killDelay > 0 {
+		timer := time.NewTimer(killDelay)
+		select {
+		case <-stepDone:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+
+	select {
+	case <-stepDone:
+		return
+	default:
+	}
+	_ = killCmdGroup(master, cmd)
 }
 
 func scanOutput(r io.Reader, fn func(string)) {
@@ -373,15 +539,24 @@ func scanLinesOrCR(data []byte, atEOF bool) (advance int, token []byte, err erro
 			return i + 1, data[:i], nil
 		}
 	}
-	if atEOF {
-		return len(data), data, nil
+	if !atEOF {
+		trimmed := strings.TrimRight(ansi.Strip(string(data)), " \t")
+		if strings.HasSuffix(trimmed, ":") && isPasswordPromptLine(trimmed) {
+			return len(data), data, nil
+		}
+		return 0, nil, nil
 	}
-	return 0, nil, nil
+	return len(data), data, nil
 }
 
 func extractLastError(lines []string, fallback string) string {
 	for i := len(lines) - 1; i >= 0; i-- {
-		if strings.HasPrefix(strings.ToLower(lines[i]), "error:") {
+		lower := strings.ToLower(lines[i])
+		if isDiagnosticErrorLine(lower) ||
+			strings.Contains(lower, "timed out reading password") ||
+			strings.Contains(lower, "permission denied") ||
+			strings.Contains(lower, "failed to ") ||
+			strings.Contains(lower, "could not ") {
 			return lines[i]
 		}
 	}

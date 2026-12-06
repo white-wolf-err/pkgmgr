@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"charm.land/bubbles/v2/spinner"
@@ -116,14 +117,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.InterruptMsg:
 		if m.modal == ModalInteractivePTY && m.interactiveSess != nil && m.interactiveSess.IsRunning() {
 			m.ptyScroll = 0
-			m.interactiveSess.SendKey(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+			m.interactiveSess.Interrupt()
 			return m, nil
 		}
-		if m.modal == ModalProgress && m.progress.Running && !m.txAborting && m.txCancel != nil {
-			m.txAborting = true
-			m.progress.Phase = "Interrupting transaction (SIGINT)..."
-			m.txCancel()
-			return m, nil
+		if m.modal == ModalProgress && m.progress.Running {
+			return m.interruptProgressTx()
 		}
 		if m.tracker != nil {
 			m.tracker.EndSession("interrupted", "SIGINT", "process received SIGINT")
@@ -270,8 +268,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case txFinishedMsg:
 		m.progress.Running = false
 		m.txCancel = nil
+		m.txForceStop = nil
 		m.activeTxRunID = ""
 		m.txAborting = false
+		m.txForceStopping = false
+		m.progress.Aborting = false
+		m.progress.ForceStopping = false
 		res := msg.res
 		m.progress.Result = &res
 		if res.Success {
@@ -287,8 +289,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				runner.NotifyDesktop(m.caps, appmeta.Name, "Transaction completed successfully.")
 				return m, m.startSyncCmd()
 			}
-		} else if runner.IsAuthFailure(res.Lines) {
+		} else if !res.UserAborted && runner.IsAuthFailure(res.Lines) {
+			wasEmptyPass := m.sudoPass == ""
 			m.sudoPass = ""
+			if wasEmptyPass && len(m.pendingSpecs) > 0 {
+				if m.pendingAction == "" {
+					m.pendingAction = "tx"
+				}
+				m.modal = ModalSudoPrompt
+				m.sudoErr = "Sudo password required to execute transaction."
+				m.sudoInput.SetValue("")
+				return m, m.sudoInput.Focus()
+			}
 		}
 		return m, nil
 
@@ -421,11 +433,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.modal = ModalNone
 			return m, nil
 		}
-		if m.modal == ModalProgress && m.progress.Running && !m.txAborting && m.txCancel != nil {
-			m.txAborting = true
-			m.progress.Phase = "Interrupting transaction (SIGINT)..."
-			m.txCancel()
-			return m, nil
+		if m.modal == ModalProgress && m.progress.Running {
+			return m.interruptProgressTx()
 		}
 		if m.tracker != nil {
 			m.tracker.EndSession("interrupted", "SIGINT", "user pressed Ctrl+C")
@@ -741,8 +750,13 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.C
 			return m, nil
 		}
 		if key == "r" && m.progress.Result != nil && !m.progress.Result.Success && m.progress.Result.RetryInteractive {
+			specs, err := m.buildInteractiveRetrySpecs()
+			if err != nil {
+				m.statusMsg = "Interactive retry failed: " + err.Error()
+				return m, nil
+			}
 			m.modal = ModalNone
-			return m.launchInteractive(m.pendingSpecs, m.pendingTarget)
+			return m.launchInteractive(specs, m.pendingTarget)
 		}
 		if key == "enter" || key == "esc" || key == "q" {
 			m.modal = ModalNone
@@ -808,6 +822,20 @@ func (m Model) handleConfirmKey(msg tea.KeyPressMsg, key string) (tea.Model, tea
 		}
 		m.modal = ModalNone
 		targets := stringsJoinTargets(m.confirm.Actions, m.confirm.SysUpgrade)
+		if len(m.confirm.Actions) == 0 && m.confirm.SysUpgrade {
+			m.pendingRetry = txRetryOrigin{
+				kind:           txSourceSystemUpgrade,
+				sysUpgrade:     true,
+				explicitPrefix: m.cfg.Priorities.ExplicitRepoPrefix,
+			}
+		} else {
+			m.pendingRetry = txRetryOrigin{
+				kind:           txSourceConfirm,
+				actions:        append([]backend.TxAction(nil), m.confirm.Actions...),
+				sysUpgrade:     m.confirm.SysUpgrade,
+				explicitPrefix: m.cfg.Priorities.ExplicitRepoPrefix,
+			}
+		}
 		if m.confirm.Interactive && !m.opts.DryRun {
 			return m.launchInteractive(m.confirm.Commands, targets)
 		}
@@ -970,6 +998,7 @@ func (m Model) handleCleanupKey(key string) (tea.Model, tea.Cmd) {
 	case "enter":
 		m.modal = ModalNone
 		interactive := m.isInteractiveDefault()
+		m.confirm.DryRun = backend.DryRunResult{}
 		switch m.cleanupCur {
 		case 0:
 			orphans := hasPendingOrphans(m.installed)
@@ -977,6 +1006,10 @@ func (m Model) handleCleanupKey(key string) (tea.Model, tea.Cmd) {
 			if err != nil {
 				m.statusMsg = err.Error()
 				return m, nil
+			}
+			m.pendingRetry = txRetryOrigin{
+				kind:        txSourceCleanupOrphans,
+				cleanupPkgs: append([]string(nil), orphans...),
 			}
 			if interactive && !m.opts.DryRun {
 				return m.launchInteractive(specs, orphans)
@@ -988,6 +1021,7 @@ func (m Model) handleCleanupKey(key string) (tea.Model, tea.Cmd) {
 				m.statusMsg = err.Error()
 				return m, nil
 			}
+			m.pendingRetry = txRetryOrigin{kind: txSourceCleanupCache}
 			if interactive && !m.opts.DryRun {
 				return m.launchInteractive(specs, []string{"clean-cache"})
 			}
@@ -1003,6 +1037,10 @@ func (m Model) handleCleanupKey(key string) (tea.Model, tea.Cmd) {
 			if err != nil {
 				m.statusMsg = err.Error()
 				return m, nil
+			}
+			m.pendingRetry = txRetryOrigin{
+				kind:        txSourceReinstallAll,
+				cleanupPkgs: append([]string(nil), native...),
 			}
 			if interactive && !m.opts.DryRun {
 				return m.launchInteractive(specs, []string{"reinstall-all"})
@@ -1041,6 +1079,7 @@ func (m Model) handleBackupsKey(key string) (tea.Model, tea.Cmd) {
 
 func (m Model) switchTab(tab components.TabID) (tea.Model, tea.Cmd) {
 	m.activeTab = tab
+	m.pendingG = false
 	m.installSearch = false
 	m.removeSearch = false
 	m.searchNavigated = false
@@ -1049,6 +1088,8 @@ func (m Model) switchTab(tab components.TabID) (tea.Model, tea.Cmd) {
 	m.removeInput.Placeholder = "type / to filter installed..."
 	m.installInput.Blur()
 	m.removeInput.Blur()
+	m.resetTabCursor(tab)
+	m.updateListLengthsAndClamp()
 	return m, m.inspectSelectedCmd()
 }
 
@@ -1319,12 +1360,130 @@ func (m Model) openConfirmFromQueue() (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) rebuildConfirmCommands() {
+	if len(m.confirm.Actions) == 0 && m.confirm.SysUpgrade {
+		if cmds, err := m.provider.BuildSystemUpgrade(m.confirm.Interactive); err == nil && len(cmds) > 0 {
+			m.confirm.Commands = cmds
+			return
+		}
+	}
 	actions := append([]backend.TxAction(nil), m.confirm.Actions...)
 	if m.confirm.SysUpgrade {
 		actions = append(actions, backend.TxAction{Op: backend.OpSystemUpgrade})
 	}
 	cmds, _ := m.provider.BuildTx(actions, m.confirm.Interactive, m.cfg.Priorities.ExplicitRepoPrefix)
 	m.confirm.Commands = cmds
+}
+
+func (m Model) buildInteractiveRetrySpecs() ([]backend.CommandSpec, error) {
+	var specs []backend.CommandSpec
+	var err error
+	switch m.pendingRetry.kind {
+	case txSourceSystemUpgrade:
+		specs, err = m.provider.BuildSystemUpgrade(true)
+	case txSourceConfirm:
+		actions := append([]backend.TxAction(nil), m.pendingRetry.actions...)
+		if m.pendingRetry.sysUpgrade {
+			actions = append(actions, backend.TxAction{Op: backend.OpSystemUpgrade})
+		}
+		if len(actions) > 0 {
+			specs, err = m.provider.BuildTx(actions, true, m.pendingRetry.explicitPrefix)
+		}
+	case txSourceCleanupOrphans:
+		specs, err = m.provider.BuildCleanupOrphans(m.pendingRetry.cleanupPkgs, true)
+	case txSourceCleanupCache:
+		specs, err = m.provider.BuildCleanupCache(true)
+	case txSourceReinstallAll:
+		if rp, ok := m.provider.(backend.ReinstallProvider); ok {
+			specs, err = rp.BuildReinstall(m.pendingRetry.cleanupPkgs, true)
+		} else {
+			return nil, fmt.Errorf("reinstall is not supported on this backend")
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(specs) == 0 && len(m.pendingSpecs) > 0 {
+		specs = stripNonInteractiveFlags(m.pendingSpecs)
+	}
+	if len(specs) == 0 {
+		return nil, fmt.Errorf("no commands available to retry")
+	}
+	return specs, nil
+}
+
+func stripNonInteractiveFlags(specs []backend.CommandSpec) []backend.CommandSpec {
+	out := make([]backend.CommandSpec, 0, len(specs))
+	skipNext := map[string]bool{
+		"--answerdiff":    true,
+		"--answerclean":   true,
+		"--answeredit":    true,
+		"--answerupgrade": true,
+	}
+	dropFlag := map[string]bool{
+		"--noconfirm":       true,
+		"--noprogressbar":   true,
+		"-y":                true,
+		"--yes":             true,
+		"--non-interactive": true,
+		"--skipreview":      true,
+	}
+	for _, s := range specs {
+		var args []string
+		for i := 0; i < len(s.Args); i++ {
+			a := s.Args[i]
+			if skipNext[a] {
+				i++
+				continue
+			}
+			if a == "--color" && i+1 < len(s.Args) && s.Args[i+1] == "never" {
+				i++
+				continue
+			}
+			if dropFlag[a] {
+				continue
+			}
+			args = append(args, a)
+		}
+		var env []string
+		for _, kv := range s.Env {
+			if kv == "DEBIAN_FRONTEND=noninteractive" {
+				continue
+			}
+			env = append(env, kv)
+		}
+		s.Args = args
+		s.Env = env
+		out = append(out, s)
+	}
+	return out
+}
+
+func (m Model) interruptProgressTx() (tea.Model, tea.Cmd) {
+	if !m.txAborting {
+		m.txAborting = true
+		m.progress.Aborting = true
+		m.progress.Phase = "Interrupting transaction (SIGINT) — press Ctrl-C again to force-stop"
+		if m.txCancel != nil {
+			m.txCancel()
+		}
+		return m, nil
+	}
+	if !m.txForceStopping {
+		m.txForceStopping = true
+		m.progress.ForceStopping = true
+		m.progress.Phase = "Force-stopping transaction (SIGTERM/SIGKILL)..."
+		if m.txForceStop != nil {
+			m.txForceStop()
+		}
+		return m, nil
+	}
+	if m.txForceStop != nil {
+		m.txForceStop()
+	}
+	if m.tracker != nil {
+		m.tracker.EndSession("interrupted", "SIGINT", "user pressed Ctrl+C")
+	}
+	return m, tea.Quit
 }
 
 func (m Model) executeRepoApply() (tea.Model, tea.Cmd) {
@@ -1444,6 +1603,10 @@ func joinSpecsCmd(specs []backend.CommandSpec) string {
 }
 
 func (m Model) beginNonInteractiveOrSudo(specs []backend.CommandSpec, targets []string, action string) (tea.Model, tea.Cmd) {
+	m.pendingAction = action
+	m.pendingSpecs = specs
+	m.pendingTarget = targets
+
 	if m.opts.DryRun {
 		lines := make([]string, 0, len(specs))
 		for _, s := range specs {
@@ -1454,13 +1617,16 @@ func (m Model) beginNonInteractiveOrSudo(specs []backend.CommandSpec, targets []
 			m.tracker.RecordInstant("dry_run", inferOperationName(targets), "dry_run", "dry_run", joinSpecsCmd(specs), targets, planned, true, "")
 		}
 		m.progress = modals.ProgressState{
-			Running:       false,
-			Phase:         "Simulated dry-run",
-			TotalPackages: len(specs),
-			Processed:     len(specs),
-			RawLines:      lines,
-			DryRunPreview: true,
-			Spinner:       m.progress.Spinner,
+			Running:             false,
+			Phase:               "Simulated dry-run",
+			TotalPackages:       len(specs),
+			Processed:           len(specs),
+			RawLines:            lines,
+			DryRunPreview:       true,
+			DryRunDownloadBytes: m.confirm.DryRun.NetDownloadBytes,
+			DryRunDeltaBytes:    m.confirm.DryRun.NetInstalledDeltaBytes,
+			DryRunItems:         m.confirm.DryRun.Items,
+			Spinner:             m.progress.Spinner,
 			Result: &runner.TxResult{
 				Success: true,
 				Elapsed: 50 * time.Millisecond,
@@ -1480,9 +1646,6 @@ func (m Model) beginNonInteractiveOrSudo(specs []backend.CommandSpec, targets []
 	}
 
 	if runner.NeedsSudoPrompt(specs, m.sudoPass != "") {
-		m.pendingAction = action
-		m.pendingSpecs = specs
-		m.pendingTarget = targets
 		m.sudoErr = ""
 		m.modal = ModalSudoPrompt
 		return m, m.sudoInput.Focus()
@@ -1501,9 +1664,13 @@ func (m Model) launchNonInteractive(specs []backend.CommandSpec, targets []strin
 		totalPkgs = len(targets)
 	}
 
-	txCtx, txCancel := context.WithCancel(context.Background())
+	forceCh := make(chan struct{})
+	var forceOnce sync.Once
+	txCtx, txCancel := context.WithCancel(runner.WithForceStop(context.Background(), forceCh))
 	m.txCancel = txCancel
+	m.txForceStop = func() { forceOnce.Do(func() { close(forceCh) }) }
 	m.txAborting = false
+	m.txForceStopping = false
 	opName := inferOperationName(targets)
 	var runID string
 	if m.tracker != nil {
@@ -1514,11 +1681,14 @@ func (m Model) launchNonInteractive(specs []backend.CommandSpec, targets []strin
 	ch := make(chan tea.Msg, 256)
 	m.progressCh = ch
 	m.progress = modals.ProgressState{
-		Running:       true,
-		Phase:         "Preparing transaction",
-		TotalPackages: totalPkgs,
-		Spinner:       m.progress.Spinner,
-		HistoryPath:   m.progress.HistoryPath,
+		Running:             true,
+		Phase:               "Preparing transaction",
+		TotalPackages:       totalPkgs,
+		Spinner:             m.progress.Spinner,
+		HistoryPath:         m.progress.HistoryPath,
+		DryRunDownloadBytes: m.confirm.DryRun.NetDownloadBytes,
+		DryRunDeltaBytes:    m.confirm.DryRun.NetInstalledDeltaBytes,
+		DryRunItems:         m.confirm.DryRun.Items,
 	}
 	m.modal = ModalProgress
 	sudoPass := m.sudoPass
@@ -1538,6 +1708,8 @@ func (m Model) launchInteractive(specs []backend.CommandSpec, targets []string) 
 	if len(specs) == 0 {
 		return m, nil
 	}
+	m.pendingSpecs = specs
+	m.pendingTarget = targets
 	if archP, ok := m.provider.(interface {
 		CheckLock(context.Context) backend.LockInfo
 	}); ok {
@@ -1563,6 +1735,7 @@ func (m Model) launchInteractive(specs []backend.CommandSpec, targets []string) 
 		m.ptyScroll = 0
 		m.ptySummary = opName
 		m.txCancel = txCancel
+		m.txForceStop = nil
 		m.activeTxRunID = runID
 		m.modal = ModalInteractivePTY
 		return m, tea.Batch(m.progress.Spinner.Tick, waitInteractiveEventCmd(sess))
@@ -1628,6 +1801,10 @@ func (m Model) handleInteractiveModalKey(msg tea.KeyPressMsg, key string) (tea.M
 
 	if m.interactiveSess.IsRunning() {
 		switch key {
+		case "ctrl+c":
+			m.ptyScroll = 0
+			m.interactiveSess.Interrupt()
+			return m, nil
 		case "shift+pgup", "ctrl+pgup":
 			vp := m.interactiveSess.Viewport(m.ptyScroll)
 			m.ptyScroll = min(vp.MaxScroll, m.ptyScroll+halfPage)
@@ -1832,19 +2009,19 @@ func (m *Model) execFullSyncCmd() tea.Cmd {
 
 func (m *Model) applySnapshot(avail, inst []backend.Package, updates []backend.UpdateItem) {
 	var prevAvailKey, prevInstKey, prevUpdKey backend.PkgKey
-	if m.installCursor >= 0 && m.installCursor < len(m.availMatches) {
+	if (m.installCursor > 0 || m.installOffset > 0) && m.installCursor < len(m.availMatches) {
 		idx := m.availMatches[m.installCursor].Index
 		if idx >= 0 && idx < len(m.available) {
 			prevAvailKey = m.available[idx].Key
 		}
 	}
-	if m.removeCursor >= 0 && m.removeCursor < len(m.instMatches) {
+	if (m.removeCursor > 0 || m.removeOffset > 0) && m.removeCursor < len(m.instMatches) {
 		idx := m.instMatches[m.removeCursor].Index
 		if idx >= 0 && idx < len(m.installed) {
 			prevInstKey = m.installed[idx].Key
 		}
 	}
-	if m.updatesCursor >= 0 && m.updatesCursor < len(m.updates) {
+	if (m.updatesCursor > 0 || m.updatesOffset > 0) && m.updatesCursor < len(m.updates) {
 		prevUpdKey = m.updates[m.updatesCursor].Key
 	}
 
@@ -1977,17 +2154,28 @@ func (m *Model) applySnapshot(avail, inst []backend.Package, updates []backend.U
 
 	if prevAvailKey.Name != "" {
 		m.installCursor = restoreMatchCursor(m.available, m.availMatches, prevAvailKey)
+	} else {
+		m.installCursor, m.installOffset = 0, 0
 	}
 	if prevInstKey.Name != "" {
 		m.removeCursor = restoreMatchCursor(m.installed, m.instMatches, prevInstKey)
+	} else {
+		m.removeCursor, m.removeOffset = 0, 0
 	}
 	if prevUpdKey.Name != "" {
+		restored := false
 		for i, u := range m.updates {
 			if u.Key == prevUpdKey || u.Key.Name == prevUpdKey.Name {
 				m.updatesCursor = i
+				restored = true
 				break
 			}
 		}
+		if !restored {
+			m.updatesCursor, m.updatesOffset = 0, 0
+		}
+	} else {
+		m.updatesCursor, m.updatesOffset = 0, 0
 	}
 	m.updateListLengthsAndClamp()
 }

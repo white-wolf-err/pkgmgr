@@ -61,9 +61,15 @@ func resizePTY(master *os.File, cols, rows int) {
 	if master == nil || cols <= 0 || rows <= 0 {
 		return
 	}
-	_ = unix.IoctlSetWinsize(int(master.Fd()), unix.TIOCSWINSZ, &unix.Winsize{
-		Row: uint16(rows),
-		Col: uint16(cols),
+	rc, err := master.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = rc.Control(func(fd uintptr) {
+		_ = unix.IoctlSetWinsize(int(fd), unix.TIOCSWINSZ, &unix.Winsize{
+			Row: uint16(rows),
+			Col: uint16(cols),
+		})
 	})
 }
 
@@ -78,14 +84,53 @@ func attachPTY(cmd *exec.Cmd, slave *os.File) {
 	}
 }
 
-func interruptCmd(cmd *exec.Cmd) error {
+func sendPTYByte(master *os.File, b byte) {
+	if master == nil {
+		return
+	}
+	_, _ = master.Write([]byte{b})
+}
+
+func signalCmdGroup(master *os.File, cmd *exec.Cmd, sig syscall.Signal) error {
+	ownPgid := syscall.Getpgrp()
+
+	// Signal the PTY foreground process group first if distinct from our own pgid.
+	if master != nil {
+		if rc, err := master.SyscallConn(); err == nil {
+			_ = rc.Control(func(fd uintptr) {
+				if fgPgid, gErr := unix.IoctlGetInt(int(fd), unix.TIOCGPGRP); gErr == nil && fgPgid > 0 && fgPgid != ownPgid {
+					_ = syscall.Kill(-fgPgid, sig)
+				}
+			})
+		}
+	}
+
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
-	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGINT); err == nil {
-		return nil
+	pid := cmd.Process.Pid
+	if pid > 0 && pid != ownPgid {
+		if err := syscall.Kill(-pid, sig); err == nil {
+			return nil
+		}
 	}
-	return cmd.Process.Signal(os.Interrupt)
+	return cmd.Process.Signal(sig)
+}
+
+func interruptCmd(cmd *exec.Cmd) error {
+	return signalCmdGroup(nil, cmd, syscall.SIGINT)
+}
+
+func interruptCmdGroup(master *os.File, cmd *exec.Cmd) error {
+	return signalCmdGroup(master, cmd, syscall.SIGINT)
+}
+
+func terminateCmdGroup(master *os.File, cmd *exec.Cmd) error {
+	return signalCmdGroup(master, cmd, syscall.SIGTERM)
+}
+
+func killCmdGroup(master *os.File, cmd *exec.Cmd) error {
+	return signalCmdGroup(master, cmd, syscall.SIGKILL)
 }
 
 func setDetachedSession(cmd *exec.Cmd) {

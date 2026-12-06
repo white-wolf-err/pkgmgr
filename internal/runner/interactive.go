@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -44,14 +45,19 @@ type InteractiveSession struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu        sync.Mutex
-	master    *os.File
-	cols      int
-	rows      int
-	running   bool
-	closed    bool
-	result    TxResult
-	hasResult bool
+	mu              sync.Mutex
+	master          *os.File
+	activeCmd       *exec.Cmd
+	activeStepDone  chan struct{}
+	ctrlCCount      int
+	userInterrupted bool
+	escalating      bool
+	cols            int
+	rows            int
+	running         bool
+	closed          bool
+	result          TxResult
+	hasResult       bool
 
 	notifyCh  chan struct{}
 	doneCh    chan struct{}
@@ -158,8 +164,13 @@ func (s *InteractiveSession) Resize(cols, rows int) {
 }
 
 // SendKey encodes a Bubble Tea key press according to active VT terminal modes
-// and delivers it into the PTY input stream.
+// and delivers it into the PTY input stream. Ctrl+C is routed through Interrupt
+// so both ETX (\x03) and foreground process-group SIGINT/escalation are delivered.
 func (s *InteractiveSession) SendKey(msg tea.KeyPressMsg) {
+	if (msg.Code == 'c' && msg.Mod == tea.ModCtrl) || msg.String() == "ctrl+c" {
+		s.Interrupt()
+		return
+	}
 	s.mu.Lock()
 	canWrite := s.running && !s.closed
 	s.mu.Unlock()
@@ -168,6 +179,47 @@ func (s *InteractiveSession) SendKey(msg tea.KeyPressMsg) {
 	}
 	k := uv.Key(msg.Key())
 	s.emu.SendKey(uv.KeyPressEvent(k))
+}
+
+// Interrupt delivers ETX (\x03) through the PTY master and signals the active
+// child process group (-pgid SIGINT), escalating to SIGTERM/SIGKILL if the
+// child ignores SIGINT or the user presses Ctrl+C a second time to force-stop.
+func (s *InteractiveSession) Interrupt() {
+	s.mu.Lock()
+	if !s.running || s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.ctrlCCount++
+	count := s.ctrlCCount
+	s.userInterrupted = true
+	m := s.master
+	cmd := s.activeCmd
+	stepDone := s.activeStepDone
+	alreadyEsc := s.escalating
+	if !alreadyEsc && cmd != nil && stepDone != nil {
+		s.escalating = true
+	}
+	s.mu.Unlock()
+
+	sendPTYByte(m, 0x03)
+
+	if count == 1 {
+		_ = interruptCmdGroup(m, cmd)
+		if !alreadyEsc && cmd != nil && stepDone != nil {
+			go escalateStop(m, cmd, stepDone, nil, 900*time.Millisecond, 350*time.Millisecond, s.cancel)
+		}
+		return
+	}
+
+	// Second or subsequent Ctrl+C force-stops the child group immediately.
+	s.cancel()
+	if cmd != nil {
+		_ = terminateCmdGroup(m, cmd)
+		if stepDone != nil {
+			go escalateStop(m, cmd, stepDone, nil, 0, 200*time.Millisecond, nil)
+		}
+	}
 }
 
 // Paste sends pasted text into the PTY input stream, honoring bracketed paste mode.
@@ -184,15 +236,33 @@ func (s *InteractiveSession) Paste(text string) {
 	s.emu.Paste(text)
 }
 
-// Cancel interrupts the active command group with SIGINT.
+// Cancel interrupts the active command group with SIGINT and escalates if needed.
 func (s *InteractiveSession) Cancel() {
+	s.mu.Lock()
+	s.userInterrupted = true
+	m := s.master
+	cmd := s.activeCmd
+	stepDone := s.activeStepDone
+	alreadyEsc := s.escalating
+	if !alreadyEsc && cmd != nil && stepDone != nil {
+		s.escalating = true
+	}
+	s.mu.Unlock()
+
 	s.cancel()
+	if cmd != nil {
+		sendPTYByte(m, 0x03)
+		_ = interruptCmdGroup(m, cmd)
+		if !alreadyEsc && stepDone != nil {
+			go escalateStop(m, cmd, stepDone, nil, 350*time.Millisecond, 250*time.Millisecond, nil)
+		}
+	}
 }
 
 // Close stops any active command, waits briefly for clean teardown, and releases resources.
 func (s *InteractiveSession) Close() {
 	s.closeOnce.Do(func() {
-		s.cancel()
+		s.Cancel()
 		select {
 		case <-s.doneCh:
 		case <-time.After(2 * time.Second):
@@ -330,6 +400,20 @@ func (s *InteractiveSession) runSteps(specs []backend.CommandSpec, firstMaster, 
 	defer close(s.doneCh)
 
 	for i, spec := range specs {
+		if s.isUserInterrupted() || errors.Is(s.ctx.Err(), context.Canceled) {
+			if i == 0 {
+				_ = firstSlave.Close()
+				s.clearMaster(firstMaster)
+			}
+			res.ExitCode = 130
+			res.UserAborted = true
+			res.ErrorSummary = "Transaction interrupted by user (SIGINT)"
+			res.Elapsed = time.Since(start)
+			FinalizeTxStats(&res, s.targets)
+			s.finish(res, "interrupted", "SIGINT")
+			return
+		}
+
 		cmdLine := strings.ReplaceAll(spec.CommandLine(), "\r\n", " ")
 		cmdLine = strings.ReplaceAll(cmdLine, "\n", " ")
 		res.CommandsExecuted = append(res.CommandsExecuted, cmdLine)
@@ -350,16 +434,21 @@ func (s *InteractiveSession) runSteps(specs []backend.CommandSpec, firstMaster, 
 			res.ExitCode = -1
 			res.ErrorSummary = ptyErr.Error()
 			res.Elapsed = time.Since(start)
+			FinalizeTxStats(&res, s.targets)
 			s.finish(res, "failed", "")
 			return
 		}
 
+		stepDone := make(chan struct{})
 		cmd := BuildExecCmd(s.ctx, spec, false)
 		cmd.Env = replaceOrAppendEnv(cmd.Env, "TERM=xterm-256color", "COLORTERM=truecolor")
 		cmd.Cancel = func() error {
-			return interruptCmd(cmd)
+			sendPTYByte(master, 0x03)
+			_ = interruptCmdGroup(master, cmd)
+			go escalateStop(master, cmd, stepDone, nil, 400*time.Millisecond, 300*time.Millisecond, nil)
+			return nil
 		}
-		cmd.WaitDelay = 3 * time.Second
+		cmd.WaitDelay = 1500 * time.Millisecond
 		attachPTY(cmd, slave)
 
 		s.mu.Lock()
@@ -367,16 +456,44 @@ func (s *InteractiveSession) runSteps(specs []backend.CommandSpec, firstMaster, 
 		s.mu.Unlock()
 
 		if err := cmd.Start(); err != nil {
+			close(stepDone)
 			_ = slave.Close()
 			s.clearMaster(master)
 			res.ExitCode = -1
-			res.ErrorSummary = err.Error()
+			res.UserAborted = s.isUserInterrupted() || errors.Is(s.ctx.Err(), context.Canceled)
+			status := "failed"
+			sig := ""
+			if res.UserAborted {
+				res.ExitCode = 130
+				res.ErrorSummary = "Transaction interrupted by user (SIGINT)"
+				status = "interrupted"
+				sig = "SIGINT"
+			} else {
+				res.ErrorSummary = err.Error()
+			}
 			res.Elapsed = time.Since(start)
 			_, _ = s.emu.Write([]byte(fmt.Sprintf("\r\n\x1b[1;31mError starting command: %v\x1b[0m\r\n", err)))
-			s.finish(res, "failed", "")
+			FinalizeTxStats(&res, s.targets)
+			s.finish(res, status, sig)
 			return
 		}
 		_ = slave.Close()
+
+		s.mu.Lock()
+		s.activeCmd = cmd
+		s.activeStepDone = stepDone
+		s.escalating = false
+		interruptedDuringStart := s.userInterrupted
+		if interruptedDuringStart {
+			s.escalating = true
+		}
+		s.mu.Unlock()
+
+		if interruptedDuringStart {
+			sendPTYByte(master, 0x03)
+			_ = interruptCmdGroup(master, cmd)
+			go escalateStop(master, cmd, stepDone, nil, 250*time.Millisecond, 200*time.Millisecond, s.cancel)
+		}
 
 		readDone := make(chan struct{})
 		go func(m *os.File) {
@@ -402,48 +519,88 @@ func (s *InteractiveSession) runSteps(specs []backend.CommandSpec, firstMaster, 
 		}(master)
 
 		waitErr := cmd.Wait()
+		s.clearActiveCmd(cmd, stepDone)
 
 		// Allow buffered PTY bytes to flush, then ensure reader unblocks even if a grandchild held slave.
 		select {
 		case <-readDone:
 			s.clearMaster(master)
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(350 * time.Millisecond):
 			s.clearMaster(master)
 			<-readDone
 		}
 
+		userAborted := s.isUserInterrupted() || errors.Is(s.ctx.Err(), context.Canceled)
 		if waitErr != nil {
 			exitCode, signaledInt := extractExitStatus(waitErr)
 			res.ExitCode = exitCode
-			res.UserAborted = signaledInt || errors.Is(s.ctx.Err(), context.Canceled)
+			res.UserAborted = userAborted || signaledInt
 			if res.UserAborted {
 				res.ErrorSummary = "Transaction interrupted by user (SIGINT)"
 				_, _ = s.emu.Write([]byte("\r\n\x1b[1;33m[Interrupted — press Enter or Esc to return]\x1b[0m\r\n"))
 				res.Elapsed = time.Since(start)
+				FinalizeTxStats(&res, s.targets)
 				s.finish(res, "interrupted", "SIGINT")
 				return
 			}
 			res.ErrorSummary = extractLastError(res.Lines, waitErr.Error())
 			_, _ = s.emu.Write([]byte(fmt.Sprintf("\r\n\x1b[1;31m[Exited with code %d — press Enter or Esc to return]\x1b[0m\r\n", exitCode)))
 			res.Elapsed = time.Since(start)
+			FinalizeTxStats(&res, s.targets)
 			s.finish(res, "failed", "")
+			return
+		}
+		if userAborted {
+			res.ExitCode = 130
+			res.UserAborted = true
+			res.ErrorSummary = "Transaction interrupted by user (SIGINT)"
+			_, _ = s.emu.Write([]byte("\r\n\x1b[1;33m[Interrupted — press Enter or Esc to return]\x1b[0m\r\n"))
+			res.Elapsed = time.Since(start)
+			FinalizeTxStats(&res, s.targets)
+			s.finish(res, "interrupted", "SIGINT")
 			return
 		}
 	}
 
 	res.Success = true
 	res.Elapsed = time.Since(start)
+	FinalizeTxStats(&res, s.targets)
 	_, _ = s.emu.Write([]byte("\r\n\x1b[1;32m[Transaction complete — press Enter or Esc to return]\x1b[0m\r\n"))
 	s.finish(res, "success", "")
 }
 
+func (s *InteractiveSession) isUserInterrupted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.userInterrupted
+}
+
+func (s *InteractiveSession) clearActiveCmd(cmd *exec.Cmd, stepDone chan struct{}) {
+	s.mu.Lock()
+	if s.activeCmd == cmd {
+		s.activeCmd = nil
+	}
+	if s.activeStepDone == stepDone {
+		s.activeStepDone = nil
+	}
+	s.mu.Unlock()
+	if stepDone != nil {
+		close(stepDone)
+	}
+}
+
 func (s *InteractiveSession) clearMaster(m *os.File) {
+	if m == nil {
+		return
+	}
+	shouldClose := false
 	s.mu.Lock()
 	if s.master == m {
 		s.master = nil
+		shouldClose = true
 	}
 	s.mu.Unlock()
-	if m != nil {
+	if shouldClose {
 		_ = m.Close()
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -41,12 +42,27 @@ var (
 	rePkgTotal       = regexp.MustCompile(`^Packages?\s*\((\d+)\)`)
 	rePkgStepCounted = regexp.MustCompile(`(?i)^\((\d+)/(\d+)\)\s+(installing|upgrading|reinstalling|removing|purging|deleting|downgrading)\s+([^\s.(]+)\.{0,3}`)
 	rePkgStepPlain   = regexp.MustCompile(`(?i)^(installing|upgrading|reinstalling|removing|purging|setting up|unpacking|erasing)\s*:?\s+([^\s.(]+)\.{0,3}`)
+	rePurgeConfig    = regexp.MustCompile(`(?i)^purging configuration files for\s+([^\s.(]+)`)
 	reHookStep       = regexp.MustCompile(`^\((\d+)/(\d+)\)\s+(.+)$`)
 	reDownloading    = regexp.MustCompile(`^([^\s]+)\s+downloading\.\.\.$`)
+
+	rePacmanDL     = regexp.MustCompile(`(?i)^Total Download Size:\s*([0-9.,]+\s*[KMGTPE]?i?B)`)
+	rePacmanNet    = regexp.MustCompile(`(?i)^Net Upgrade Size:\s*([+-]?[0-9.,]+\s*[KMGTPE]?i?B)`)
+	rePacmanInstSz = regexp.MustCompile(`(?i)^Total Installed Size:\s*([0-9.,]+\s*[KMGTPE]?i?B)`)
+	rePacmanRemSz  = regexp.MustCompile(`(?i)^Total Removed Size:\s*([0-9.,]+\s*[KMGTPE]?i?B)`)
+	reAptDL        = regexp.MustCompile(`(?i)^(?:Need to get|Fetched)\s+([0-9.,]+\s*[KMGTPE]?i?B)`)
+	reAptUsed      = regexp.MustCompile(`(?i)^After this operation,\s*([0-9.,]+\s*[KMGTPE]?i?B)\s+of additional disk space will be used`)
+	reAptFreed     = regexp.MustCompile(`(?i)^After this operation,\s*([0-9.,]+\s*[KMGTPE]?i?B)\s+disk space will be freed`)
+	reDnfDL        = regexp.MustCompile(`(?i)^Total download size:\s*([0-9.,]+\s*[KMGTPE]?i?B?)`)
+	reDnfInst      = regexp.MustCompile(`(?i)^Installed size:\s*([0-9.,]+\s*[KMGTPE]?i?B?)`)
+	reDnfFreed     = regexp.MustCompile(`(?i)^Freed space:\s*([0-9.,]+\s*[KMGTPE]?i?B?)`)
+	reZypperDL     = regexp.MustCompile(`(?i)^Overall download size:\s*([0-9.,]+\s*[KMGTPE]?i?B)`)
+	reZypperUsed   = regexp.MustCompile(`(?i)^After the operation,\s+additional\s+([0-9.,]+\s*[KMGTPE]?i?B)\s+will be used`)
+	reZypperFreed  = regexp.MustCompile(`(?i)^After the operation,\s+([0-9.,]+\s*[KMGTPE]?i?B)\s+will be freed`)
 )
 
 // ParsePacmanLine strips ANSI escapes and extracts real milestones, package counts,
-// downloads, and phases from LC_ALL=C pacman stdout/stderr lines.
+// downloads, and phases from LC_ALL=C pacman/apt/dnf/zypper stdout/stderr lines.
 func ParsePacmanLine(line string) ProgressEvent {
 	clean := strings.TrimSpace(ansi.Strip(line))
 	if clean == "" {
@@ -83,6 +99,15 @@ func ParsePacmanLine(line string) ProgressEvent {
 		}
 	}
 
+	if m := rePurgeConfig.FindStringSubmatch(clean); len(m) == 2 {
+		return ProgressEvent{
+			Kind:      EventPkgProgress,
+			PkgAction: "removing",
+			PkgName:   m[1],
+			Line:      clean,
+		}
+	}
+
 	if m := rePkgStepPlain.FindStringSubmatch(clean); len(m) == 3 {
 		act := strings.ToLower(m[1])
 		switch act {
@@ -113,9 +138,9 @@ func ParsePacmanLine(line string) ProgressEvent {
 
 	lower := strings.ToLower(clean)
 	switch {
-	case strings.HasPrefix(lower, "error:"):
+	case isDiagnosticErrorLine(lower):
 		return ProgressEvent{Kind: EventError, Line: clean}
-	case strings.HasPrefix(lower, "warning:"):
+	case strings.HasPrefix(lower, "warning:") || strings.HasPrefix(lower, "w: "):
 		return ProgressEvent{Kind: EventWarning, Line: clean}
 	case strings.HasPrefix(clean, ":: "):
 		phase := strings.TrimPrefix(clean, ":: ")
@@ -133,6 +158,15 @@ func ParsePacmanLine(line string) ProgressEvent {
 	}
 }
 
+func isDiagnosticErrorLine(lower string) bool {
+	return strings.HasPrefix(lower, "error:") ||
+		strings.HasPrefix(lower, "e: ") ||
+		strings.HasPrefix(lower, "sudo:") ||
+		strings.HasPrefix(lower, "doas:") ||
+		strings.HasPrefix(lower, "fatal:") ||
+		strings.HasPrefix(lower, "problem:")
+}
+
 // SuggestInteractiveRetry reports whether an error log indicates a conflict or
 // manual choice that can be resolved cleanly by retrying in Interactive PTY mode.
 func SuggestInteractiveRetry(lines []string) bool {
@@ -143,6 +177,11 @@ func SuggestInteractiveRetry(lines []string) bool {
 		"failed to prepare transaction",
 		"replace ",
 		"exists in filesystem",
+		"import pgp key",
+		"providers available",
+		"is in ignorepkg",
+		"is in ignoregroup",
+		"[y/n]",
 	}
 	for _, p := range patterns {
 		if strings.Contains(joined, p) {
@@ -161,4 +200,215 @@ func SummarizeOutcome(succeeded int, failed bool, elapsedSec float64) string {
 		return fmt.Sprintf("Completed in %.1fs", elapsedSec)
 	}
 	return fmt.Sprintf("Processed %d step(s) in %.1fs", succeeded, elapsedSec)
+}
+
+// FormatDuration formats an elapsed transaction duration crisply with sub-second precision.
+func FormatDuration(d time.Duration) string {
+	if d <= 0 {
+		return "0ms"
+	}
+	if d < time.Second {
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%.2fs", d.Seconds())
+	}
+	m := int(d / time.Minute)
+	rem := d - time.Duration(m)*time.Minute
+	return fmt.Sprintf("%dm%.1fs", m, rem.Seconds())
+}
+
+func parseFlexibleBytes(raw string) (int64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	neg := false
+	if strings.HasPrefix(s, "-") {
+		neg = true
+		s = strings.TrimSpace(strings.TrimPrefix(s, "-"))
+	} else if strings.HasPrefix(s, "+") {
+		s = strings.TrimSpace(strings.TrimPrefix(s, "+"))
+	}
+	fields := strings.Fields(s)
+	var numStr, unitStr string
+	if len(fields) >= 2 {
+		numStr = fields[0]
+		unitStr = fields[1]
+	} else {
+		// Split contiguous number+unit like "12.3M" or "512kB".
+		idx := 0
+		for idx < len(s) && ((s[idx] >= '0' && s[idx] <= '9') || s[idx] == '.' || s[idx] == ',') {
+			idx++
+		}
+		if idx == 0 {
+			return 0, false
+		}
+		numStr = s[:idx]
+		unitStr = strings.TrimSpace(s[idx:])
+	}
+	numStr = strings.ReplaceAll(numStr, ",", "")
+	val, err := strconv.ParseFloat(numStr, 64)
+	if err != nil {
+		return 0, false
+	}
+	unit := strings.ToLower(strings.TrimRight(unitStr, "."))
+	mult := 1.0
+	switch unit {
+	case "", "b", "bytes":
+		mult = 1
+	case "k", "kb", "kib":
+		mult = 1024
+	case "m", "mb", "mib":
+		mult = 1024 * 1024
+	case "g", "gb", "gib":
+		mult = 1024 * 1024 * 1024
+	case "t", "tb", "tib":
+		mult = 1024 * 1024 * 1024 * 1024
+	}
+	bytes := int64(val * mult)
+	if neg {
+		bytes = -bytes
+	}
+	return bytes, true
+}
+
+// ParseTransactionStats extracts download/disk-size deltas and diagnostic error lines
+// from captured pacman/apt/dnf/zypper output.
+func ParseTransactionStats(lines []string) (stats TxStats, errLines []string) {
+	seenErr := make(map[string]struct{})
+	var hasNetUpgrade bool
+	var fallbackInstBytes int64
+	var hasFallbackInst bool
+
+	for _, raw := range lines {
+		clean := strings.TrimSpace(ansi.Strip(raw))
+		if clean == "" {
+			continue
+		}
+		lower := strings.ToLower(clean)
+		if isDiagnosticErrorLine(lower) ||
+			strings.Contains(lower, "permission denied") ||
+			strings.Contains(lower, "failed to ") ||
+			strings.Contains(lower, "could not ") ||
+			strings.Contains(lower, "timed out reading password") {
+			if _, dup := seenErr[clean]; !dup {
+				seenErr[clean] = struct{}{}
+				errLines = append(errLines, clean)
+				if len(errLines) > 25 {
+					errLines = errLines[len(errLines)-25:]
+				}
+			}
+		}
+
+		switch {
+		case rePacmanDL.MatchString(clean):
+			if b, ok := parseFlexibleBytes(rePacmanDL.FindStringSubmatch(clean)[1]); ok {
+				stats.DownloadBytes = b
+				stats.HasDownloadBytes = true
+			}
+		case rePacmanNet.MatchString(clean):
+			if b, ok := parseFlexibleBytes(rePacmanNet.FindStringSubmatch(clean)[1]); ok {
+				stats.InstalledDeltaBytes = b
+				stats.HasSizeDelta = true
+				hasNetUpgrade = true
+			}
+		case rePacmanInstSz.MatchString(clean):
+			if b, ok := parseFlexibleBytes(rePacmanInstSz.FindStringSubmatch(clean)[1]); ok {
+				fallbackInstBytes = b
+				hasFallbackInst = true
+			}
+		case rePacmanRemSz.MatchString(clean):
+			if b, ok := parseFlexibleBytes(rePacmanRemSz.FindStringSubmatch(clean)[1]); ok && !hasNetUpgrade {
+				stats.InstalledDeltaBytes = -b
+				stats.HasSizeDelta = true
+			}
+		case reAptDL.MatchString(clean):
+			if b, ok := parseFlexibleBytes(reAptDL.FindStringSubmatch(clean)[1]); ok {
+				stats.DownloadBytes = b
+				stats.HasDownloadBytes = true
+			}
+		case reAptUsed.MatchString(clean):
+			if b, ok := parseFlexibleBytes(reAptUsed.FindStringSubmatch(clean)[1]); ok {
+				stats.InstalledDeltaBytes = b
+				stats.HasSizeDelta = true
+			}
+		case reAptFreed.MatchString(clean):
+			if b, ok := parseFlexibleBytes(reAptFreed.FindStringSubmatch(clean)[1]); ok {
+				stats.InstalledDeltaBytes = -b
+				stats.HasSizeDelta = true
+			}
+		case reDnfDL.MatchString(clean):
+			if b, ok := parseFlexibleBytes(reDnfDL.FindStringSubmatch(clean)[1]); ok {
+				stats.DownloadBytes = b
+				stats.HasDownloadBytes = true
+			}
+		case reDnfInst.MatchString(clean):
+			if b, ok := parseFlexibleBytes(reDnfInst.FindStringSubmatch(clean)[1]); ok && !stats.HasSizeDelta {
+				stats.InstalledDeltaBytes = b
+				stats.HasSizeDelta = true
+			}
+		case reDnfFreed.MatchString(clean):
+			if b, ok := parseFlexibleBytes(reDnfFreed.FindStringSubmatch(clean)[1]); ok {
+				stats.InstalledDeltaBytes = -b
+				stats.HasSizeDelta = true
+			}
+		case reZypperDL.MatchString(clean):
+			if b, ok := parseFlexibleBytes(reZypperDL.FindStringSubmatch(clean)[1]); ok {
+				stats.DownloadBytes = b
+				stats.HasDownloadBytes = true
+			}
+		case reZypperUsed.MatchString(clean):
+			if b, ok := parseFlexibleBytes(reZypperUsed.FindStringSubmatch(clean)[1]); ok {
+				stats.InstalledDeltaBytes = b
+				stats.HasSizeDelta = true
+			}
+		case reZypperFreed.MatchString(clean):
+			if b, ok := parseFlexibleBytes(reZypperFreed.FindStringSubmatch(clean)[1]); ok {
+				stats.InstalledDeltaBytes = -b
+				stats.HasSizeDelta = true
+			}
+		}
+	}
+
+	if !stats.HasSizeDelta && hasFallbackInst {
+		stats.InstalledDeltaBytes = fallbackInstBytes
+		stats.HasSizeDelta = true
+	}
+	return stats, errLines
+}
+
+// FinalizeTxStats populates structured package counts, size deltas, and error lines on res.
+func FinalizeTxStats(res *TxResult, targets []string) {
+	if res == nil {
+		return
+	}
+	stats, errLines := ParseTransactionStats(res.Lines)
+	for _, entry := range res.AppliedPackages {
+		act, _, _ := strings.Cut(entry, ":")
+		switch strings.ToLower(act) {
+		case "installing":
+			stats.InstalledCount++
+		case "upgrading", "downgrading", "reinstalling":
+			stats.UpgradedCount++
+		case "removing", "purging", "deleting", "erasing":
+			stats.RemovedCount++
+		}
+	}
+	if !res.Success {
+		applied := stats.InstalledCount + stats.UpgradedCount + stats.RemovedCount
+		pkgTargets := 0
+		for _, t := range targets {
+			if t != "" && t != "system-upgrade" && t != "clean-cache" && t != "reinstall-all" {
+				pkgTargets++
+			}
+		}
+		if pkgTargets > applied {
+			stats.FailedCount = pkgTargets - applied
+		} else {
+			stats.FailedCount = 1
+		}
+	}
+	res.Stats = stats
+	res.ErrorLines = errLines
 }

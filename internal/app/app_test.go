@@ -19,6 +19,7 @@ import (
 	"github.com/white-wolf-err/pkgmgr/internal/cache"
 	"github.com/white-wolf-err/pkgmgr/internal/config"
 	"github.com/white-wolf-err/pkgmgr/internal/history"
+	"github.com/white-wolf-err/pkgmgr/internal/runner"
 	"github.com/white-wolf-err/pkgmgr/internal/ui/components"
 	"github.com/white-wolf-err/pkgmgr/internal/ui/theme"
 )
@@ -76,7 +77,11 @@ func (f *fakeBackend) BuildTx(actions []backend.TxAction, interactive bool, expl
 	var targets []string
 	for _, a := range actions {
 		if a.Op == backend.OpSystemUpgrade {
-			return []backend.CommandSpec{{Name: "pacman", Args: []string{"-Syu", "--noconfirm", "--noprogressbar"}}}, nil
+			args := []string{"-Syu"}
+			if !interactive {
+				args = append(args, "--noconfirm", "--noprogressbar")
+			}
+			return []backend.CommandSpec{{Name: "pacman", Args: args}}, nil
 		}
 		targets = append(targets, a.Pkg.Key.Target(explicitPrefix))
 	}
@@ -88,20 +93,37 @@ func (f *fakeBackend) BuildTx(actions []backend.TxAction, interactive bool, expl
 	return []backend.CommandSpec{{Name: "pacman", Args: args}}, nil
 }
 
-func (f *fakeBackend) BuildSystemUpgrade(bool) ([]backend.CommandSpec, error) {
-	return []backend.CommandSpec{{Name: "pacman", Args: []string{"-Syu", "--noconfirm", "--noprogressbar"}}}, nil
+func (f *fakeBackend) BuildSystemUpgrade(interactive bool) ([]backend.CommandSpec, error) {
+	args := []string{"-Syu"}
+	if !interactive {
+		args = append(args, "--noconfirm", "--noprogressbar")
+	}
+	return []backend.CommandSpec{{Name: "pacman", Args: args}}, nil
 }
 
-func (f *fakeBackend) BuildCleanupOrphans(pkgs []string, _ bool) ([]backend.CommandSpec, error) {
-	return []backend.CommandSpec{{Name: "pacman", Args: append([]string{"-Rns", "--noconfirm", "--noprogressbar"}, pkgs...)}}, nil
+func (f *fakeBackend) BuildCleanupOrphans(pkgs []string, interactive bool) ([]backend.CommandSpec, error) {
+	args := []string{"-Rns"}
+	if !interactive {
+		args = append(args, "--noconfirm", "--noprogressbar")
+	}
+	args = append(args, pkgs...)
+	return []backend.CommandSpec{{Name: "pacman", Args: args}}, nil
 }
 
-func (f *fakeBackend) BuildCleanupCache(bool) ([]backend.CommandSpec, error) {
+func (f *fakeBackend) BuildCleanupCache(interactive bool) ([]backend.CommandSpec, error) {
+	if !interactive {
+		return []backend.CommandSpec{{Name: "paccache", Args: []string{"-rk2", "-y"}}}, nil
+	}
 	return []backend.CommandSpec{{Name: "paccache", Args: []string{"-rk2"}}}, nil
 }
 
-func (f *fakeBackend) BuildReinstall(pkgs []string, _ bool) ([]backend.CommandSpec, error) {
-	return []backend.CommandSpec{{Name: "pacman", Args: append([]string{"-S", "--noconfirm"}, pkgs...)}}, nil
+func (f *fakeBackend) BuildReinstall(pkgs []string, interactive bool) ([]backend.CommandSpec, error) {
+	args := []string{"-S"}
+	if !interactive {
+		args = append(args, "--noconfirm", "--noprogressbar")
+	}
+	args = append(args, pkgs...)
+	return []backend.CommandSpec{{Name: "pacman", Args: args}}, nil
 }
 
 func (f *fakeBackend) ProtectedPackages(context.Context) (map[string]string, error) {
@@ -890,4 +912,338 @@ func TestCleanupModalIncludesReinstallAll(t *testing.T) {
 
 	tm.Type("q")
 	tm.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
+}
+
+type retrySpyProvider struct {
+	fakeBackend
+	lastInteractive []bool
+}
+
+func (r *retrySpyProvider) BuildTx(actions []backend.TxAction, interactive bool, explicitPrefix bool) ([]backend.CommandSpec, error) {
+	r.lastInteractive = append(r.lastInteractive, interactive)
+	if interactive {
+		return []backend.CommandSpec{{
+			Name:        "sh",
+			Args:        []string{"-c", "printf 'Proceed interactively? [Y/n] '; IFS= read -r a"},
+			Description: "Interactive retry",
+		}}, nil
+	}
+	return []backend.CommandSpec{{
+		Name:        "sh",
+		Args:        []string{"-c", "echo conflict", "--noconfirm", "--noprogressbar", "-y"},
+		Description: "Non-interactive attempt",
+	}}, nil
+}
+
+func (r *retrySpyProvider) BuildSystemUpgrade(interactive bool) ([]backend.CommandSpec, error) {
+	r.lastInteractive = append(r.lastInteractive, interactive)
+	if interactive {
+		return []backend.CommandSpec{{
+			Name:        "sh",
+			Args:        []string{"-c", "printf 'Upgrade? [Y/n] '; IFS= read -r a"},
+			Description: "Interactive system upgrade",
+		}}, nil
+	}
+	return []backend.CommandSpec{{
+		Name:        "sh",
+		Args:        []string{"-c", "echo upgrade", "--noconfirm", "--noprogressbar", "-y"},
+		Description: "Non-interactive upgrade",
+	}}, nil
+}
+
+func (r *retrySpyProvider) BuildCleanupOrphans(pkgs []string, interactive bool) ([]backend.CommandSpec, error) {
+	r.lastInteractive = append(r.lastInteractive, interactive)
+	if interactive {
+		return []backend.CommandSpec{{
+			Name:        "sh",
+			Args:        []string{"-c", "printf 'Remove orphans? [Y/n] '; IFS= read -r a"},
+			Description: "Interactive cleanup",
+		}}, nil
+	}
+	return []backend.CommandSpec{{
+		Name:        "sh",
+		Args:        []string{"-c", "echo cleanup", "--noconfirm", "--noprogressbar"},
+		Description: "Non-interactive cleanup",
+	}}, nil
+}
+
+func (r *retrySpyProvider) BuildReinstall(pkgs []string, interactive bool) ([]backend.CommandSpec, error) {
+	r.lastInteractive = append(r.lastInteractive, interactive)
+	if interactive {
+		return []backend.CommandSpec{{
+			Name:        "sh",
+			Args:        []string{"-c", "printf 'Reinstall? [Y/n] '; IFS= read -r a"},
+			Description: "Interactive reinstall",
+		}}, nil
+	}
+	return []backend.CommandSpec{{
+		Name:        "sh",
+		Args:        []string{"-c", "echo reinstall", "--noconfirm", "--noprogressbar"},
+		Description: "Non-interactive reinstall",
+	}}, nil
+}
+
+func assertNoNonInteractiveFlags(t *testing.T, specs []backend.CommandSpec) {
+	t.Helper()
+	for _, s := range specs {
+		for _, a := range s.Args {
+			if a == "--noconfirm" || a == "--noprogressbar" || a == "-y" || a == "--yes" || a == "--non-interactive" {
+				t.Fatalf("expected interactive specs without %q, got %+v", a, specs)
+			}
+		}
+	}
+}
+
+func TestInteractiveRetryRebuildsSpecsWithoutNoConfirm(t *testing.T) {
+	spy := &retrySpyProvider{
+		fakeBackend: fakeBackend{
+			available: []backend.Package{
+				{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "jq"}, Version: "1.7.1-2"},
+			},
+			installed: []backend.Package{
+				{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "orphan-pkg"}, Version: "1.0-1", Installed: true, Orphan: true},
+			},
+		},
+	}
+	cacheStore, err := cache.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("cache store: %v", err)
+	}
+	histStore, err := history.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("history store: %v", err)
+	}
+	m := NewModel(Options{
+		Provider:    spy,
+		RepoManager: spy,
+		Caps:        backend.SystemCapabilities{OS: backend.OSRelease{ID: "arch"}, HasPacman: true},
+		Config:      config.Default(),
+		ConfigPath:  filepath.Join(t.TempDir(), "config.toml"),
+		CacheStore:  cacheStore,
+		History:     histStore,
+		InitialTab:  components.TabInstall,
+	})
+	m.width, m.height = 120, 34
+	m.applySnapshot(spy.available, spy.installed, nil)
+
+	// 1. Initiate from ModalConfirm -> fail with RetryInteractive -> press 'r'.
+	m.queue[spy.available[0].Key.String()] = backend.TxAction{Op: backend.OpInstall, Pkg: spy.available[0]}
+	next, _ := m.openConfirmFromQueue()
+	m = next.(Model)
+	// Confirm dialog built non-interactive specs containing --noconfirm / --noprogressbar / -y.
+	if len(m.confirm.Commands) == 0 || !strings.Contains(m.confirm.Commands[0].CommandLine(), "--noconfirm") {
+		t.Fatalf("expected non-interactive initial command, got %+v", m.confirm.Commands)
+	}
+
+	// Simulate Enter starting non-interactive run (sets m.pendingRetry + m.pendingSpecs).
+	m.modal = ModalNone
+	m.pendingRetry = txRetryOrigin{
+		kind:           txSourceConfirm,
+		actions:        append([]backend.TxAction(nil), m.confirm.Actions...),
+		explicitPrefix: m.cfg.Priorities.ExplicitRepoPrefix,
+	}
+	m.pendingSpecs = m.confirm.Commands
+	m.pendingTarget = []string{"install:jq"}
+	m.modal = ModalProgress
+	next, _ = m.Update(txFinishedMsg{res: runner.TxResult{
+		Success:          false,
+		RetryInteractive: true,
+		ExitCode:         1,
+		Lines:            []string{":: jq and other are in conflict. Remove other? [y/N]"},
+		ErrorSummary:     "error: failed to prepare transaction",
+	}})
+	m = next.(Model)
+
+	progView := ansi.Strip(m.View().Content)
+	if !strings.Contains(progView, "[r] Retry interactively (Y/n prompts)") {
+		t.Fatalf("expected retry hint in ModalProgress:\n%s", progView)
+	}
+
+	// Press 'r' -> must rebuild specs with interactive=true (NO --noconfirm / --noprogressbar / -y) and launch ModalInteractivePTY.
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'r', Text: "r"})
+	m = next.(Model)
+	if m.modal != ModalInteractivePTY || m.interactiveSess == nil {
+		t.Fatalf("expected ModalInteractivePTY after pressing 'r', got modal=%v status=%q", m.modal, m.statusMsg)
+	}
+	assertNoNonInteractiveFlags(t, m.pendingSpecs)
+	m.interactiveSess.Close()
+	m.interactiveSess = nil
+	m.modal = ModalNone
+
+	// 2. SystemUpgrade origin -> rebuilds via BuildSystemUpgrade(true).
+	m.pendingRetry = txRetryOrigin{kind: txSourceSystemUpgrade, sysUpgrade: true}
+	sysSpecs, err := m.buildInteractiveRetrySpecs()
+	if err != nil {
+		t.Fatalf("buildInteractiveRetrySpecs SystemUpgrade failed: %v", err)
+	}
+	assertNoNonInteractiveFlags(t, sysSpecs)
+
+	// 3. Cleanup orphans & ReinstallAll origins -> rebuild via BuildCleanupOrphans / BuildReinstall(..., true).
+	m.pendingRetry = txRetryOrigin{kind: txSourceCleanupOrphans, cleanupPkgs: []string{"orphan-pkg"}}
+	orphanSpecs, err := m.buildInteractiveRetrySpecs()
+	if err != nil {
+		t.Fatalf("buildInteractiveRetrySpecs CleanupOrphans failed: %v", err)
+	}
+	assertNoNonInteractiveFlags(t, orphanSpecs)
+
+	m.pendingRetry = txRetryOrigin{kind: txSourceReinstallAll, cleanupPkgs: []string{"bash"}}
+	reinstallSpecs, err := m.buildInteractiveRetrySpecs()
+	if err != nil {
+		t.Fatalf("buildInteractiveRetrySpecs ReinstallAll failed: %v", err)
+	}
+	assertNoNonInteractiveFlags(t, reinstallSpecs)
+}
+
+func TestAutoOpenSudoPromptOnAuthFailureAndCtrlCEscalation(t *testing.T) {
+	m := newTestModel(t, false)
+	m.width, m.height = 120, 34
+	m.pendingSpecs = []backend.CommandSpec{{Name: "yay", Args: []string{"-Syu"}, NeedsSudoAuth: true}}
+	m.pendingTarget = []string{"system-upgrade"}
+	m.pendingAction = "tx"
+	m.sudoPass = ""
+
+	// 1. Live auth failure with empty m.sudoPass opens ModalSudoPrompt automatically while preserving pending specs.
+	canceled := false
+	forceStopped := false
+	m.modal = ModalProgress
+	m.progress.Running = true
+	m.txCancel = func() { canceled = true }
+	m.txForceStop = func() { forceStopped = true }
+
+	// First Ctrl+C interrupts, second Ctrl+C force-stops without quitting app.
+	next, cmd := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	m = next.(Model)
+	if cmd != nil || !canceled || !m.txAborting || m.modal != ModalProgress {
+		t.Fatalf("expected 1st Ctrl+C to cancel tx without quitting, canceled=%v aborting=%v modal=%v", canceled, m.txAborting, m.modal)
+	}
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	m = next.(Model)
+	if cmd != nil || !forceStopped || !m.txForceStopping || m.modal != ModalProgress {
+		t.Fatalf("expected 2nd Ctrl+C to force-stop tx without quitting, forceStopped=%v modal=%v", forceStopped, m.modal)
+	}
+
+	// Simulate auth failure completion -> opens ModalSudoPrompt.
+	next, _ = m.Update(txFinishedMsg{res: runner.TxResult{
+		Success:      false,
+		UserAborted:  false,
+		ExitCode:     1,
+		Lines:        []string{"[sudo] password for atomic:", "sudo: timed out reading password"},
+		ErrorSummary: "sudo: timed out reading password",
+	}})
+	m = next.(Model)
+	if m.modal != ModalSudoPrompt {
+		t.Fatalf("expected ModalSudoPrompt opened automatically on auth failure, got modal=%v", m.modal)
+	}
+	if len(m.pendingSpecs) != 1 || m.pendingAction != "tx" {
+		t.Fatalf("expected pendingSpecs and pendingAction preserved, got specs=%+v action=%q", m.pendingSpecs, m.pendingAction)
+	}
+	if !strings.Contains(ansi.Strip(m.View().Content), "Administrator Authentication") {
+		t.Fatalf("expected Administrator Authentication dialog rendered")
+	}
+
+	// UserAborted=true must NOT open ModalSudoPrompt.
+	m.modal = ModalProgress
+	next, _ = m.Update(txFinishedMsg{res: runner.TxResult{
+		Success:      false,
+		UserAborted:  true,
+		ExitCode:     130,
+		Lines:        []string{"[sudo] password for atomic:"},
+		ErrorSummary: "Transaction interrupted by user (SIGINT)",
+	}})
+	m = next.(Model)
+	if m.modal != ModalProgress {
+		t.Fatalf("expected UserAborted run to stay on ModalProgress instead of ModalSudoPrompt, got %v", m.modal)
+	}
+}
+
+func TestTabSwitchResetsSelectionToTopAndIgnoresUntouchedSyncShift(t *testing.T) {
+	var avail []backend.Package
+	for i := 0; i < 650; i++ {
+		avail = append(avail, backend.Package{
+			Key:          backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: fmt.Sprintf("pkg-%04d", i)},
+			Version:      "1.0-1",
+			RepoPriority: 3,
+		})
+	}
+	var inst []backend.Package
+	for i := 0; i < 120; i++ {
+		inst = append(inst, backend.Package{
+			Key:       backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: fmt.Sprintf("inst-%04d", i)},
+			Version:   "1.0-1",
+			Installed: true,
+		})
+	}
+	var ups []backend.UpdateItem
+	for i := 0; i < 30; i++ {
+		ups = append(ups, backend.UpdateItem{
+			Key:            backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: fmt.Sprintf("upd-%04d", i)},
+			CurrentVersion: "1.0-1",
+			NewVersion:     "2.0-1",
+		})
+	}
+
+	m := newTestModel(t, true)
+	m.width, m.height = 120, 34
+	m.applySnapshot(avail, inst, ups)
+
+	// Navigate deep into Install list (past row 550).
+	for i := 0; i < 555; i++ {
+		m.moveCursor(1)
+	}
+	if m.installCursor != 555 || m.installOffset == 0 {
+		t.Fatalf("expected deep Install position (>550), got cursor=%d offset=%d", m.installCursor, m.installOffset)
+	}
+
+	// Simulate pre-existing cursor/offset on Remove/Updates before switching tabs, as well as background sync.
+	m.removeCursor, m.removeOffset = 80, 65
+	m.updatesCursor, m.updatesOffset = 18, 10
+
+	// Switch Install -> Remove: must start cleanly at row 0, offset 0, showing inst-0000 and 1/120.
+	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	m = next.(Model)
+	if m.activeTab != components.TabRemove || m.removeCursor != 0 || m.removeOffset != 0 {
+		t.Fatalf("expected Remove tab at (0,0), got tab=%v cursor=%d offset=%d", m.activeTab, m.removeCursor, m.removeOffset)
+	}
+	remView := ansi.Strip(m.View().Content)
+	if !strings.Contains(remView, "1/120") || !strings.Contains(remView, "inst-0000") {
+		t.Fatalf("expected Remove tab top item inst-0000 and 1/120:\n%s", remView)
+	}
+
+	// Switch Remove -> Updates: must start cleanly at row 0, offset 0, showing upd-0000 and 1/30.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	m = next.(Model)
+	if m.activeTab != components.TabUpdates || m.updatesCursor != 0 || m.updatesOffset != 0 {
+		t.Fatalf("expected Updates tab at (0,0), got tab=%v cursor=%d offset=%d", m.activeTab, m.updatesCursor, m.updatesOffset)
+	}
+	updView := ansi.Strip(m.View().Content)
+	if !strings.Contains(updView, "1/30") || !strings.Contains(updView, "upd-0000") {
+		t.Fatalf("expected Updates tab top item upd-0000 and 1/30:\n%s", updView)
+	}
+
+	// Switch Updates -> Repos -> Install: Install must start cleanly at row 0, offset 0, showing pkg-0000 and 1/650.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	m = next.(Model)
+	if m.activeTab != components.TabRepos || m.reposCursor != 0 || m.reposOffset != 0 {
+		t.Fatalf("expected Repos tab at (0,0), got tab=%v cursor=%d offset=%d", m.activeTab, m.reposCursor, m.reposOffset)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	m = next.(Model)
+	if m.activeTab != components.TabInstall || m.installCursor != 0 || m.installOffset != 0 {
+		t.Fatalf("expected Install tab reset to (0,0) upon switch, got tab=%v cursor=%d offset=%d", m.activeTab, m.installCursor, m.installOffset)
+	}
+	instView := ansi.Strip(m.View().Content)
+	if !strings.Contains(instView, "1/650") || !strings.Contains(instView, "pkg-0000") {
+		t.Fatalf("expected Install tab top item pkg-0000 and 1/650:\n%s", instView)
+	}
+
+	// Background sync prepending a new package to installed while removeCursor==0 must keep removeCursor==0.
+	prepended := append([]backend.Package{{
+		Key:       backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "aaa-first"},
+		Version:   "1.0-1",
+		Installed: true,
+	}}, inst...)
+	m.applySnapshot(avail, prepended, ups)
+	if m.removeCursor != 0 || m.removeOffset != 0 {
+		t.Fatalf("expected untouched Remove cursor to remain at (0,0) after sync, got (%d,%d)", m.removeCursor, m.removeOffset)
+	}
 }

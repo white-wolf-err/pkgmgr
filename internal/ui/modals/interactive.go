@@ -8,6 +8,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/white-wolf-err/pkgmgr/internal/backend"
 	"github.com/white-wolf-err/pkgmgr/internal/runner"
 	"github.com/white-wolf-err/pkgmgr/internal/ui/components"
 	"github.com/white-wolf-err/pkgmgr/internal/ui/theme"
@@ -15,12 +16,15 @@ import (
 
 // InteractiveModalState holds rendering inputs for the embedded VT terminal modal.
 type InteractiveModalState struct {
-	Viewport     runner.InteractiveViewport
-	Running      bool
-	Result       *runner.TxResult
-	SpinnerView  string
-	ScrollOffset int
-	StepSummary  string
+	Viewport            runner.InteractiveViewport
+	Running             bool
+	Result              *runner.TxResult
+	SpinnerView         string
+	ScrollOffset        int
+	StepSummary         string
+	DryRunDownloadBytes int64
+	DryRunDeltaBytes    int64
+	DryRunItems         []backend.DryRunItem
 }
 
 // InteractiveModalDims returns exact outer box dimensions, inner VT grid dimensions,
@@ -57,22 +61,48 @@ func InteractiveScreenCursor(screenW, screenH int, vp runner.InteractiveViewport
 }
 
 // RenderInteractivePTY renders the live or completed embedded terminal screen inside a
-// bordered TUI modal with status & scroll hints.
+// bordered TUI modal with status, scroll hints, and a final completion summary.
 func RenderInteractivePTY(th theme.Theme, st InteractiveModalState, screenW, screenH int) string {
 	boxW, boxH, termCols, termRows, _, _ := InteractiveModalDims(screenW, screenH)
 
+	var summaryLines []string
+	if !st.Running && st.Result != nil {
+		summaryLines = BuildTxSummaryLines(th, TxSummaryInput{
+			Result:              st.Result,
+			DryRunDownloadBytes: st.DryRunDownloadBytes,
+			DryRunDeltaBytes:    st.DryRunDeltaBytes,
+			DryRunItems:         st.DryRunItems,
+			VisibleTail:         st.Viewport.Lines,
+			MaxWidth:            termCols,
+			Compact:             termRows < 14,
+		})
+	}
+
+	vtRows := termRows
+	if len(summaryLines) > 0 {
+		// Reserve 1 rule line + summary lines while keeping at least 3 VT output rows.
+		maxSum := max(1, termRows-4)
+		if len(summaryLines) > maxSum {
+			summaryLines = summaryLines[:maxSum]
+		}
+		vtRows = max(3, termRows-1-len(summaryLines))
+	}
+
+	vtSlice := sliceViewportLines(st.Viewport.Lines, vtRows, st.ScrollOffset)
 	lines := make([]string, 0, termRows+2)
-	for i := 0; i < termRows; i++ {
+	for i := 0; i < vtRows; i++ {
 		raw := ""
-		if i < len(st.Viewport.Lines) {
-			raw = st.Viewport.Lines[i]
+		if i < len(vtSlice) {
+			raw = vtSlice[i]
 		}
-		clipped := ansi.Truncate(raw, termCols, "")
-		vis := lipgloss.Width(clipped)
-		if vis < termCols {
-			clipped += strings.Repeat(" ", termCols-vis)
+		lines = append(lines, components.PadRight(ansi.Truncate(raw, termCols, ""), termCols))
+	}
+
+	if len(summaryLines) > 0 {
+		lines = append(lines, th.Rule.Render(labeledRule("Transaction Summary", termCols)))
+		for _, sl := range summaryLines {
+			lines = append(lines, components.PadRight(ansi.Truncate(sl, termCols, "…"), termCols))
 		}
-		lines = append(lines, clipped)
 	}
 
 	lines = append(lines, th.Rule.Render(strings.Repeat("─", termCols)))
@@ -84,22 +114,21 @@ func RenderInteractivePTY(th theme.Theme, st InteractiveModalState, screenW, scr
 			leftStatus += " " + th.BadgeInfo.Render(fmt.Sprintf("[Scroll -%d/%d]", st.ScrollOffset, st.Viewport.MaxScroll))
 		}
 		rightHints = th.Keycap.Render("[Shift+PgUp/Dn]") + " " + th.Muted.Render("scroll") + "  " +
-			th.Keycap.Render("[Ctrl-c]") + " " + th.Muted.Render("SIGINT child")
+			th.Keycap.Render("[Ctrl-c]") + " " + th.Muted.Render("SIGINT (2x force)")
 	} else {
 		if st.Result != nil && st.Result.Success {
-			leftStatus = th.BadgeInstall.Render(fmt.Sprintf("%s Complete (%.1fs)", th.Icons.Check, st.Result.Elapsed.Seconds()))
+			leftStatus = th.BadgeInstall.Render(fmt.Sprintf("%s Complete (%s)", th.Icons.Check, runner.FormatDuration(st.Result.Elapsed)))
 		} else if st.Result != nil && st.Result.UserAborted {
-			code := 130
-			if st.Result != nil {
-				code = st.Result.ExitCode
-			}
-			leftStatus = th.BadgeWarn.Render(fmt.Sprintf("Interrupted (exit %d)", code))
+			code := st.Result.ExitCode
+			leftStatus = th.BadgeWarn.Render(fmt.Sprintf("Interrupted (exit %d · %s)", code, runner.FormatDuration(st.Result.Elapsed)))
 		} else {
 			code := 1
+			dur := ""
 			if st.Result != nil {
 				code = st.Result.ExitCode
+				dur = " · " + runner.FormatDuration(st.Result.Elapsed)
 			}
-			leftStatus = th.BadgeDanger.Render(fmt.Sprintf("%s Failed (exit %d)", th.Icons.Cross, code))
+			leftStatus = th.BadgeDanger.Render(fmt.Sprintf("%s Failed (exit %d%s)", th.Icons.Cross, code, dur))
 		}
 		rightHints = th.Keycap.Render("[j/k/PgUp]") + " " + th.Muted.Render("scroll") + "  " +
 			th.Keycap.Render("[Enter / Esc]") + " " + th.Muted.Render("done")
@@ -128,4 +157,34 @@ func RenderInteractivePTY(th theme.Theme, st InteractiveModalState, screenW, scr
 	}
 
 	return components.RenderTitledPanel(th, title, meta, strings.Join(lines, "\n"), boxW, boxH, st.Running)
+}
+
+func sliceViewportLines(all []string, vtRows, scrollOffset int) []string {
+	if len(all) <= vtRows {
+		return all
+	}
+	if scrollOffset > 0 {
+		return all[:vtRows]
+	}
+	lastNonBlank := -1
+	for i := len(all) - 1; i >= 0; i-- {
+		if strings.TrimSpace(ansi.Strip(all[i])) != "" {
+			lastNonBlank = i
+			break
+		}
+	}
+	if lastNonBlank < 0 || lastNonBlank+1 <= vtRows {
+		return all[:vtRows]
+	}
+	start := lastNonBlank + 1 - vtRows
+	return all[start : lastNonBlank+1]
+}
+
+func labeledRule(label string, width int) string {
+	core := "─ " + label + " "
+	cw := lipgloss.Width(core)
+	if cw >= width {
+		return strings.Repeat("─", width)
+	}
+	return core + strings.Repeat("─", width-cw)
 }

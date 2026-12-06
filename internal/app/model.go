@@ -126,8 +126,10 @@ type Model struct {
 	progress          modals.ProgressState
 	progressCh        chan tea.Msg
 	txCancel          context.CancelFunc
+	txForceStop       func()
 	activeTxRunID     string
 	txAborting        bool
+	txForceStopping   bool
 	settingsCur       int
 	cleanupCur        int
 	historyEntries    []history.TxRecord
@@ -139,12 +141,32 @@ type Model struct {
 	initSourceApplied bool
 	pendingSpecs      []backend.CommandSpec
 	pendingTarget     []string
+	pendingRetry      txRetryOrigin
 	ptyQueue          []backend.CommandSpec
 	ptyTargets        []string
 	interactiveSess   *runner.InteractiveSession
 	ptyScroll         int
 	ptySummary        string
 	ptyResult         *runner.TxResult
+}
+
+type txSourceKind uint8
+
+const (
+	txSourceUnknown txSourceKind = iota
+	txSourceConfirm
+	txSourceSystemUpgrade
+	txSourceCleanupOrphans
+	txSourceCleanupCache
+	txSourceReinstallAll
+)
+
+type txRetryOrigin struct {
+	kind           txSourceKind
+	actions        []backend.TxAction
+	sysUpgrade     bool
+	explicitPrefix bool
+	cleanupPkgs    []string
 }
 
 // NewModel initializes the Bubble Tea v2 root Model.
@@ -342,13 +364,21 @@ func (m *Model) isQueued(key backend.PkgKey) bool {
 	return ok
 }
 
-func (m *Model) activeTabCursorReset() {
-	switch m.activeTab {
+func (m *Model) resetTabCursor(tab components.TabID) {
+	switch tab {
 	case components.TabInstall:
 		m.installCursor, m.installOffset = 0, 0
 	case components.TabRemove:
 		m.removeCursor, m.removeOffset = 0, 0
+	case components.TabUpdates:
+		m.updatesCursor, m.updatesOffset = 0, 0
+	case components.TabRepos:
+		m.reposCursor, m.reposOffset = 0, 0
 	}
+}
+
+func (m *Model) activeTabCursorReset() {
+	m.resetTabCursor(m.activeTab)
 }
 
 func (m *Model) selectedInstallPkg() *backend.Package {

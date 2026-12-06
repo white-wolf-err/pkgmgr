@@ -129,3 +129,57 @@ func TestRunNonInteractiveTrackedCancellationAndFailure(t *testing.T) {
 	}
 	_ = time.Millisecond
 }
+
+func TestParseTransactionStatsAcrossDistros(t *testing.T) {
+	// Pacman output
+	pacRes := TxResult{
+		Success:         true,
+		AppliedPackages: []string{"installing:jq", "upgrading:firefox"},
+		Lines: []string{
+			"Total Download Size:    12.50 MiB",
+			"Total Installed Size:   48.00 MiB",
+			"Net Upgrade Size:       -2.50 MiB",
+		},
+	}
+	FinalizeTxStats(&pacRes, []string{"install:jq", "upgrade:firefox"})
+	if pacRes.Stats.InstalledCount != 1 || pacRes.Stats.UpgradedCount != 1 || pacRes.Stats.RemovedCount != 0 {
+		t.Fatalf("unexpected pacman counts: %+v", pacRes.Stats)
+	}
+	if !pacRes.Stats.HasDownloadBytes || pacRes.Stats.DownloadBytes != 12*1024*1024+512*1024 {
+		t.Fatalf("unexpected pacman download bytes: %+v", pacRes.Stats)
+	}
+	if !pacRes.Stats.HasSizeDelta || pacRes.Stats.InstalledDeltaBytes >= 0 {
+		t.Fatalf("expected negative net upgrade delta, got %+v", pacRes.Stats)
+	}
+
+	// APT output (freed space + E: error)
+	aptRes := TxResult{
+		Success:         false,
+		ExitCode:        100,
+		AppliedPackages: []string{"removing:nano"},
+		Lines: []string{
+			"Need to get 1,024 kB of archives.",
+			"After this operation, 2,048 kB disk space will be freed.",
+			"E: Unable to locate package missingpkg",
+		},
+	}
+	FinalizeTxStats(&aptRes, []string{"remove:nano", "install:missingpkg"})
+	if aptRes.Stats.RemovedCount != 1 || aptRes.Stats.FailedCount != 1 {
+		t.Fatalf("unexpected apt counts: %+v", aptRes.Stats)
+	}
+	if !aptRes.Stats.HasDownloadBytes || !aptRes.Stats.HasSizeDelta || aptRes.Stats.InstalledDeltaBytes >= 0 {
+		t.Fatalf("unexpected apt sizes: %+v", aptRes.Stats)
+	}
+	if len(aptRes.ErrorLines) == 0 || !strings.Contains(aptRes.ErrorLines[0], "E: Unable to locate") {
+		t.Fatalf("expected APT E: diagnostic line captured, got %+v", aptRes.ErrorLines)
+	}
+
+	// DNF output
+	dnfStats, _ := ParseTransactionStats([]string{
+		"Total download size: 4 M",
+		"Installed size: 16 M",
+	})
+	if !dnfStats.HasDownloadBytes || dnfStats.DownloadBytes != 4*1024*1024 || dnfStats.InstalledDeltaBytes != 16*1024*1024 {
+		t.Fatalf("unexpected DNF stats: %+v", dnfStats)
+	}
+}

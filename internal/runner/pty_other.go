@@ -20,11 +20,31 @@ func resizePTY(_ *os.File, _, _ int) {}
 
 func attachPTY(_ *exec.Cmd, _ *os.File) {}
 
+func sendPTYByte(_ *os.File, _ byte) {}
+
 func interruptCmd(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
 	return cmd.Process.Signal(os.Interrupt)
+}
+
+func interruptCmdGroup(_ *os.File, cmd *exec.Cmd) error {
+	return interruptCmd(cmd)
+}
+
+func terminateCmdGroup(_ *os.File, cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	return cmd.Process.Kill()
+}
+
+func killCmdGroup(_ *os.File, cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	return cmd.Process.Kill()
 }
 
 func setDetachedSession(_ *exec.Cmd) {}
