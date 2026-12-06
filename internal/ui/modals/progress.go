@@ -34,12 +34,21 @@ type ProgressState struct {
 }
 
 // RenderProgress renders real package counts, streaming stdout/stderr output, and
-// a structured transaction completion summary.
+// a structured transaction completion summary bounded strictly to width and height.
 func RenderProgress(th theme.Theme, st ProgressState, width, height int) string {
 	maxW := min(max(56, width-6), 98)
-	innerW := max(28, maxW-6)
-	var b strings.Builder
+	if width < 62 {
+		maxW = max(24, width-2)
+	}
+	if maxW > width {
+		maxW = max(12, width)
+	}
+	innerW := max(16, maxW-6)
 
+	// ModalBox adds 2 border lines + 2 vertical padding lines = 4 rows.
+	availLines := max(4, height-4)
+
+	var titleLine string
 	if st.Running {
 		title := st.Spinner.View() + " Running Transaction"
 		if st.ForceStopping {
@@ -47,26 +56,25 @@ func RenderProgress(th theme.Theme, st ProgressState, width, height int) string 
 		} else if st.Aborting {
 			title = st.Spinner.View() + " Interrupting Transaction..."
 		}
-		b.WriteString(th.Title.Render(title) + "\n\n")
+		titleLine = th.Title.Render(title)
 	} else if st.Result != nil && st.Result.Success {
 		title := th.Icons.Check + " Transaction Complete"
 		if st.DryRunPreview {
 			title = th.Icons.Check + " Dry-Run Simulation Complete"
 		}
-		b.WriteString(th.BadgeInstall.Render(title) + "\n\n")
+		titleLine = th.BadgeInstall.Render(title)
 	} else if st.Result != nil && st.Result.UserAborted {
-		b.WriteString(th.BadgeWarn.Render("! Transaction Interrupted") + "\n\n")
+		titleLine = th.BadgeWarn.Render("! Transaction Interrupted")
 	} else {
-		b.WriteString(th.BadgeDanger.Render(th.Icons.Cross+" Transaction Failed") + "\n\n")
+		titleLine = th.BadgeDanger.Render(th.Icons.Cross + " Transaction Failed")
 	}
+	titleLine = ansi.Truncate(titleLine, innerW, "…")
 
-	usedRows := 4 // border+pad(4) + title+blank(2) - counted conservatively below
+	var metaLines []string
 	if st.Phase != "" && (st.Running || st.Result == nil || !st.Result.Success) {
-		b.WriteString(ansi.Truncate(th.BadgeInfo.Render("Phase: ")+th.RowNormal.Render(st.Phase), innerW, "…") + "\n")
-		usedRows++
+		metaLines = append(metaLines, ansi.Truncate(th.BadgeInfo.Render("Phase: ")+th.RowNormal.Render(st.Phase), innerW, "…"))
 	}
 
-	// Show real counts instead of a fake byte-percentage bar.
 	var counts []string
 	if st.TotalPackages > 0 {
 		counts = append(counts, fmt.Sprintf("Processed: %d/%d", st.Processed, st.TotalPackages))
@@ -80,43 +88,124 @@ func RenderProgress(th theme.Theme, st ProgressState, width, height int) string 
 		counts = append(counts, fmt.Sprintf("Hooks: %d/%d", st.HookCurrent, st.HookTotal))
 	}
 	if len(counts) > 0 {
-		b.WriteString(ansi.Truncate(th.QueueBar.Render(strings.Join(counts, "   ·   ")), innerW, "…") + "\n")
-		usedRows++
+		metaLines = append(metaLines, ansi.Truncate(th.QueueBar.Render(strings.Join(counts, "   ·   ")), innerW, "…"))
 	}
+
+	var footerLine string
+	if st.Running {
+		if st.Aborting {
+			if innerW < 54 {
+				footerLine = th.Keycap.Render("[Ctrl-c]") + " " + th.BadgeWarn.Render("force-stop (SIGTERM)")
+			} else {
+				footerLine = th.Keycap.Render("[Ctrl-c]") + " " + th.BadgeWarn.Render("force-stop child immediately (SIGTERM/SIGKILL)")
+			}
+		} else {
+			if innerW < 54 {
+				footerLine = th.Keycap.Render("[Ctrl-c]") + " " + th.Muted.Render("interrupt (2x force-stop)")
+			} else {
+				footerLine = th.Keycap.Render("[Ctrl-c]") + " " + th.Muted.Render("interrupt transaction (press again to force-stop)")
+			}
+		}
+	} else {
+		var hints []string
+		if st.Result != nil && !st.Result.Success && st.Result.RetryInteractive {
+			if innerW < 58 {
+				hints = append(hints, th.Keycap.Render("[r]")+" "+th.Subtitle.Render("Retry (Y/n)"))
+			} else {
+				hints = append(hints, th.Keycap.Render("[r]")+" "+th.Subtitle.Render("Retry interactively (Y/n prompts)"))
+			}
+		}
+		doneLbl := "[Enter / Esc]"
+		if innerW < 42 {
+			doneLbl = "[Enter]"
+		}
+		hints = append(hints, th.Keycap.Render(doneLbl)+" "+th.Subtitle.Render("done"))
+		sep := "   "
+		if innerW < 58 {
+			sep = "  "
+		}
+		footerLine = strings.Join(hints, sep)
+	}
+	footerLine = ansi.Truncate(footerLine, innerW, "…")
 
 	outLines := st.RawLines
 	if len(outLines) == 0 && st.Result != nil && len(st.Result.Lines) > 0 {
 		outLines = st.Result.Lines
 	}
 
-	// Pre-compute summary lines when finished so output tail leaves room for summary + footer.
-	var summaryLines []string
+	// Build lines prioritizing title, summary, footer, and as much output/log as height permits.
+	var lines []string
+	lines = append(lines, titleLine)
+	if availLines >= 14 {
+		lines = append(lines, "")
+	}
+	// On very short screens with finished results, trim metaLines if needed so Summary+Footer fit.
+	if st.Result != nil && availLines <= 12 && len(metaLines) > 1 {
+		metaLines = metaLines[:1]
+	} else if st.Result != nil && availLines <= 10 {
+		metaLines = nil
+	}
+	lines = append(lines, metaLines...)
+
+	// Budget remaining lines excluding the trailing footer.
+	rem := availLines - len(lines) - 1
+	if rem < 0 {
+		rem = 0
+	}
+
+	compactSummary := height < 22 || maxW < 56
+	var logLine string
+	if st.Result != nil && st.HistoryPath != "" && !st.DryRunPreview {
+		logLine = ansi.Truncate(th.Muted.Render("Log: "+st.HistoryPath), innerW, "…")
+	}
+
+	// Determine visible output slice first so BuildTxSummaryLines accurately detects
+	// error diagnostics that scrolled off above the visible tail window.
 	var visibleTail []string
-	summaryOverhead := 2 // footer blank + hint
-	if st.Result != nil {
-		// Reserve rough space first, then finalize exact visibleTail.
-		estSummaryRows := 5
-		if st.HistoryPath != "" && !st.DryRunPreview {
-			estSummaryRows++
-		}
-		summaryOverhead += estSummaryRows + 2
-	}
-
+	var showOutGap, showOutRule bool
 	if len(outLines) > 0 {
-		maxLines := max(4, min(18, height-4-usedRows-summaryOverhead-2))
-		start := 0
-		if len(outLines) > maxLines {
-			start = len(outLines) - maxLines
+		estSumReserve := 0
+		if st.Result != nil {
+			estSumReserve = 5
+			if !st.Result.Success {
+				estSumReserve += 2 // Error + potential Diag line
+			}
+			if logLine != "" {
+				estSumReserve++
+			}
+			estSumReserve += 2 // rule + gap
 		}
-		visibleTail = outLines[start:]
-		b.WriteString("\n" + th.Rule.Render("─── Output ───") + "\n")
-		for _, line := range visibleTail {
-			b.WriteString(styleOutputLine(th, ansi.Truncate(line, innerW, "…")) + "\n")
+		outBudget := rem - estSumReserve
+		if outBudget > 0 {
+			if outBudget >= 4 {
+				outBudget-- // reserve blank line before footer
+			}
+			if outBudget >= 5 && len(lines) > 0 && lines[len(lines)-1] != "" {
+				showOutGap = true
+				outBudget--
+			}
+			if outBudget >= 3 {
+				showOutRule = true
+				outBudget--
+			}
+			take := min(len(outLines), min(18, outBudget))
+			if take > 0 {
+				visibleTail = outLines[len(outLines)-take:]
+			}
 		}
 	}
 
+	outRowsUsed := len(visibleTail)
+	if showOutGap {
+		outRowsUsed++
+	}
+	if showOutRule {
+		outRowsUsed++
+	}
+
+	var summaryBlock []string
 	if st.Result != nil {
-		summaryLines = BuildTxSummaryLines(th, TxSummaryInput{
+		summaryLines := BuildTxSummaryLines(th, TxSummaryInput{
 			Result:              st.Result,
 			DryRunPreview:       st.DryRunPreview,
 			DryRunDownloadBytes: st.DryRunDownloadBytes,
@@ -124,36 +213,68 @@ func RenderProgress(th theme.Theme, st ProgressState, width, height int) string 
 			DryRunItems:         st.DryRunItems,
 			VisibleTail:         visibleTail,
 			MaxWidth:            innerW,
-			Compact:             height < 22,
+			Compact:             compactSummary,
 		})
-		if len(summaryLines) > 0 {
-			b.WriteString("\n" + th.Rule.Render("─── Summary ───") + "\n")
-			for _, sl := range summaryLines {
-				b.WriteString(sl + "\n")
+		sumRem := rem - outRowsUsed
+		if sumRem > 0 {
+			needSummary := len(summaryLines)
+			withRule := sumRem >= needSummary+2
+			withTopGap := sumRem >= needSummary+4 && (len(lines)+outRowsUsed > 0)
+			withLog := logLine != "" && (sumRem >= needSummary+3)
+
+			sumRows := needSummary
+			if withRule {
+				sumRows++
+			}
+			if withTopGap {
+				sumRows++
+			}
+			if withLog {
+				sumRows++
+			}
+			if sumRows > sumRem {
+				if len(summaryLines) > sumRem {
+					summaryLines = summaryLines[:sumRem]
+				}
+				withRule = false
+				withTopGap = false
+				withLog = false
+			}
+			if withTopGap {
+				summaryBlock = append(summaryBlock, "")
+			}
+			if withRule {
+				summaryBlock = append(summaryBlock, ansi.Truncate(th.Rule.Render("─── Summary ───"), innerW, "─"))
+			}
+			summaryBlock = append(summaryBlock, summaryLines...)
+			if withLog {
+				summaryBlock = append(summaryBlock, logLine)
 			}
 		}
-		if st.HistoryPath != "" && !st.DryRunPreview {
-			b.WriteString(ansi.Truncate(th.Muted.Render("Log: "+st.HistoryPath), innerW, "…") + "\n")
+	}
+
+	if len(visibleTail) > 0 {
+		if showOutGap {
+			lines = append(lines, "")
+		}
+		if showOutRule {
+			lines = append(lines, ansi.Truncate(th.Rule.Render("─── Output ───"), innerW, "─"))
+		}
+		for _, line := range visibleTail {
+			lines = append(lines, styleOutputLine(th, ansi.Truncate(line, innerW, "…")))
 		}
 	}
 
-	b.WriteByte('\n')
-	if st.Running {
-		if st.Aborting {
-			b.WriteString(th.Keycap.Render("[Ctrl-c]") + " " + th.BadgeWarn.Render("force-stop child immediately (SIGTERM/SIGKILL)"))
-		} else {
-			b.WriteString(th.Keycap.Render("[Ctrl-c]") + " " + th.Muted.Render("interrupt transaction (press again to force-stop)"))
-		}
-	} else {
-		var hints []string
-		if st.Result != nil && !st.Result.Success && st.Result.RetryInteractive {
-			hints = append(hints, th.Keycap.Render("[r]")+" "+th.Subtitle.Render("Retry interactively (Y/n prompts)"))
-		}
-		hints = append(hints, th.Keycap.Render("[Enter / Esc]")+" "+th.Subtitle.Render("done"))
-		b.WriteString(ansi.Truncate(strings.Join(hints, "   "), innerW, "…"))
+	lines = append(lines, summaryBlock...)
+	if len(lines)+2 <= availLines {
+		lines = append(lines, "")
+	}
+	lines = append(lines, footerLine)
+	if len(lines) > availLines {
+		lines = append(lines[:availLines-1], footerLine)
 	}
 
-	return th.ModalBox.Width(maxW).Render(b.String())
+	return th.ModalBox.Width(maxW).Render(strings.Join(lines, "\n"))
 }
 
 func styleOutputLine(th theme.Theme, line string) string {

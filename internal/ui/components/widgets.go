@@ -368,24 +368,39 @@ func RenderTitledPanel(th theme.Theme, title, rightMeta, body string, width, hei
 		titleStyle = th.Title
 	}
 
-	var topFill strings.Builder
-	leftTitle := ""
-	if title != "" {
-		leftTitle = " " + titleStyle.Render(title) + " "
-	}
+	innerTopW := max(0, w-2)
+	minRightPad := 0
 	rightTag := ""
-	if rightMeta != "" {
-		rightTag = " " + th.Muted.Render(rightMeta) + " "
+	if rightMeta != "" && innerTopW >= 10 {
+		maxMetaPlain := max(1, innerTopW/2-3)
+		metaPlain := ansi.Truncate(rightMeta, maxMetaPlain, "…")
+		rightTag = " " + th.Muted.Render(metaPlain) + " "
+		minRightPad = 1
 	}
-	usedW := lipgloss.Width(leftTitle) + lipgloss.Width(rightTag)
-	dashCount := max(0, w-2-usedW)
-	leftDash := 1
-	if dashCount < 1 {
-		leftDash = 0
-	}
-	midDash := max(0, dashCount-leftDash-1)
-	rightDash := max(0, dashCount-leftDash-midDash)
 
+	leftTitle := ""
+	if title != "" && innerTopW >= 6 {
+		minDash := 1 + minRightPad // leftDash(1) + optional rightDash(1)
+		maxTitlePlain := innerTopW - lipgloss.Width(rightTag) - minDash - 2
+		if maxTitlePlain >= 1 {
+			titlePlain := ansi.Truncate(title, maxTitlePlain, "…")
+			leftTitle = " " + titleStyle.Render(titlePlain) + " "
+		}
+	}
+
+	usedW := lipgloss.Width(leftTitle) + lipgloss.Width(rightTag)
+	dashCount := max(0, innerTopW-usedW)
+	leftDash := 0
+	if dashCount >= 1 {
+		leftDash = 1
+	}
+	rightDash := 0
+	if rightTag != "" && dashCount-leftDash >= 1 {
+		rightDash = 1
+	}
+	midDash := max(0, dashCount-leftDash-rightDash)
+
+	var topFill strings.Builder
 	topFill.WriteString(borderStyle.Render("╭" + strings.Repeat("─", leftDash)))
 	topFill.WriteString(leftTitle)
 	topFill.WriteString(borderStyle.Render(strings.Repeat("─", midDash)))
@@ -402,7 +417,7 @@ func RenderTitledPanel(th theme.Theme, title, rightMeta, body string, width, hei
 
 	vBar := borderStyle.Render("│")
 	var out []string
-	out = append(out, ansi.Truncate(topFill.String(), w, ""))
+	out = append(out, topFill.String())
 	for _, line := range bodyLines {
 		padded := PadRight(line, innerW)
 		out = append(out, vBar+" "+padded+" "+vBar)

@@ -168,3 +168,107 @@ func TestRenderInteractivePTYCompletionSummaryFitsBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestModalsWidthBorderAndHeightAcrossViewports(t *testing.T) {
+	th := theme.New(config.ThemeTerminal, config.IconUnicode, true)
+	sp := spinner.New()
+
+	res := &runner.TxResult{
+		Success:          false,
+		RetryInteractive: true,
+		ExitCode:         1,
+		Elapsed:          1230 * time.Millisecond,
+		AppliedPackages:  []string{"removing:legacy-jq", "installing:jq"},
+		Lines: []string{
+			":: Synchronizing package databases...",
+			":: jq and legacy-jq are in conflict. Remove legacy-jq? [y/N]",
+			"error: failed to prepare transaction (conflicting dependencies)",
+		},
+		ErrorSummary: "error: failed to prepare transaction (conflicting dependencies)",
+	}
+	runner.FinalizeTxStats(res, []string{"install:jq"})
+
+	for _, sz := range [][2]int{{120, 34}, {100, 26}, {80, 24}, {50, 22}, {40, 14}} {
+		w, h := sz[0], sz[1]
+
+		// 1a. Running ModalProgress (including aborting state with long [Ctrl-c] hint)
+		progRun := RenderProgress(th, ProgressState{
+			Running:       true,
+			Aborting:      true,
+			Phase:         "Interrupting transaction (SIGINT) — press Ctrl-C again to force-stop",
+			TotalPackages: 3,
+			Processed:     1,
+			RawLines:      res.Lines,
+			Spinner:       sp,
+		}, w, h)
+		assertBoxLinesConsistent(t, "ModalProgress(running)", progRun, w, h, true)
+
+		// 1b. Finished ModalProgress with retry hint and history path
+		progDone := RenderProgress(th, ProgressState{
+			Running:             false,
+			Phase:               "failed to prepare transaction",
+			TotalPackages:       1,
+			RawLines:            res.Lines,
+			Spinner:             sp,
+			Result:              res,
+			HistoryPath:         "/home/user/.local/state/pkgmgr/history.jsonl",
+			DryRunDownloadBytes: 1200 * 1024,
+			DryRunDeltaBytes:    4096 * 1024,
+		}, w, h)
+		assertBoxLinesConsistent(t, "ModalProgress(done)", progDone, w, h, true)
+		plainDone := ansi.Strip(progDone)
+		if !strings.Contains(plainDone, "[r]") || !strings.Contains(plainDone, "done") {
+			t.Fatalf("%dx%d ModalProgress(done) lost footer hints:\n%s", w, h, plainDone)
+		}
+
+		// 2. ModalInteractivePTY with long StepSummary and ScrollOffset
+		boxW, boxH, _, _, _, _ := InteractiveModalDims(w, h)
+		ptyOut := RenderInteractivePTY(th, InteractiveModalState{
+			Viewport: runner.InteractiveViewport{
+				Lines:     []string{"==> [1/1] sudo pacman -S extra/jq", "Proceed? [Y/n] Y", "(1/1) installing jq..."},
+				MaxScroll: 42,
+			},
+			Running:             false,
+			Result:              res,
+			ScrollOffset:        5,
+			StepSummary:         "very_long_operation_system_upgrade_and_reinstall_summary",
+			DryRunDownloadBytes: 2 * 1024 * 1024,
+			DryRunDeltaBytes:    5 * 1024 * 1024,
+		}, w, h)
+		ptyLines := assertBoxLinesConsistent(t, "ModalInteractivePTY", ptyOut, w, h, true)
+		if len(ptyLines) != boxH {
+			t.Fatalf("%dx%d ModalInteractivePTY: expected exact height %d, got %d", w, h, boxH, len(ptyLines))
+		}
+		if gotW := ansi.StringWidth(ptyLines[0]); gotW != boxW {
+			t.Fatalf("%dx%d ModalInteractivePTY: expected exact width %d, got %d", w, h, boxW, gotW)
+		}
+	}
+}
+
+func assertBoxLinesConsistent(t *testing.T, label, rendered string, maxW, maxH int, checkCorners bool) []string {
+	t.Helper()
+	lines := strings.Split(rendered, "\n")
+	if len(lines) > maxH {
+		t.Fatalf("%s (%dx%d): rendered %d lines exceeding height %d:\n%s", label, maxW, maxH, len(lines), maxH, ansi.Strip(rendered))
+	}
+	expectedW := ansi.StringWidth(lines[0])
+	if expectedW > maxW || expectedW == 0 {
+		t.Fatalf("%s (%dx%d): top line width %d out of bounds (max %d): %q", label, maxW, maxH, expectedW, maxW, ansi.Strip(lines[0]))
+	}
+	for i, ln := range lines {
+		if got := ansi.StringWidth(ln); got != expectedW {
+			t.Fatalf("%s (%dx%d): line %d width %d != top width %d: %q", label, maxW, maxH, i, got, expectedW, ansi.Strip(ln))
+		}
+	}
+	if checkCorners {
+		topPlain := ansi.Strip(lines[0])
+		botPlain := ansi.Strip(lines[len(lines)-1])
+		if !strings.HasPrefix(topPlain, "╭") || !strings.HasSuffix(topPlain, "╮") {
+			t.Fatalf("%s (%dx%d): broken top border corners: %q", label, maxW, maxH, topPlain)
+		}
+		if !strings.HasPrefix(botPlain, "╰") || !strings.HasSuffix(botPlain, "╯") {
+			t.Fatalf("%s (%dx%d): broken bottom border corners: %q", label, maxW, maxH, botPlain)
+		}
+	}
+	return lines
+}

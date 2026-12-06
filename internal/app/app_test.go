@@ -1247,3 +1247,49 @@ func TestTabSwitchResetsSelectionToTopAndIgnoresUntouchedSyncShift(t *testing.T)
 		t.Fatalf("expected untouched Remove cursor to remain at (0,0) after sync, got (%d,%d)", m.removeCursor, m.removeOffset)
 	}
 }
+
+func TestApplySnapshotReconcilesAURInstalledSize(t *testing.T) {
+	m := newTestModel(t, true)
+	avail := []backend.Package{
+		{
+			Key:         backend.PkgKey{Backend: "aur", Repo: "aur", Scope: "system", Name: "antigravity-manager-bin"},
+			Version:     "1.0.0-1",
+			Description: "AUR package with 0 remote size",
+		},
+		{
+			Key:         backend.PkgKey{Backend: "aur", Repo: "aur", Scope: "system", Name: "small-aur-bin"},
+			Version:     "1.0.0-1",
+			Description: "Small AUR package",
+		},
+	}
+	inst := []backend.Package{
+		{
+			Key:           backend.PkgKey{Backend: "aur", Repo: "aur", Scope: "system", Name: "antigravity-manager-bin"},
+			Version:       "1.0.0-1",
+			Installed:     true,
+			Foreign:       true,
+			InstalledSize: 520 * 1024 * 1024,
+		},
+		{
+			Key:           backend.PkgKey{Backend: "aur", Repo: "aur", Scope: "system", Name: "small-aur-bin"},
+			Version:       "1.0.0-1",
+			Installed:     true,
+			Foreign:       true,
+			InstalledSize: 12 * 1024 * 1024,
+		},
+	}
+	m.applySnapshot(avail, inst, nil)
+	if m.available[0].InstalledSize != 520*1024*1024 {
+		t.Fatalf("expected reconciled InstalledSize 520MiB on AUR available pkg, got %d", m.available[0].InstalledSize)
+	}
+
+	// Verify SIZE column renders reconciled size on Install tab and matches size-filtered queries.
+	m.availMatches = m.availIdx.Search(context.Background(), "", m.syncInstallOpts())
+	if len(m.availMatches) != 2 {
+		t.Fatalf("expected 2 AUR matches, got %d", len(m.availMatches))
+	}
+	instView := ansi.Strip(m.View().Content)
+	if !strings.Contains(instView, "520.0M") {
+		t.Fatalf("expected reconciled 520.0M size rendered on Install tab:\n%s", instView)
+	}
+}

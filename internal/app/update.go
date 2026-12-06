@@ -2128,6 +2128,9 @@ func (m *Model) applySnapshot(avail, inst []backend.Package, updates []backend.U
 				ap.ProtectReason = instPkg.ProtectReason
 			}
 			ap.Orphan = ap.Orphan || instPkg.Orphan
+			if ap.InstalledSize <= 0 && instPkg.InstalledSize > 0 {
+				ap.InstalledSize = instPkg.InstalledSize
+			}
 			if instPkg.Upgradable {
 				if ap.Key.Backend == "pacman" && ap.Version != "" && ap.InstalledVersion != "" && ap.Version == ap.InstalledVersion {
 					ap.Upgradable = false
