@@ -43,7 +43,7 @@ func (p *Provider) Available(_ context.Context) bool {
 // CheckLock reports active APT / dpkg frontend lock status.
 func (p *Provider) CheckLock(_ context.Context) backend.LockInfo {
 	for _, path := range []string{"/var/lib/dpkg/lock-frontend", "/var/lib/apt/lists/lock"} {
-		if info := backend.CheckLockFile(path); info.Locked {
+		if info := backend.CheckAdvisoryLockFile(path); info.Locked {
 			return info
 		}
 	}

@@ -709,7 +709,7 @@ func (p *Provider) BuildTx(actions []backend.TxAction, interactive bool, explici
 }
 
 func (p *Provider) buildHelperInstallSpec(helper string, targets []string, interactive bool, desc string) backend.CommandSpec {
-	args := []string{"-S", "--needed", "--aur", "--sudoloop"}
+	args := []string{"-S", "--needed", "--aur"}
 	if !interactive {
 		args = append(args, "--color", "never", "--noconfirm")
 		if helper == "yay" {
@@ -738,7 +738,7 @@ func (p *Provider) BuildSystemUpgrade(interactive bool) ([]backend.CommandSpec, 
 	if p.isRoot() {
 		return nil, fmt.Errorf("AUR upgrades (%s -Syu) cannot run as root", helper)
 	}
-	args := []string{"-Syu", "--sudoloop"}
+	args := []string{"-Syu"}
 	if !interactive {
 		args = append(args, "--color", "never", "--noconfirm")
 		if helper == "yay" {

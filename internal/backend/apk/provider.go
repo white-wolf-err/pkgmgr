@@ -46,7 +46,7 @@ func (p *Provider) Available(_ context.Context) bool {
 
 // CheckLock reports active APK database lock status.
 func (p *Provider) CheckLock(_ context.Context) backend.LockInfo {
-	return backend.CheckLockFile("/lib/apk/db/lock")
+	return backend.CheckAdvisoryLockFile("/lib/apk/db/lock")
 }
 
 func (p *Provider) readWorldSet() map[string]struct{} {

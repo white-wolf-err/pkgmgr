@@ -34,7 +34,7 @@ func (p *Provider) Available(_ context.Context) bool {
 }
 
 func (p *Provider) CheckLock(_ context.Context) backend.LockInfo {
-	return backend.CheckLockFile("/var/run/zypp.pid")
+	return backend.CheckPIDOrAdvisoryLockFile("/var/run/zypp.pid")
 }
 
 func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error) {
@@ -433,16 +433,9 @@ func (p *Provider) ApplyReorder(ctx context.Context, diff backend.RepoChangeDiff
 	for i, id := range diff.NewOrder {
 		prio := strconv.Itoa((i + 1) * 10)
 		args := []string{"--non-interactive", "mr", "-p", prio, id}
-		if os.Geteuid() != 0 {
-			_, stderr, code, err := backend.RunLocaleCmd(ctx, nil, "sudo", append([]string{"-n", "zypper"}, args...)...)
-			if err != nil || code != 0 {
-				return fmt.Errorf("zypper mr %s failed: %s", id, strings.TrimSpace(stderr))
-			}
-		} else {
-			_, stderr, code, err := backend.RunLocaleCmd(ctx, nil, "zypper", args...)
-			if err != nil || code != 0 {
-				return fmt.Errorf("zypper mr %s failed: %s", id, strings.TrimSpace(stderr))
-			}
+		_, stderr, code, err := backend.RunElevatedLocaleCmd(ctx, nil, "zypper", args...)
+		if err != nil || code != 0 {
+			return fmt.Errorf("zypper mr %s failed: %s", id, strings.TrimSpace(stderr))
 		}
 	}
 	return nil

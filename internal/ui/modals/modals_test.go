@@ -105,6 +105,69 @@ func TestRenderProgressCompletionSummaryAndRetryHint(t *testing.T) {
 	}
 }
 
+func TestRenderConfirmShowsEstimatedTransactionSpace(t *testing.T) {
+	th := theme.New(config.ThemeTerminal, config.IconUnicode, true)
+	items := make([]backend.DryRunItem, 8)
+	for i := range items {
+		items[i] = backend.DryRunItem{
+			Key:     backend.PkgKey{Name: "dependency"},
+			Version: "1.0",
+		}
+	}
+
+	out := ansi.Strip(RenderConfirm(th, ConfirmState{
+		Actions: []backend.TxAction{{
+			Op:  backend.OpInstall,
+			Pkg: backend.Package{Key: backend.PkgKey{Name: "app"}, Version: "1.0"},
+		}},
+		Commands: []backend.CommandSpec{{Name: "apt-get", Args: []string{"install", "app"}}},
+		DryRun:   backend.DryRunResult{Items: items, NetDownloadBytes: 12 * 1024 * 1024},
+		SizeEstimate: SizeEstimate{
+			InstallBytes:    500 * 1024 * 1024,
+			RemoveBytes:     200 * 1024 * 1024,
+			InstallComplete: true,
+			RemoveComplete:  true,
+			Available:       true,
+		},
+	}, 100, 34))
+
+	for _, want := range []string{
+		"Download size:",
+		"Install size: ~500.00 MiB",
+		"Remove size:  ~200.00 MiB",
+		"Net disk space change: ~+300.00 MiB",
+		"Enter execute",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in confirmation output:\n%s", want, out)
+		}
+	}
+}
+
+func TestTransactionModalsExpandOnWideTerminals(t *testing.T) {
+	th := theme.New(config.ThemeTerminal, config.IconUnicode, true)
+	progress := RenderProgress(th, ProgressState{
+		Running: true,
+		Phase:   "installing a package with a long name",
+	}, 160, 34)
+	progressLines := assertBoxLinesConsistent(t, "wide RenderProgress", progress, 160, 34, true)
+	if got := ansi.StringWidth(progressLines[0]); got != 138 {
+		t.Fatalf("wide progress modal width = %d, want 138", got)
+	}
+
+	confirm := RenderConfirm(th, ConfirmState{
+		Actions: []backend.TxAction{{
+			Op:  backend.OpInstall,
+			Pkg: backend.Package{Key: backend.PkgKey{Name: "package-with-a-long-name"}, Version: "1.0"},
+		}},
+		Commands: []backend.CommandSpec{{Name: "dnf", Args: []string{"install", "package-with-a-long-name"}}},
+	}, 160, 34)
+	confirmLines := assertBoxLinesConsistent(t, "wide RenderConfirm", confirm, 160, 34, true)
+	if got := ansi.StringWidth(confirmLines[0]); got != 138 {
+		t.Fatalf("wide confirmation modal width = %d, want 138", got)
+	}
+}
+
 func TestRenderInteractivePTYCompletionSummaryFitsBounds(t *testing.T) {
 	th := theme.New(config.ThemeTerminal, config.IconUnicode, true)
 	res := &runner.TxResult{

@@ -15,21 +15,31 @@ import (
 
 // ConfirmState holds pre-flight summary data for the transaction confirmation dialog.
 type ConfirmState struct {
-	Actions          []backend.TxAction
-	SysUpgrade       bool
-	Commands         []backend.CommandSpec
-	DryRun           backend.DryRunResult
-	DryRunLoading    bool
-	Interactive      bool
-	DryRunFlag       bool
-	HasProtected     bool
-	ProtectedInput   textinput.Model
-	ProtectedErr     string
+	Actions        []backend.TxAction
+	SysUpgrade     bool
+	Commands       []backend.CommandSpec
+	DryRun         backend.DryRunResult
+	SizeEstimate   SizeEstimate
+	DryRunLoading  bool
+	Interactive    bool
+	DryRunFlag     bool
+	HasProtected   bool
+	ProtectedInput textinput.Model
+	ProtectedErr   string
+}
+
+// SizeEstimate summarizes package footprint changes from available metadata.
+type SizeEstimate struct {
+	InstallBytes    int64
+	RemoveBytes     int64
+	InstallComplete bool
+	RemoveComplete  bool
+	Available       bool
 }
 
 // RenderConfirm renders the transaction review dialog before execution.
 func RenderConfirm(th theme.Theme, st ConfirmState, width, height int) string {
-	maxW := min(max(48, width-6), 86)
+	maxW := min(max(48, width-6), 138)
 	var b strings.Builder
 
 	title := "Confirm Transaction"
@@ -53,7 +63,7 @@ func RenderConfirm(th theme.Theme, st ConfirmState, width, height int) string {
 			}
 			b.WriteString(line + "\n")
 		case backend.OpUpgrade:
-			line := th.BadgeUpdate.Render("  ~ "+a.Pkg.Key.Target(true))
+			line := th.BadgeUpdate.Render("  ~ " + a.Pkg.Key.Target(true))
 			if a.Pkg.InstalledVersion != "" && a.Pkg.Version != "" {
 				line += " " + th.Muted.Render(a.Pkg.InstalledVersion+" -> "+a.Pkg.Version)
 			}
@@ -68,6 +78,9 @@ func RenderConfirm(th theme.Theme, st ConfirmState, width, height int) string {
 		if len(st.DryRun.Items) > 0 {
 			b.WriteString(th.Muted.Render(fmt.Sprintf("Resolved targets (%d):", len(st.DryRun.Items))) + "\n")
 			limit := min(8, len(st.DryRun.Items))
+			if st.SizeEstimate.Available {
+				limit = min(5, len(st.DryRun.Items))
+			}
 			for i := 0; i < limit; i++ {
 				it := st.DryRun.Items[i]
 				label := it.Key.Name
@@ -83,8 +96,20 @@ func RenderConfirm(th theme.Theme, st ConfirmState, width, height int) string {
 		if st.DryRun.NetDownloadBytes > 0 {
 			b.WriteString(th.BadgeInfo.Render("Download size: ") + arch.FormatBytes(st.DryRun.NetDownloadBytes) + "\n")
 		}
-		if st.DryRun.NetInstalledDeltaBytes != 0 {
-			b.WriteString(th.BadgeInfo.Render("Net space change: ") + arch.FormatBytes(st.DryRun.NetInstalledDeltaBytes) + "\n")
+		if st.SizeEstimate.Available {
+			b.WriteString(th.BadgeInfo.Render("Install size: ") + formatEstimatedSize(st.SizeEstimate.InstallBytes, st.SizeEstimate.InstallComplete) + "\n")
+			b.WriteString(th.BadgeInfo.Render("Remove size:  ") + formatEstimatedSize(st.SizeEstimate.RemoveBytes, st.SizeEstimate.RemoveComplete) + "\n")
+			final := "incomplete estimate"
+			if st.SizeEstimate.InstallComplete && st.SizeEstimate.RemoveComplete {
+				delta := st.SizeEstimate.InstallBytes - st.SizeEstimate.RemoveBytes
+				sign := "+"
+				if delta < 0 {
+					sign = "-"
+					delta = -delta
+				}
+				final = "~" + sign + arch.FormatBytes(delta)
+			}
+			b.WriteString(th.BadgeInfo.Render("Net disk space change: ") + final + "\n")
 		}
 		for _, w := range st.DryRun.Warnings {
 			if w != "" {
@@ -134,4 +159,14 @@ func RenderConfirm(th theme.Theme, st ConfirmState, width, height int) string {
 		content = strings.Join(lines, "\n")
 	}
 	return th.ModalBox.Width(maxW).Render(content)
+}
+
+func formatEstimatedSize(size int64, complete bool) string {
+	if !complete {
+		if size > 0 {
+			return "at least " + arch.FormatBytes(size)
+		}
+		return "unavailable"
+	}
+	return "~" + arch.FormatBytes(size)
 }

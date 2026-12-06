@@ -30,6 +30,7 @@ type cacheLoadedMsg struct {
 }
 
 type primarySyncedMsg struct {
+	gen       uint64
 	available []backend.Package
 	installed []backend.Package
 	repos     []backend.RepoInfo
@@ -37,6 +38,7 @@ type primarySyncedMsg struct {
 }
 
 type catalogSyncedMsg struct {
+	gen       uint64
 	available []backend.Package
 	installed []backend.Package
 	updates   []backend.UpdateItem
@@ -182,6 +184,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.startPrimarySyncCmd()
 
 	case primarySyncedMsg:
+		if msg.gen != m.syncGen {
+			return m, nil
+		}
 		if msg.err == nil && (len(msg.available) > 0 || len(msg.installed) > 0) {
 			m.repos = msg.repos
 			m.origRepoOrder = make([]string, len(msg.repos))
@@ -192,11 +197,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.available = msg.available
 			m.installed = msg.installed
 			m.rebuildInstallChips(msg.repos)
-			m.applySnapshot(msg.available, msg.installed, nil)
+			m.applySnapshot(msg.available, msg.installed, filterUpdatesByInstalled(m.updates, msg.installed))
 		}
-		return m, tea.Batch(m.inspectSelectedCmd(), m.execFullSyncCmd())
+		return m, tea.Batch(m.inspectSelectedCmd(), m.execFullSyncCmd(msg.gen))
 
 	case catalogSyncedMsg:
+		if msg.gen != m.syncGen {
+			return m, nil
+		}
 		m.syncing = false
 		if msg.err != nil {
 			m.statusMsg = "Sync warning: " + msg.err.Error()
@@ -216,7 +224,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.opts.InitialStatus != "" {
 			// Preserve explicit CLI warning (e.g. missing AUR helper notice).
 			m.statusMsg = m.opts.InitialStatus
-		} else {
+		} else if strings.HasPrefix(m.statusMsg, "Sync warning:") {
 			m.statusMsg = ""
 		}
 		return m, m.inspectSelectedCmd()
@@ -254,6 +262,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.confirm.DryRun.Warnings = append(m.confirm.DryRun.Warnings, msg.err.Error())
 			} else {
 				m.confirm.DryRun = msg.res
+				m.confirm.SizeEstimate = estimateDryRunSizes(msg.res, m.confirm.Actions, m.available, m.installed)
 			}
 		}
 		return m, nil
@@ -281,26 +290,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.progress.Processed = m.progress.TotalPackages
 			}
 			if !m.opts.DryRun {
-				m.queue = make(map[string]backend.TxAction)
-				m.sysUpgrade = false
-				if m.cacheStore != nil {
-					_ = m.cacheStore.Invalidate()
-				}
+				m.finishSuccessfulTx(res)
 				runner.NotifyDesktop(m.caps, appmeta.Name, "Transaction completed successfully.")
-				return m, m.startSyncCmd()
+				return m, m.forceSyncAfterMutationCmd()
 			}
 		} else if !res.UserAborted && runner.IsAuthFailure(res.Lines) {
 			wasEmptyPass := m.sudoPass == ""
 			m.sudoPass = ""
-			if wasEmptyPass && len(m.pendingSpecs) > 0 {
+			if (wasEmptyPass || m.sudoRetryCount < 1) && len(m.pendingSpecs) > 0 {
 				if m.pendingAction == "" {
 					m.pendingAction = "tx"
 				}
+				if !wasEmptyPass {
+					m.sudoRetryCount++
+					m.sudoErr = "Sudo authentication failed — please re-enter password."
+				} else {
+					m.sudoErr = "Sudo password required to execute transaction."
+				}
 				m.modal = ModalSudoPrompt
-				m.sudoErr = "Sudo password required to execute transaction."
 				m.sudoInput.SetValue("")
 				return m, m.sudoInput.Focus()
 			}
+		} else if !m.opts.DryRun && !res.UserAborted {
+			m.reconcileFailedTxOutput(res.Lines)
+			return m, m.forceSyncAfterMutationCmd()
 		}
 		return m, nil
 
@@ -324,21 +337,54 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.tracker.RecordInstant(msg.op, msg.op, "non_interactive", status, msg.command, msg.targets, msg.packages, msg.err == nil, errStr)
 		}
 		if msg.err != nil {
+			if runner.IsAuthFailure([]string{msg.err.Error()}) {
+				wasEmptyPass := m.sudoPass == ""
+				m.sudoPass = ""
+				if wasEmptyPass || m.sudoRetryCount < 1 {
+					if !wasEmptyPass {
+						m.sudoRetryCount++
+						m.sudoErr = "Sudo authentication failed — please re-enter password."
+					} else {
+						m.sudoErr = "Sudo password required to apply repository changes."
+					}
+					if msg.op == "repo_rollback" {
+						m.pendingAction = "repo_rollback"
+					} else {
+						m.pendingAction = "repo_apply"
+					}
+					m.modal = ModalSudoPrompt
+					m.sudoInput.SetValue("")
+					return m, m.sudoInput.Focus()
+				}
+			}
 			m.statusMsg = "Repo update failed: " + msg.err.Error()
 			return m, nil
 		}
+		m.sudoRetryCount = 0
 		m.modal = ModalNone
 		m.statusMsg = msg.msg
-		if m.cacheStore != nil {
-			_ = m.cacheStore.Invalidate()
+		m.origRepoOrder = make([]string, len(m.repos))
+		for i, r := range m.repos {
+			m.origRepoOrder[i] = r.ID
 		}
-		return m, m.startSyncCmd()
+		m.reposDirty = false
+		m.detailCache = make(map[string]backend.Package)
+		m.applyPreferredRepoPriority()
+		m.rebuildInstallChips(m.repos)
+		m.refreshCatalogIndexesAndMatches()
+		m.installCursor, m.installOffset = 0, 0
+		m.updateListLengthsAndClamp()
+		return m, m.forceSyncAfterMutationCmd()
 
 	case sudoAuthMsg:
+		m.sudoChecking = false
+		if m.modal != ModalSudoPrompt {
+			return m, nil
+		}
 		if msg.err != nil {
 			m.sudoErr = msg.err.Error()
 			m.sudoInput.SetValue("")
-			return m, nil
+			return m, m.sudoInput.Focus()
 		}
 		m.modal = ModalNone
 		m.sudoErr = ""
@@ -395,13 +441,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			runner.RecordHistory(m.history, "interactive_pty", "interactive transaction", m.ptyTargets, runner.TxResult{Success: true, AppliedPackages: m.ptyTargets})
 		}
 		m.activeTxRunID = ""
-		m.queue = make(map[string]backend.TxAction)
-		m.sysUpgrade = false
-		if m.cacheStore != nil {
-			_ = m.cacheStore.Invalidate()
-		}
+		m.finishSuccessfulTx(runner.TxResult{Success: true, AppliedPackages: m.ptyTargets})
 		m.statusMsg = "Interactive transaction complete."
-		return m, m.startSyncCmd()
+		return m, m.forceSyncAfterMutationCmd()
 
 	case ptyStreamMsg:
 		if m.modal == ModalInteractivePTY && m.interactiveSess != nil {
@@ -529,7 +571,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.showPreview = !m.showPreview
 		return m, nil
 	case "ctrl+r", "R":
-		return m, m.startSyncCmd()
+		return m, m.forceSyncAfterMutationCmd()
 	case "1":
 		return m.switchTab(components.TabInstall)
 	case "2":
@@ -727,11 +769,18 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.C
 		switch key {
 		case "esc":
 			m.modal = ModalNone
+			m.sudoChecking = false
+			m.sudoRetryCount = 0
 			m.sudoErr = ""
 			m.sudoInput.SetValue("")
 			return m, nil
 		case "enter":
+			if m.sudoChecking {
+				return m, nil
+			}
 			pw := m.sudoInput.Value()
+			m.sudoChecking = true
+			m.sudoErr = "Verifying credentials..."
 			return m, func() tea.Msg {
 				err := runner.ValidateSudoPassword(context.Background(), pw)
 				return sudoAuthMsg{pw: pw, err: err}
@@ -760,6 +809,10 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.C
 		}
 		if key == "enter" || key == "esc" || key == "q" {
 			m.modal = ModalNone
+			m.quickQueueKey = ""
+			m.quickSysUpgrade = false
+			m.pruneStaleQueue()
+			return m, m.inspectSelectedCmd()
 		}
 		return m, nil
 
@@ -808,6 +861,14 @@ func (m Model) handleConfirmKey(msg tea.KeyPressMsg, key string) (tea.Model, tea
 	switch key {
 	case "esc":
 		m.modal = ModalNone
+		if m.quickQueueKey != "" {
+			delete(m.queue, m.quickQueueKey)
+			m.quickQueueKey = ""
+		}
+		if m.quickSysUpgrade {
+			m.sysUpgrade = false
+			m.quickSysUpgrade = false
+		}
 		return m, nil
 	case "i":
 		if !m.confirm.HasProtected || !m.confirm.ProtectedInput.Focused() {
@@ -872,29 +933,16 @@ func (m Model) handleSettingsKey(key string) (tea.Model, tea.Cmd) {
 		if needResync {
 			m.detailCache = make(map[string]backend.Package)
 			m.rebuildInstallChips(m.repos)
-			return m, m.startSyncCmd()
+			return m, m.forceSyncAfterMutationCmd()
 		}
 		if needResort {
+			m.detailCache = make(map[string]backend.Package)
+			if m.cacheStore != nil {
+				_ = m.cacheStore.Invalidate()
+			}
 			m.applyPreferredRepoPriority()
-			m.availIdx = search.NewIndex(m.available)
-			m.instIdx = search.NewIndex(m.installed)
 			m.rebuildInstallChips(m.repos)
-			if m.installCancel != nil {
-				m.installCancel()
-				m.installCancel = nil
-			}
-			if m.removeCancel != nil {
-				m.removeCancel()
-				m.removeCancel = nil
-			}
-			m.installGen++
-			m.removeGen++
-			if m.availIdx != nil {
-				m.availMatches = m.availIdx.Search(context.Background(), m.installInput.Value(), m.syncInstallOpts())
-			}
-			if m.instIdx != nil {
-				m.instMatches = m.filterRemoveMatches(context.Background(), m.removeInput.Value())
-			}
+			m.refreshCatalogIndexesAndMatches()
 			m.installCursor, m.installOffset = 0, 0
 			m.removeCursor, m.removeOffset = 0, 0
 			m.updateListLengthsAndClamp()
@@ -1296,16 +1344,20 @@ func (m Model) handlePrimaryEnter() (tea.Model, tea.Cmd) {
 	switch m.activeTab {
 	case components.TabInstall:
 		if pkg := m.selectedInstallPkg(); pkg != nil {
-			m.queue[pkg.Key.String()] = backend.TxAction{Op: backend.OpInstall, Pkg: *pkg}
+			k := pkg.Key.String()
+			m.queue[k] = backend.TxAction{Op: backend.OpInstall, Pkg: *pkg}
+			m.quickQueueKey = k
 			return m.openConfirmFromQueue()
 		}
 	case components.TabRemove:
 		if pkg := m.selectedRemovePkg(); pkg != nil {
-			m.queue[pkg.Key.String()] = backend.TxAction{
+			k := pkg.Key.String()
+			m.queue[k] = backend.TxAction{
 				Op:          backend.OpRemove,
 				Pkg:         *pkg,
 				RemoveFlags: m.cfg.General.RemoveFlags,
 			}
+			m.quickQueueKey = k
 			return m.openConfirmFromQueue()
 		}
 	case components.TabUpdates:
@@ -1317,6 +1369,9 @@ func (m Model) handlePrimaryEnter() (tea.Model, tea.Cmd) {
 }
 
 func (m Model) openSystemUpgradeConfirm() (tea.Model, tea.Cmd) {
+	if !m.sysUpgrade {
+		m.quickSysUpgrade = true
+	}
 	m.sysUpgrade = true
 	return m.openConfirmFromQueue()
 }
@@ -1333,6 +1388,7 @@ func (m Model) openConfirmFromQueue() (tea.Model, tea.Cmd) {
 	m.confirm.Actions = actions
 	m.confirm.SysUpgrade = m.sysUpgrade
 	m.confirm.DryRun = backend.DryRunResult{}
+	m.confirm.SizeEstimate = modals.SizeEstimate{}
 	m.confirm.DryRunLoading = true
 	m.confirm.Interactive = m.isInteractiveDefault()
 	m.confirm.DryRunFlag = m.opts.DryRun
@@ -1357,6 +1413,159 @@ func (m Model) openConfirmFromQueue() (tea.Model, tea.Cmd) {
 		return dryRunDoneMsg{res: res, err: err}
 	}
 	return m, tea.Batch(focusCmd, dryCmd)
+}
+
+func estimateDryRunSizes(result backend.DryRunResult, actions []backend.TxAction, available, installed []backend.Package) modals.SizeEstimate {
+	estimate := modals.SizeEstimate{InstallComplete: true, RemoveComplete: true}
+	resolved := make(map[string]bool)
+	hasInstall, hasRemove := false, false
+	var addRemove func(backend.PkgKey, string, int64)
+
+	addInstall := func(pkg backend.PkgKey, version string, fallback int64, upgrade bool) {
+		target, ok := findEstimatePackage(available, pkg, version)
+		size := fallback
+		if ok && target.InstalledSize > 0 {
+			size = target.InstalledSize
+		}
+		if size > 0 {
+			estimate.InstallBytes += size
+			estimate.Available = true
+		} else {
+			estimate.InstallComplete = false
+		}
+		if upgrade {
+			addRemove(pkg, "", 0)
+		}
+	}
+	addRemove = func(pkg backend.PkgKey, version string, fallback int64) {
+		removed, ok := findEstimatePackage(installed, pkg, version)
+		size := fallback
+		if ok && removed.InstalledSize > 0 {
+			size = removed.InstalledSize
+		}
+		if size > 0 {
+			estimate.RemoveBytes += size
+			estimate.Available = true
+		} else {
+			estimate.RemoveComplete = false
+		}
+	}
+
+	for _, item := range result.Items {
+		category, isUpgrade, ok := estimateAction(item.Action)
+		if !ok {
+			continue
+		}
+		resolved[estimateActionKey(item.Key, category)] = true
+		switch category {
+		case "install":
+			hasInstall = true
+			fallback := estimateActionPackage(actions, item.Key, category)
+			addInstall(item.Key, estimateTargetVersion(item.Version), fallback.InstalledSize, isUpgrade)
+			if isUpgrade {
+				hasRemove = true
+			}
+		case "remove":
+			hasRemove = true
+			fallback := estimateActionPackage(actions, item.Key, category)
+			addRemove(item.Key, item.Version, fallback.InstalledSize)
+		}
+	}
+
+	for _, action := range actions {
+		switch action.Op {
+		case backend.OpInstall, backend.OpUpgrade:
+			hasInstall = true
+			category := "install"
+			if resolved[estimateActionKey(action.Pkg.Key, category)] {
+				continue
+			}
+			isUpgrade := action.Op == backend.OpUpgrade
+			addInstall(action.Pkg.Key, action.Pkg.Version, action.Pkg.InstalledSize, isUpgrade)
+			if isUpgrade {
+				hasRemove = true
+			}
+		case backend.OpRemove:
+			hasRemove = true
+			if resolved[estimateActionKey(action.Pkg.Key, "remove")] {
+				continue
+			}
+			addRemove(action.Pkg.Key, action.Pkg.Version, action.Pkg.InstalledSize)
+		case backend.OpSystemUpgrade:
+			hasInstall = true
+		}
+	}
+
+	if len(result.Warnings) > 0 || len(result.BlockingErrors) > 0 {
+		if hasInstall {
+			estimate.InstallComplete = false
+		}
+		if hasRemove {
+			estimate.RemoveComplete = false
+		}
+	}
+	return estimate
+}
+
+func estimateAction(action string) (category string, upgrade bool, ok bool) {
+	switch strings.ToLower(action) {
+	case "install":
+		return "install", false, true
+	case "upgrade", "flatpak-upgrade":
+		return "install", true, true
+	case "remove", "purge":
+		return "remove", false, true
+	default:
+		return "", false, false
+	}
+}
+
+func estimateTargetVersion(version string) string {
+	if _, target, ok := strings.Cut(version, " -> "); ok {
+		return target
+	}
+	return version
+}
+
+func estimateActionKey(key backend.PkgKey, category string) string {
+	return key.Backend + "\x00" + key.Scope + "\x00" + key.Name + "\x00" + category
+}
+
+func estimateActionPackage(actions []backend.TxAction, key backend.PkgKey, category string) backend.Package {
+	for _, action := range actions {
+		actionCategory := "install"
+		if action.Op == backend.OpRemove {
+			actionCategory = "remove"
+		} else if action.Op != backend.OpInstall && action.Op != backend.OpUpgrade {
+			continue
+		}
+		if actionCategory == category && estimateActionKey(action.Pkg.Key, category) == estimateActionKey(key, category) {
+			return action.Pkg
+		}
+	}
+	return backend.Package{}
+}
+
+func findEstimatePackage(packages []backend.Package, key backend.PkgKey, version string) (backend.Package, bool) {
+	var best backend.Package
+	bestScore := -1
+	for _, pkg := range packages {
+		if pkg.Key.Name != key.Name ||
+			(key.Backend != "" && pkg.Key.Backend != key.Backend) ||
+			(key.Scope != "" && pkg.Key.Scope != key.Scope) ||
+			(version != "" && pkg.Version != version) {
+			continue
+		}
+		score := 0
+		if key.Repo != "" && pkg.Key.Repo == key.Repo {
+			score += 2
+		}
+		if score > bestScore {
+			best = pkg
+			bestScore = score
+		}
+	}
+	return best, bestScore >= 0
 }
 
 func (m *Model) rebuildConfirmCommands() {
@@ -1774,19 +1983,28 @@ func (m Model) applyInteractiveFinished(res runner.TxResult) (tea.Model, tea.Cmd
 	m.txCancel = nil
 	m.activeTxRunID = ""
 	if res.Success {
-		m.queue = make(map[string]backend.TxAction)
-		m.sysUpgrade = false
-		if m.cacheStore != nil {
-			_ = m.cacheStore.Invalidate()
+		if !m.opts.DryRun {
+			m.finishSuccessfulTx(res)
+			runner.NotifyDesktop(m.caps, appmeta.Name, "Interactive transaction completed successfully.")
+			m.statusMsg = "Interactive transaction complete."
+			return m, m.forceSyncAfterMutationCmd()
 		}
-		runner.NotifyDesktop(m.caps, appmeta.Name, "Interactive transaction completed successfully.")
 		m.statusMsg = "Interactive transaction complete."
-		return m, m.startSyncCmd()
+		return m, nil
 	}
 	if res.UserAborted {
 		m.statusMsg = "Interactive transaction interrupted."
-	} else {
-		m.statusMsg = "Interactive command failed: " + res.ErrorSummary
+		if m.interactiveSess != nil {
+			m.reconcileFailedTxOutput(res.Lines)
+		}
+		return m, m.forceSyncAfterMutationCmd()
+	}
+	m.statusMsg = "Interactive command failed: " + res.ErrorSummary
+	if !m.opts.DryRun {
+		if m.interactiveSess != nil {
+			m.reconcileFailedTxOutput(res.Lines)
+		}
+		return m, m.forceSyncAfterMutationCmd()
 	}
 	return m, nil
 }
@@ -1842,6 +2060,10 @@ func (m Model) handleInteractiveModalKey(msg tea.KeyPressMsg, key string) (tea.M
 		m.ptyScroll = 0
 		m.ptySummary = ""
 		m.modal = ModalNone
+		m.quickQueueKey = ""
+		m.quickSysUpgrade = false
+		m.pruneStaleQueue()
+		return m, m.inspectSelectedCmd()
 	case "ctrl+c":
 		m.interactiveSess.Close()
 		m.interactiveSess = nil
@@ -1849,6 +2071,10 @@ func (m Model) handleInteractiveModalKey(msg tea.KeyPressMsg, key string) (tea.M
 		m.ptyScroll = 0
 		m.ptySummary = ""
 		m.modal = ModalNone
+		m.quickQueueKey = ""
+		m.quickSysUpgrade = false
+		m.pruneStaleQueue()
+		return m, m.inspectSelectedCmd()
 	}
 	return m, nil
 }
@@ -1929,12 +2155,29 @@ func (m *Model) startPrimarySyncCmd() tea.Cmd {
 	if m.syncing {
 		return nil
 	}
+	return m.runPrimaryOrFullSync(false)
+}
+
+func (m *Model) forceSyncAfterMutationCmd() tea.Cmd {
+	m.detailCache = make(map[string]backend.Package)
+	if m.cacheStore != nil {
+		_ = m.cacheStore.Invalidate()
+	}
+	return m.runPrimaryOrFullSync(true)
+}
+
+func (m *Model) runPrimaryOrFullSync(force bool) tea.Cmd {
+	if force {
+		m.syncGen++
+	}
+	gen := m.syncGen
 	m.syncing = true
 	if mp, ok := m.provider.(*backend.MultiProvider); ok {
 		return tea.Batch(m.syncSpinner.Tick, func() tea.Msg {
 			ctx := context.Background()
 			avail, inst, repos, err := mp.ListPrimaryCatalog(ctx, m.repoManager)
 			return primarySyncedMsg{
+				gen:       gen,
 				available: avail,
 				installed: inst,
 				repos:     repos,
@@ -1942,7 +2185,7 @@ func (m *Model) startPrimarySyncCmd() tea.Cmd {
 			}
 		})
 	}
-	return tea.Batch(m.syncSpinner.Tick, m.execFullSyncCmd())
+	return tea.Batch(m.syncSpinner.Tick, m.execFullSyncCmd(gen))
 }
 
 func (m *Model) startSyncCmd() tea.Cmd {
@@ -1950,10 +2193,10 @@ func (m *Model) startSyncCmd() tea.Cmd {
 		return nil
 	}
 	m.syncing = true
-	return tea.Batch(m.syncSpinner.Tick, m.execFullSyncCmd())
+	return tea.Batch(m.syncSpinner.Tick, m.execFullSyncCmd(m.syncGen))
 }
 
-func (m *Model) execFullSyncCmd() tea.Cmd {
+func (m *Model) execFullSyncCmd(gen uint64) tea.Cmd {
 	return func() tea.Msg {
 		ctx := context.Background()
 		var (
@@ -1978,7 +2221,7 @@ func (m *Model) execFullSyncCmd() tea.Cmd {
 			}
 		}
 		if err != nil {
-			return catalogSyncedMsg{err: err}
+			return catalogSyncedMsg{gen: gen, err: err}
 		}
 
 		if m.cacheStore != nil {
@@ -1998,6 +2241,7 @@ func (m *Model) execFullSyncCmd() tea.Cmd {
 		}
 
 		return catalogSyncedMsg{
+			gen:       gen,
 			available: avail,
 			installed: inst,
 			updates:   updates,
@@ -2097,6 +2341,9 @@ func (m *Model) applySnapshot(avail, inst []backend.Package, updates []backend.U
 	// syncs and cached snapshots always show accurate status badges in Install.
 	for i := range m.available {
 		ap := &m.available[i]
+		ap.Installed = false
+		ap.InstalledVersion = ""
+		ap.Upgradable = false
 		var instPkg backend.Package
 		var foundInst bool
 		if ip, ok := instByKey[ap.Key.String()]; ok {
@@ -2150,10 +2397,8 @@ func (m *Model) applySnapshot(avail, inst []backend.Package, updates []backend.U
 		}
 	}
 
-	m.availIdx = search.NewIndex(m.available)
-	m.instIdx = search.NewIndex(m.installed)
-	m.availMatches = m.availIdx.Search(context.Background(), m.installInput.Value(), m.syncInstallOpts())
-	m.instMatches = m.filterRemoveMatches(context.Background(), m.removeInput.Value())
+	m.refreshCatalogIndexesAndMatches()
+	m.pruneStaleQueue()
 
 	if prevAvailKey.Name != "" {
 		m.installCursor = restoreMatchCursor(m.available, m.availMatches, prevAvailKey)
@@ -2181,6 +2426,344 @@ func (m *Model) applySnapshot(avail, inst []backend.Package, updates []backend.U
 		m.updatesCursor, m.updatesOffset = 0, 0
 	}
 	m.updateListLengthsAndClamp()
+}
+
+func (m *Model) refreshCatalogIndexesAndMatches() {
+	if m.installCancel != nil {
+		m.installCancel()
+		m.installCancel = nil
+	}
+	if m.removeCancel != nil {
+		m.removeCancel()
+		m.removeCancel = nil
+	}
+	m.installGen++
+	m.removeGen++
+	m.availIdx = search.NewIndex(m.available)
+	m.instIdx = search.NewIndex(m.installed)
+	m.availMatches = m.availIdx.Search(context.Background(), m.installInput.Value(), m.syncInstallOpts())
+	m.instMatches = m.filterRemoveMatches(context.Background(), m.removeInput.Value())
+}
+
+func (m *Model) clearCompletedTxState() {
+	m.queue = make(map[string]backend.TxAction)
+	m.sysUpgrade = false
+	m.quickQueueKey = ""
+	m.quickSysUpgrade = false
+	m.sudoRetryCount = 0
+	m.confirm.Actions = nil
+	m.confirm.SysUpgrade = false
+	m.confirm.Commands = nil
+	m.pendingSpecs = nil
+	m.pendingTarget = nil
+	m.pendingAction = ""
+	m.pendingRetry = txRetryOrigin{}
+	m.detailCache = make(map[string]backend.Package)
+}
+
+func (m *Model) finishSuccessfulTx(res runner.TxResult) {
+	actions := append([]backend.TxAction(nil), m.pendingRetry.actions...)
+	sysUpd := m.pendingRetry.sysUpgrade
+	var orphans []string
+	if m.pendingRetry.kind == txSourceCleanupOrphans {
+		orphans = append([]string(nil), m.pendingRetry.cleanupPkgs...)
+	}
+	if len(actions) == 0 && !sysUpd && len(m.queue) > 0 {
+		for _, a := range m.queue {
+			actions = append(actions, a)
+		}
+		sysUpd = m.sysUpgrade
+	}
+	m.clearCompletedTxState()
+	m.applyOptimisticTxOutcome(actions, sysUpd, orphans, res.AppliedPackages)
+}
+
+func (m *Model) applyOptimisticTxOutcome(actions []backend.TxAction, sysUpgrade bool, cleanupOrphans []string, applied []string) {
+	removedKeys := make(map[string]bool)
+	removedNames := make(map[string]bool)
+	installedByKey := make(map[string]backend.Package)
+	installedByName := make(map[string]backend.Package)
+
+	for _, a := range actions {
+		switch a.Op {
+		case backend.OpRemove:
+			removedKeys[a.Pkg.Key.String()] = true
+			if a.Pkg.Key.Name != "" {
+				removedNames[a.Pkg.Key.Name] = true
+			}
+		case backend.OpInstall, backend.OpUpgrade:
+			p := a.Pkg
+			p.Installed = true
+			p.Upgradable = false
+			if p.Version != "" {
+				p.InstalledVersion = p.Version
+			}
+			if p.Reason == backend.ReasonUnknown {
+				p.Reason = backend.ReasonExplicit
+			}
+			installedByKey[p.Key.String()] = p
+			if p.Key.Name != "" {
+				installedByName[p.Key.Name] = p
+			}
+		case backend.OpSystemUpgrade:
+			sysUpgrade = true
+		}
+	}
+	for _, orph := range cleanupOrphans {
+		if orph != "" {
+			removedNames[orph] = true
+		}
+	}
+	for _, item := range applied {
+		switch {
+		case strings.HasPrefix(item, "-"):
+			name := strings.TrimPrefix(item, "-")
+			if slash := strings.LastIndexByte(name, '/'); slash >= 0 {
+				name = name[slash+1:]
+			}
+			if name != "" {
+				removedNames[name] = true
+			}
+		case strings.HasPrefix(item, "+"), strings.HasPrefix(item, "~"):
+			name := item[1:]
+			if slash := strings.LastIndexByte(name, '/'); slash >= 0 {
+				name = name[slash+1:]
+			}
+			if name != "" && !installedByName[name].Installed {
+				installedByName[name] = backend.Package{
+					Key:       backend.PkgKey{Name: name},
+					Installed: true,
+					Reason:    backend.ReasonExplicit,
+				}
+			}
+		}
+	}
+
+	nextInst := make([]backend.Package, 0, len(m.installed)+len(installedByKey))
+	seenInst := make(map[string]bool, len(m.installed))
+	for _, ip := range m.installed {
+		if removedKeys[ip.Key.String()] || removedNames[ip.Key.Name] {
+			continue
+		}
+		if up, ok := installedByKey[ip.Key.String()]; ok {
+			if up.Version != "" {
+				ip.Version = up.Version
+				ip.InstalledVersion = up.Version
+			}
+			ip.Upgradable = false
+		} else if up, ok := installedByName[ip.Key.Name]; ok && (up.Key.Backend == "" || up.Key.Backend == ip.Key.Backend) {
+			if up.Version != "" {
+				ip.Version = up.Version
+				ip.InstalledVersion = up.Version
+			}
+			ip.Upgradable = false
+		} else if sysUpgrade && ip.Upgradable {
+			ip.Upgradable = false
+		}
+		seenInst[ip.Key.String()] = true
+		seenInst[ip.Key.Backend+"\x00"+ip.Key.Name] = true
+		nextInst = append(nextInst, ip)
+	}
+	for _, p := range installedByKey {
+		if seenInst[p.Key.String()] || seenInst[p.Key.Backend+"\x00"+p.Key.Name] {
+			continue
+		}
+		seenInst[p.Key.String()] = true
+		nextInst = append(nextInst, p)
+	}
+	m.installed = nextInst
+
+	for i := range m.available {
+		ap := &m.available[i]
+		if removedKeys[ap.Key.String()] || removedNames[ap.Key.Name] {
+			ap.Installed = false
+			ap.InstalledVersion = ""
+			ap.Upgradable = false
+			ap.Orphan = false
+			continue
+		}
+		if _, ok := installedByKey[ap.Key.String()]; ok {
+			ap.Installed = true
+			if ap.Version != "" {
+				ap.InstalledVersion = ap.Version
+			}
+			ap.Upgradable = false
+			continue
+		}
+		if p, ok := installedByName[ap.Key.Name]; ok && (p.Key.Backend == "" || p.Key.Backend == ap.Key.Backend) {
+			ap.Installed = true
+			if ap.Version != "" {
+				ap.InstalledVersion = ap.Version
+			}
+			ap.Upgradable = false
+		} else if sysUpgrade && ap.Upgradable {
+			if ap.Version != "" {
+				ap.InstalledVersion = ap.Version
+			}
+			ap.Upgradable = false
+		}
+	}
+
+	if sysUpgrade {
+		m.updates = nil
+	} else if len(removedNames) > 0 || len(installedByName) > 0 {
+		nextUpd := make([]backend.UpdateItem, 0, len(m.updates))
+		for _, u := range m.updates {
+			if removedKeys[u.Key.String()] || removedNames[u.Key.Name] {
+				continue
+			}
+			if _, ok := installedByKey[u.Key.String()]; ok {
+				continue
+			}
+			if _, ok := installedByName[u.Key.Name]; ok {
+				continue
+			}
+			nextUpd = append(nextUpd, u)
+		}
+		m.updates = nextUpd
+	}
+
+	m.applySnapshot(m.available, m.installed, m.updates)
+}
+
+func extractMissingPackageNames(lines []string) map[string]bool {
+	missingNames := make(map[string]bool)
+	add := func(raw string) {
+		name := strings.TrimSpace(strings.Trim(raw, "'\".,:"))
+		if slash := strings.LastIndexByte(name, '/'); slash >= 0 {
+			name = name[slash+1:]
+		}
+		if idx := strings.IndexAny(name, " \t"); idx >= 0 {
+			name = name[:idx]
+		}
+		if name != "" {
+			missingNames[name] = true
+		}
+	}
+	for _, ln := range lines {
+		trim := strings.TrimSpace(ln)
+		lo := strings.ToLower(trim)
+		switch {
+		case strings.Contains(lo, "target not found:"):
+			if idx := strings.Index(lo, "target not found:"); idx >= 0 {
+				add(trim[idx+len("target not found:"):])
+			}
+		case strings.Contains(lo, "unable to locate package "):
+			if idx := strings.Index(lo, "unable to locate package "); idx >= 0 {
+				add(trim[idx+len("unable to locate package "):])
+			}
+		case strings.HasPrefix(lo, "package '") && strings.Contains(lo, "' is not installed"):
+			rest := trim[len("Package '"):]
+			if end := strings.IndexByte(rest, '\''); end > 0 {
+				add(rest[:end])
+			}
+		case strings.Contains(lo, "no match for argument:"):
+			if idx := strings.Index(lo, "no match for argument:"); idx >= 0 {
+				add(trim[idx+len("no match for argument:"):])
+			}
+		case strings.Contains(lo, "unable to resolve argument "):
+			if idx := strings.Index(lo, "unable to resolve argument "); idx >= 0 {
+				add(trim[idx+len("unable to resolve argument "):])
+			}
+		case strings.HasPrefix(lo, "package '") && strings.Contains(lo, "' not found"):
+			rest := trim[len("Package '"):]
+			if end := strings.IndexByte(rest, '\''); end > 0 {
+				add(rest[:end])
+			}
+		case strings.Contains(lo, "' not found in package names"):
+			if start := strings.IndexByte(trim, '\''); start >= 0 {
+				rest := trim[start+1:]
+				if end := strings.IndexByte(rest, '\''); end > 0 {
+					add(rest[:end])
+				}
+			}
+		case strings.Contains(lo, "no such package:"):
+			if idx := strings.Index(lo, "no such package:"); idx >= 0 {
+				add(trim[idx+len("no such package:"):])
+			}
+		}
+	}
+	return missingNames
+}
+
+func (m *Model) reconcileFailedTxOutput(lines []string) {
+	m.quickQueueKey = ""
+	m.quickSysUpgrade = false
+	missingNames := extractMissingPackageNames(lines)
+	if len(missingNames) == 0 {
+		return
+	}
+	nextInst := make([]backend.Package, 0, len(m.installed))
+	for _, ip := range m.installed {
+		if missingNames[ip.Key.Name] {
+			continue
+		}
+		nextInst = append(nextInst, ip)
+	}
+	m.installed = nextInst
+	for i := range m.available {
+		if missingNames[m.available[i].Key.Name] {
+			m.available[i].Installed = false
+			m.available[i].InstalledVersion = ""
+			m.available[i].Upgradable = false
+			m.available[i].Orphan = false
+		}
+	}
+	for k, a := range m.queue {
+		if a.Op == backend.OpRemove && missingNames[a.Pkg.Key.Name] {
+			delete(m.queue, k)
+		}
+	}
+	m.applySnapshot(m.available, m.installed, m.updates)
+}
+
+func (m *Model) pruneStaleQueue() {
+	if len(m.queue) == 0 {
+		return
+	}
+	instByKey := make(map[string]backend.Package, len(m.installed))
+	instByBackendName := make(map[string]backend.Package, len(m.installed))
+	for _, ip := range m.installed {
+		instByKey[ip.Key.String()] = ip
+		instByBackendName[ip.Key.Backend+"\x00"+ip.Key.Name] = ip
+	}
+	availByKey := make(map[string]backend.Package, len(m.available))
+	for _, ap := range m.available {
+		availByKey[ap.Key.String()] = ap
+	}
+	for k, a := range m.queue {
+		switch a.Op {
+		case backend.OpRemove:
+			if _, ok := instByKey[a.Pkg.Key.String()]; ok {
+				continue
+			}
+			if _, ok := instByBackendName[a.Pkg.Key.Backend+"\x00"+a.Pkg.Key.Name]; ok {
+				continue
+			}
+			delete(m.queue, k)
+		case backend.OpInstall:
+			if ap, ok := availByKey[a.Pkg.Key.String()]; ok && ap.Installed && !ap.Upgradable {
+				delete(m.queue, k)
+			}
+		}
+	}
+}
+
+func filterUpdatesByInstalled(updates []backend.UpdateItem, inst []backend.Package) []backend.UpdateItem {
+	if len(updates) == 0 {
+		return nil
+	}
+	instNames := make(map[string]bool, len(inst))
+	for _, p := range inst {
+		instNames[p.Key.Name] = true
+	}
+	out := make([]backend.UpdateItem, 0, len(updates))
+	for _, u := range updates {
+		if instNames[u.Key.Name] {
+			out = append(out, u)
+		}
+	}
+	return out
 }
 
 func restoreMatchCursor(pkgs []backend.Package, matches []search.Match, prev backend.PkgKey) int {

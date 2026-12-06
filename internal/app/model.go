@@ -80,6 +80,7 @@ type Model struct {
 	detailScroll    int
 	searchNavigated bool
 	syncing         bool
+	syncGen         uint64
 	syncSpinner     spinner.Model
 	statusMsg       string
 
@@ -118,8 +119,10 @@ type Model struct {
 	pendingAction string // "tx" | "repo_apply" | "repo_rollback"
 
 	// Queue
-	queue      map[string]backend.TxAction
-	sysUpgrade bool
+	queue           map[string]backend.TxAction
+	sysUpgrade      bool
+	quickQueueKey   string
+	quickSysUpgrade bool
 
 	// Overlays & lifecycle tracking
 	confirm           modals.ConfirmState
@@ -138,6 +141,8 @@ type Model struct {
 	sudoInput         textinput.Model
 	sudoErr           string
 	sudoPass          string
+	sudoChecking      bool
+	sudoRetryCount    int
 	initSourceApplied bool
 	pendingSpecs      []backend.CommandSpec
 	pendingTarget     []string
@@ -670,18 +675,33 @@ func (m *Model) syncRemoveOpts() search.FilterOptions {
 	}
 }
 
+func stripRepoScope(repo string) string {
+	r := strings.TrimSpace(repo)
+	for _, suf := range []string{" (user)", " (system)"} {
+		r = strings.TrimSuffix(r, suf)
+	}
+	return r
+}
+
 func (m *Model) applyPreferredRepoPriority() {
 	base := make(map[string]int, len(m.repos))
 	for i, r := range m.repos {
+		id := stripRepoScope(r.ID)
 		base[r.ID] = i + 1
+		if id != "" {
+			if _, exists := base[id]; !exists {
+				base[id] = i + 1
+			}
+		}
 	}
-	pref := m.cfg.Priorities.PreferredRepo
+	pref := stripRepoScope(m.cfg.Priorities.PreferredRepo)
 	apply := func(list []backend.Package) []backend.Package {
 		out := make([]backend.Package, len(list))
 		copy(out, list)
 		for i := range out {
-			repo := out[i].Key.Repo
-			if pref != "" && pref != "auto" && repo == pref {
+			repo := stripRepoScope(out[i].Key.Repo)
+			if pref != "" && !strings.EqualFold(pref, "auto") &&
+				(strings.EqualFold(repo, pref) || strings.EqualFold(out[i].Key.Backend, pref)) {
 				out[i].RepoPriority = 0
 			} else if out[i].Key.Backend == "aur" || out[i].Key.Backend == "flatpak" || out[i].Key.Backend == "snap" {
 				if out[i].RepoPriority < 900 {
@@ -693,7 +713,7 @@ func (m *Model) applyPreferredRepoPriority() {
 				} else {
 					out[i].RepoPriority = 999
 				}
-			} else if pref != "" && pref != "auto" && out[i].RepoPriority == 0 {
+			} else if pref != "" && !strings.EqualFold(pref, "auto") && out[i].RepoPriority == 0 {
 				out[i].RepoPriority = 1
 			}
 		}

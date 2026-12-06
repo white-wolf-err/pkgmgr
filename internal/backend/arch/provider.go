@@ -760,24 +760,7 @@ func (p *Provider) ApplyReorder(ctx context.Context, diff backend.RepoChangeDiff
 }
 
 func (p *Provider) writeConfigContent(ctx context.Context, content []byte) error {
-	if f, err := os.OpenFile(p.opts.ConfPath, os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
-		_ = f.Close()
-		return atomicWriteLocal(p.opts.ConfPath, content, 0o644)
-	}
-
-	tmpPath, err := WriteTempConfig(content)
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmpPath)
-
-	cmd := exec.CommandContext(ctx, "sudo", "-n", "install", "-m", "644", tmpPath, p.opts.ConfPath)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("sudo install %s failed: %s (%w)", p.opts.ConfPath, strings.TrimSpace(stderr.String()), err)
-	}
-	return nil
+	return backend.WriteSystemConfig(ctx, p.opts.ConfPath, content, 0o644)
 }
 
 // ListBackups returns stored configuration backups newest-first.

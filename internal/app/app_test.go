@@ -1248,6 +1248,86 @@ func TestTabSwitchResetsSelectionToTopAndIgnoresUntouchedSyncShift(t *testing.T)
 	}
 }
 
+func TestApplySnapshotClearsRemovedAndUpgradableStatus(t *testing.T) {
+	m := newTestModel(t, true)
+	avail := []backend.Package{
+		{
+			Key:              backend.PkgKey{Backend: "apt", Repo: "main", Scope: "system", Name: "removed-pkg"},
+			Version:          "2.0",
+			Installed:        true,
+			InstalledVersion: "1.0",
+			Upgradable:       true,
+		},
+		{
+			Key:              backend.PkgKey{Backend: "apt", Repo: "main", Scope: "system", Name: "installed-pkg"},
+			Version:          "2.0",
+			Installed:        false,
+			InstalledVersion: "",
+			Upgradable:       false,
+		},
+	}
+	m.applySnapshot(avail, []backend.Package{{
+		Key:              backend.PkgKey{Backend: "apt", Repo: "main", Scope: "system", Name: "installed-pkg"},
+		Version:          "2.0",
+		Installed:        true,
+		InstalledVersion: "2.0",
+	}}, nil)
+
+	if m.available[0].Installed || m.available[0].Upgradable || m.available[0].InstalledVersion != "" {
+		t.Fatalf("removed package retained stale installed state: %+v", m.available[0])
+	}
+	if !m.available[1].Installed || m.available[1].InstalledVersion != "2.0" || m.available[1].Upgradable {
+		t.Fatalf("installed package was not reconciled: %+v", m.available[1])
+	}
+
+	m.queue[m.available[0].Key.String()] = backend.TxAction{
+		Op:  backend.OpInstall,
+		Pkg: m.available[0],
+	}
+	m.pruneStaleQueue()
+	if len(m.queue) != 1 {
+		t.Fatalf("not-installed package queue should remain eligible, got %d", len(m.queue))
+	}
+	m.queue[m.available[1].Key.String()] = backend.TxAction{
+		Op:  backend.OpInstall,
+		Pkg: m.available[1],
+	}
+	m.pruneStaleQueue()
+	if _, ok := m.queue[m.available[1].Key.String()]; ok {
+		t.Fatalf("already-installed package remained in queue")
+	}
+}
+
+func TestEstimateDryRunSizesIncludesResolvedPackagesAndReplacements(t *testing.T) {
+	available := []backend.Package{
+		{Key: backend.PkgKey{Backend: "apt", Repo: "bookworm", Scope: "system", Name: "app"}, Version: "1.0", InstalledSize: 100},
+		{Key: backend.PkgKey{Backend: "apt", Repo: "bookworm", Scope: "system", Name: "dependency"}, Version: "2.0", InstalledSize: 200},
+		{Key: backend.PkgKey{Backend: "apt", Repo: "bookworm", Scope: "system", Name: "updated"}, Version: "2.0", InstalledSize: 500},
+	}
+	installed := []backend.Package{
+		{Key: backend.PkgKey{Backend: "apt", Repo: "bookworm", Scope: "system", Name: "updated"}, Version: "1.0", InstalledSize: 400},
+		{Key: backend.PkgKey{Backend: "apt", Repo: "bookworm", Scope: "system", Name: "removed"}, Version: "1.0", InstalledSize: 300},
+	}
+	actions := []backend.TxAction{
+		{Op: backend.OpInstall, Pkg: available[0]},
+		{Op: backend.OpRemove, Pkg: installed[1]},
+	}
+	result := backend.DryRunResult{Items: []backend.DryRunItem{
+		{Key: available[0].Key, Version: "1.0", Action: "install"},
+		{Key: available[1].Key, Version: "2.0", Action: "install"},
+		{Key: available[2].Key, Version: "2.0", Action: "upgrade"},
+		{Key: installed[1].Key, Version: "1.0", Action: "remove"},
+	}}
+
+	got := estimateDryRunSizes(result, actions, available, installed)
+	if !got.Available || !got.InstallComplete || !got.RemoveComplete {
+		t.Fatalf("expected complete size estimate, got %+v", got)
+	}
+	if got.InstallBytes != 800 || got.RemoveBytes != 700 {
+		t.Fatalf("unexpected install/remove totals: %+v", got)
+	}
+}
+
 func TestApplySnapshotReconcilesAURInstalledSize(t *testing.T) {
 	m := newTestModel(t, true)
 	avail := []backend.Package{
@@ -1291,5 +1371,140 @@ func TestApplySnapshotReconcilesAURInstalledSize(t *testing.T) {
 	instView := ansi.Strip(m.View().Content)
 	if !strings.Contains(instView, "520.0M") {
 		t.Fatalf("expected reconciled 520.0M size rendered on Install tab:\n%s", instView)
+	}
+}
+
+func TestPostDeleteAndInstallLiveReloadClearsQueueAndIgnoresStaleSync(t *testing.T) {
+	m := newTestModel(t, false)
+	alpha := backend.Package{
+		Key:         backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "alpha"},
+		Version:     "1.0",
+		Description: "Alpha package",
+	}
+	beta := backend.Package{
+		Key:              backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "beta"},
+		Version:          "2.0",
+		Installed:        true,
+		InstalledVersion: "2.0",
+		Description:      "Beta package",
+	}
+	m.applySnapshot([]backend.Package{alpha, beta}, []backend.Package{beta}, nil)
+
+	// Simulate an in-flight startup catalog sync running at old gen, plus queued removal of beta.
+	m.syncing = true
+	staleGen := m.syncGen
+	betaAct := backend.TxAction{Op: backend.OpRemove, Pkg: beta, RemoveFlags: "-Rns"}
+	m.queue[beta.Key.String()] = betaAct
+	m.pendingRetry = txRetryOrigin{kind: txSourceConfirm, actions: []backend.TxAction{betaAct}}
+	m.modal = ModalProgress
+
+	next, cmd := m.Update(txFinishedMsg{res: runner.TxResult{
+		Success:         true,
+		ExitCode:        0,
+		AppliedPackages: []string{"-beta"},
+	}})
+	if cmd == nil {
+		t.Fatalf("expected forced post-mutation sync command even when previous sync was in flight")
+	}
+	m = next.(Model)
+	if m.syncGen == staleGen {
+		t.Fatalf("expected syncGen incremented after txFinishedMsg, still %d", m.syncGen)
+	}
+	if len(m.queue) != 0 {
+		t.Fatalf("expected queue cleared immediately after successful remove, got %+v", m.queue)
+	}
+	if len(m.installed) != 0 || len(m.instMatches) != 0 {
+		t.Fatalf("expected beta removed immediately from Remove list, got inst=%d matches=%d", len(m.installed), len(m.instMatches))
+	}
+	if m.available[1].Installed {
+		t.Fatalf("expected beta marked not installed in Install catalog")
+	}
+
+	// Now deliver the stale in-flight sync result carrying pre-delete beta -> must be discarded.
+	next, _ = m.Update(catalogSyncedMsg{
+		gen:       staleGen,
+		available: []backend.Package{alpha, beta},
+		installed: []backend.Package{beta},
+	})
+	m = next.(Model)
+	if len(m.installed) != 0 {
+		t.Fatalf("expected stale catalogSyncedMsg discarded, got %d installed", len(m.installed))
+	}
+}
+
+func TestFailedDeletePrunesMissingTargetsAcrossDistros(t *testing.T) {
+	m := newTestModel(t, false)
+	names := []string{"amp-cli", "cliamp", "missing-deb", "missing-rpm", "missing-suse", "missing-apk"}
+	var inst []backend.Package
+	for _, n := range names {
+		pkg := backend.Package{
+			Key:       backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: n},
+			Version:   "1.0",
+			Installed: true,
+		}
+		inst = append(inst, pkg)
+		m.queue[pkg.Key.String()] = backend.TxAction{Op: backend.OpRemove, Pkg: pkg, RemoveFlags: "-Rns"}
+	}
+	m.applySnapshot(inst, inst, nil)
+
+	next, _ := m.Update(txFinishedMsg{res: runner.TxResult{
+		Success:  false,
+		ExitCode: 1,
+		Lines: []string{
+			"error: target not found: amp-cli",
+			"Package 'cliamp' is not installed, so not removed",
+			"E: Unable to locate package missing-deb",
+			"No match for argument: missing-rpm",
+			"Package 'missing-suse' not found.",
+			"ERROR: No such package: missing-apk",
+		},
+	}})
+	m = next.(Model)
+	if len(m.installed) != 0 || len(m.queue) != 0 {
+		t.Fatalf("expected all missing targets pruned from installed & queue, got inst=%d queue=%d", len(m.installed), len(m.queue))
+	}
+}
+
+func TestSettingsPreferredRepoScopedMatchAndRePromptAuthFailure(t *testing.T) {
+	m := newTestModel(t, true)
+	m.repos = []backend.RepoInfo{
+		{ID: "extra", Priority: 1},
+		{ID: "flathub (user)", Priority: 2},
+	}
+	m.available = []backend.Package{
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "0ad"}, Version: "1.0", RepoPriority: 1},
+		{Key: backend.PkgKey{Backend: "flatpak", Repo: "flathub", Scope: "user", Name: "org.gimp.GIMP"}, Version: "2.10", RepoPriority: 950},
+	}
+	m.cfg.Priorities.PreferredRepo = "flathub (user)"
+	m.applyPreferredRepoPriority()
+	m.refreshCatalogIndexesAndMatches()
+	if m.available[1].RepoPriority != 0 {
+		t.Fatalf("expected scoped repo flathub (user) to get RepoPriority=0, got %d", m.available[1].RepoPriority)
+	}
+	if m.available[m.availMatches[0].Index].Key.Name != "org.gimp.GIMP" {
+		t.Fatalf("expected preferred flatpak item sorted first, got %s", m.available[m.availMatches[0].Index].Key.String())
+	}
+
+	// Test auth re-prompt once on stale/cached sudo failure and ignore stale sudoAuthMsg after Esc.
+	m.sudoPass = "stale-pw"
+	m.pendingSpecs = []backend.CommandSpec{{Name: "pacman", Args: []string{"-Syu"}, NeedsRoot: true}}
+	m.pendingAction = "tx"
+	next, _ := m.Update(txFinishedMsg{res: runner.TxResult{
+		Success:  false,
+		ExitCode: 1,
+		Lines:    []string{"sudo: incorrect password attempt"},
+	}})
+	m = next.(Model)
+	if m.modal != ModalSudoPrompt || m.sudoPass != "" || m.sudoRetryCount != 1 {
+		t.Fatalf("expected ModalSudoPrompt re-opened once on cached auth failure, modal=%v retry=%d", m.modal, m.sudoRetryCount)
+	}
+
+	// Cancel ModalSudoPrompt with Esc -> stale sudoAuthMsg must be ignored.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(Model)
+	next, _ = m.Update(sudoAuthMsg{pw: "new-pw", err: nil})
+	m = next.(Model)
+	if m.sudoPass != "" || m.modal != ModalNone {
+		t.Fatalf("expected stale sudoAuthMsg ignored after Esc, modal=%v hasPass=%v", m.modal, m.sudoPass != "")
 	}
 }

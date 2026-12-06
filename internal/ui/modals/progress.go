@@ -36,7 +36,7 @@ type ProgressState struct {
 // RenderProgress renders real package counts, streaming stdout/stderr output, and
 // a structured transaction completion summary bounded strictly to width and height.
 func RenderProgress(th theme.Theme, st ProgressState, width, height int) string {
-	maxW := min(max(56, width-6), 98)
+	maxW := min(max(56, width-6), 138)
 	if width < 62 {
 		maxW = max(24, width-2)
 	}

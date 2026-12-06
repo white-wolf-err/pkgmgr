@@ -109,8 +109,12 @@ func NeedsSudoPrompt(specs []backend.CommandSpec, hasCachedPass bool) bool {
 	return cmd.Run() != nil
 }
 
-// ValidateSudoPassword verifies the user's sudo password via `sudo -S -k -v`.
+// ValidateSudoPassword verifies the user's privilege elevation password via
+// `sudo -S -k -v`, or via PTY when `doas` is the available elevation binary.
 func ValidateSudoPassword(ctx context.Context, password string) error {
+	if !hasSudoBin() && hasDoasBin() {
+		return validateDoasPassword(ctx, password)
+	}
 	cmd := exec.CommandContext(ctx, "sudo", "-S", "-k", "-p", "", "-v")
 	cmd.Stdin = strings.NewReader(password + "\n")
 	var stderr bytes.Buffer
@@ -121,9 +125,51 @@ func ValidateSudoPassword(ctx context.Context, password string) error {
 	return nil
 }
 
+func validateDoasPassword(ctx context.Context, password string) error {
+	master, slave, err := openPTY()
+	if err != nil {
+		return fmt.Errorf("doas validation failed: %w", err)
+	}
+	vCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(vCtx, "doas", "true")
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
+	attachPTY(cmd, slave)
+	if err := cmd.Start(); err != nil {
+		_ = slave.Close()
+		_ = master.Close()
+		return fmt.Errorf("doas authentication failed: %w", err)
+	}
+	_ = slave.Close()
+
+	var fed atomic.Int32
+	doneRead := make(chan struct{})
+	go func() {
+		defer close(doneRead)
+		scanOutput(master, func(line string) {
+			if isPasswordPromptLine(line) {
+				if fed.Add(1) == 1 {
+					_, _ = master.WriteString(password + "\n")
+				} else {
+					cancel()
+				}
+			}
+		})
+	}()
+
+	waitErr := cmd.Wait()
+	_ = master.Close()
+	<-doneRead
+	if waitErr != nil {
+		return fmt.Errorf("doas authentication failed: invalid credentials")
+	}
+	return nil
+}
+
 func isPasswordPromptLine(line string) bool {
 	lo := strings.ToLower(strings.TrimSpace(line))
-	if strings.Contains(lo, "[sudo] password") {
+	if lo == "password:" || strings.Contains(lo, "[sudo] password") {
 		return true
 	}
 	return strings.Contains(lo, "doas (") && strings.Contains(lo, "password")
@@ -161,6 +207,45 @@ func createAskpassHelper() (dir, script string, err error) {
 	return dir, script, nil
 }
 
+// createSudoAuthScripts creates a private 0700 directory containing a sudo
+// wrapper script (used for `yay --sudo`, `paru --sudo`, and `PACMAN_AUTH`) and,
+// when sudoPass is non-empty, an environment-only SUDO_ASKPASS script.
+func createSudoAuthScripts(sudoPass string) (dir, askpassPath, sudoWrapPath string, err error) {
+	dir, err = os.MkdirTemp("", "pkgmgr-auth-*")
+	if err != nil {
+		return "", "", "", err
+	}
+	_ = os.Chmod(dir, 0o700)
+
+	var wrapBody string
+	if sudoPass != "" {
+		askpassPath = filepath.Join(dir, "askpass.sh")
+		askBody := "#!/bin/sh\nexec printf '%s\\n' \"$PKGMGR_SUDO_PASS\"\n"
+		if err := os.WriteFile(askpassPath, []byte(askBody), 0o700); err != nil {
+			_ = os.RemoveAll(dir)
+			return "", "", "", err
+		}
+		if hasSudoBin() || !hasDoasBin() {
+			wrapBody = "#!/bin/sh\nexec sudo -A \"$@\"\n"
+		} else {
+			wrapBody = "#!/bin/sh\nexec doas \"$@\"\n"
+		}
+	} else {
+		if hasSudoBin() || !hasDoasBin() {
+			wrapBody = "#!/bin/sh\nexec sudo -n \"$@\"\n"
+		} else {
+			wrapBody = "#!/bin/sh\nexec doas -n \"$@\"\n"
+		}
+	}
+
+	sudoWrapPath = filepath.Join(dir, "sudo-wrap.sh")
+	if err := os.WriteFile(sudoWrapPath, []byte(wrapBody), 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", "", "", err
+	}
+	return dir, askpassPath, sudoWrapPath, nil
+}
+
 // BuildExecCmd creates an *exec.Cmd ready for interactive `tea.ExecProcess` or
 // non-interactive execution.
 func BuildExecCmd(ctx context.Context, spec backend.CommandSpec, nonInteractive bool) *exec.Cmd {
@@ -171,6 +256,10 @@ func BuildExecCmd(ctx context.Context, spec backend.CommandSpec, nonInteractive 
 // elevation so both direct `sudo <cmd>` and helpers (`yay`, `paru`) authenticate
 // seamlessly inside newly allocated PTYs without passwordless sudoers rules.
 func BuildExecCmdWithAuth(ctx context.Context, spec backend.CommandSpec, nonInteractive bool, askpassPath string, sudoPass string) *exec.Cmd {
+	return buildExecCmdWithWrappers(ctx, spec, nonInteractive, askpassPath, "", sudoPass)
+}
+
+func buildExecCmdWithWrappers(ctx context.Context, spec backend.CommandSpec, nonInteractive bool, askpassPath string, sudoWrapPath string, sudoPass string) *exec.Cmd {
 	var cmd *exec.Cmd
 	if spec.NeedsRoot && os.Geteuid() != 0 {
 		elevBin := "sudo"
@@ -179,9 +268,13 @@ func BuildExecCmdWithAuth(ctx context.Context, spec backend.CommandSpec, nonInte
 		}
 		args := make([]string, 0, len(spec.Args)+3)
 		if nonInteractive {
-			if elevBin == "sudo" && askpassPath != "" {
-				args = append(args, "-A")
-			} else {
+			if elevBin == "sudo" {
+				if askpassPath != "" {
+					args = append(args, "-A")
+				} else {
+					args = append(args, "-n")
+				}
+			} else if sudoPass == "" {
 				args = append(args, "-n")
 			}
 		}
@@ -199,6 +292,9 @@ func BuildExecCmdWithAuth(ctx context.Context, spec backend.CommandSpec, nonInte
 					// Fail immediately instead of blocking 5 minutes on sudo passwd_timeout.
 					args = append([]string{"--sudoflags", "-n"}, args...)
 				}
+				if sudoWrapPath != "" {
+					args = append([]string{"--sudo", sudoWrapPath}, args...)
+				}
 			}
 		}
 		cmd = exec.CommandContext(ctx, spec.Name, args...)
@@ -206,6 +302,9 @@ func BuildExecCmdWithAuth(ctx context.Context, spec backend.CommandSpec, nonInte
 	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
 	if askpassPath != "" && sudoPass != "" {
 		cmd.Env = append(cmd.Env, "SUDO_ASKPASS="+askpassPath, "PKGMGR_SUDO_PASS="+sudoPass)
+	}
+	if nonInteractive && sudoWrapPath != "" && spec.NeedsSudoAuth && os.Geteuid() != 0 {
+		cmd.Env = append(cmd.Env, "PACMAN_AUTH="+sudoWrapPath)
 	}
 	cmd.Env = append(cmd.Env, spec.Env...)
 	return cmd
@@ -259,21 +358,20 @@ func RunNonInteractiveWithAuth(
 	var res TxResult
 	seenApplied := make(map[string]struct{})
 
-	var askpassDir, askpassPath string
-	if sudoPass != "" {
-		needAuth := false
-		for _, s := range specs {
-			if s.NeedsRoot || s.NeedsSudoAuth {
-				needAuth = true
-				break
-			}
+	var askpassDir, askpassPath, sudoWrapPath string
+	needAuth := false
+	for _, s := range specs {
+		if s.NeedsRoot || s.NeedsSudoAuth {
+			needAuth = true
+			break
 		}
-		if needAuth {
-			if dir, path, err := createAskpassHelper(); err == nil {
-				askpassDir = dir
-				askpassPath = path
-				defer os.RemoveAll(askpassDir)
-			}
+	}
+	if needAuth && os.Geteuid() != 0 {
+		if dir, ap, wrap, err := createSudoAuthScripts(sudoPass); err == nil {
+			askpassDir = dir
+			askpassPath = ap
+			sudoWrapPath = wrap
+			defer os.RemoveAll(askpassDir)
 		}
 	}
 
@@ -302,6 +400,7 @@ func RunNonInteractiveWithAuth(
 		stepCtx, stepCancel := context.WithCancel(ctx)
 		stepDone := make(chan struct{})
 		var authPromptDetected atomic.Bool
+		var passFeedCount atomic.Int32
 		var cancelOnce sync.Once
 
 		var reader io.ReadCloser
@@ -319,7 +418,7 @@ func RunNonInteractiveWithAuth(
 			closeAfterStart = pw
 		}
 
-		cmd := BuildExecCmdWithAuth(stepCtx, spec, true, askpassPath, sudoPass)
+		cmd := buildExecCmdWithWrappers(stepCtx, spec, true, askpassPath, sudoWrapPath, sudoPass)
 		if ptyErr == nil {
 			attachPTY(cmd, slave)
 		} else {
@@ -390,8 +489,10 @@ func RunNonInteractiveWithAuth(
 				if emit != nil && ev.Line != "" {
 					emit(ev)
 				}
-				if sudoPass == "" && isPasswordPromptLine(line) {
-					if authPromptDetected.CompareAndSwap(false, true) {
+				if isPasswordPromptLine(line) {
+					if sudoPass != "" && masterFile != nil && passFeedCount.Add(1) == 1 {
+						_, _ = masterFile.WriteString(sudoPass + "\n")
+					} else if authPromptDetected.CompareAndSwap(false, true) {
 						if emit != nil {
 							emit(ProgressEvent{
 								Kind: EventError,

@@ -208,26 +208,35 @@ func WriteSystemConfig(ctx context.Context, targetPath string, content []byte, m
 		return err
 	}
 	modeStr := fmt.Sprintf("%03o", mode.Perm())
-	if pw := sudoPasswordFromCtx(ctx); pw != "" {
-		if askDir, askScript, aErr := createAskpassScript(); aErr == nil {
-			defer os.RemoveAll(askDir)
-			cmd := exec.CommandContext(ctx, "sudo", "-A", "install", "-D", "-m", modeStr, tmpName, targetPath)
-			cmd.Env = append(os.Environ(), "SUDO_ASKPASS="+askScript, "PKGMGR_SUDO_PASS="+pw)
-			var stderr bytes.Buffer
-			cmd.Stderr = &stderr
-			if err := cmd.Run(); err != nil {
-				return fmt.Errorf("sudo -A install %s failed: %s (%w)", targetPath, strings.TrimSpace(stderr.String()), err)
-			}
-			return nil
-		}
-	}
-	cmd := exec.CommandContext(ctx, "sudo", "-n", "install", "-D", "-m", modeStr, tmpName, targetPath)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("sudo install %s failed: %s (%w)", targetPath, strings.TrimSpace(stderr.String()), err)
+	_, stderr, code, runErr := RunElevatedLocaleCmd(ctx, nil, "install", "-D", "-m", modeStr, tmpName, targetPath)
+	if runErr != nil || code != 0 {
+		return fmt.Errorf("elevated install %s failed: %s (%w)", targetPath, strings.TrimSpace(stderr), runErr)
 	}
 	return nil
+}
+
+// RunElevatedLocaleCmd executes name as root (directly when euid==0, or via
+// sudo -A/-n / doas -n when unprivileged) with LC_ALL=C and LANG=C enforced.
+func RunElevatedLocaleCmd(ctx context.Context, env []string, name string, args ...string) (stdout, stderr string, exitCode int, err error) {
+	if os.Geteuid() == 0 {
+		return RunLocaleCmd(ctx, env, name, args...)
+	}
+	if pw := sudoPasswordFromCtx(ctx); pw != "" {
+		if _, err := exec.LookPath("sudo"); err == nil {
+			if askDir, askScript, aErr := createAskpassScript(); aErr == nil {
+				defer os.RemoveAll(askDir)
+				mergedEnv := append(append([]string(nil), env...), "SUDO_ASKPASS="+askScript, "PKGMGR_SUDO_PASS="+pw)
+				return RunLocaleCmd(ctx, mergedEnv, "sudo", append([]string{"-A", name}, args...)...)
+			}
+		}
+	}
+	if _, err := exec.LookPath("sudo"); err == nil {
+		return RunLocaleCmd(ctx, env, "sudo", append([]string{"-n", name}, args...)...)
+	}
+	if _, err := exec.LookPath("doas"); err == nil {
+		return RunLocaleCmd(ctx, env, "doas", append([]string{"-n", name}, args...)...)
+	}
+	return RunLocaleCmd(ctx, env, "sudo", append([]string{"-n", name}, args...)...)
 }
 
 type sudoPassCtxKey struct{}

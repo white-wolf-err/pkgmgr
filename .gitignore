@@ -1,5 +1,6 @@
 # Binaries & build outputs
 /bin/
+/build/
 /dist/
 *.exe
 *.test
