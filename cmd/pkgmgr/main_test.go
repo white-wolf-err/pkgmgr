@@ -178,3 +178,24 @@ func TestResolveSourceFlagsAndArchChecks(t *testing.T) {
 		t.Fatalf("expected --aur error when aur_helper=off, got err=%v", err)
 	}
 }
+
+func TestCLIHelpAndValidationExitCodes(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "pkgmgr-test")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, string(out))
+	}
+
+	helpOut, err := exec.Command(bin, "--help").CombinedOutput()
+	if err != nil {
+		t.Fatalf("--help failed: %v\n%s", err, string(helpOut))
+	}
+	helpStr := string(helpOut)
+	if strings.Contains(helpStr, "--source string") || !strings.Contains(helpStr, "<source>") || !strings.Contains(helpStr, "reinstall-all") {
+		t.Fatalf("unexpected --help output:\n%s", helpStr)
+	}
+
+	if out, err := exec.Command(bin, "--tab", "invalidtab").CombinedOutput(); err == nil || !strings.Contains(string(out), "install, remove, updates, repos") {
+		t.Fatalf("expected --tab validation error, got err=%v out=%s", err, string(out))
+	}
+}

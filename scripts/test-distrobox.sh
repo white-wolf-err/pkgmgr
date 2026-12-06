@@ -49,11 +49,12 @@ xdg_env = [
     f"XDG_CONFIG_HOME=/tmp/{box}-cfg",
     f"XDG_CACHE_HOME=/tmp/{box}-cache",
     f"XDG_STATE_HOME=/tmp/{box}-state",
+    f"XDG_RUNTIME_DIR=/tmp/{box}-runtime",
 ]
 # First prime the distrobox setup cleanly (non-interactive)
 init = subprocess.run(
     ["distrobox", "enter", box, "--", *xdg_env, bin_path, "--version"],
-    capture_output=True, text=True, timeout=240,
+    capture_output=True, text=True, timeout=420,
 )
 assert init.returncode == 0, f"distrobox init failed ({box}): {init.stderr}\n{init.stdout}"
 print(f"[{box}] version: {init.stdout.strip()}")

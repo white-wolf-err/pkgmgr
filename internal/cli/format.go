@@ -1,0 +1,247 @@
+package cli
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/term"
+
+	"github.com/white-wolf-err/pkgmgr/internal/appmeta"
+	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/pkgmgr/internal/cache"
+	"github.com/white-wolf-err/pkgmgr/internal/config"
+	"github.com/white-wolf-err/pkgmgr/internal/history"
+	"github.com/white-wolf-err/pkgmgr/internal/ui/theme"
+)
+
+type styler struct {
+	color  bool
+	th     theme.Theme
+	cmd    lipgloss.Style
+	flag   lipgloss.Style
+	arg    lipgloss.Style
+	sec    lipgloss.Style
+	accent lipgloss.Style
+	ok     lipgloss.Style
+	warn   lipgloss.Style
+	err    lipgloss.Style
+	muted  lipgloss.Style
+}
+
+func newStyler(w io.Writer) styler {
+	isColor := false
+	if os.Getenv("NO_COLOR") == "" && strings.ToLower(os.Getenv("TERM")) != "dumb" {
+		if f, ok := w.(*os.File); ok && term.IsTerminal(f.Fd()) {
+			isColor = true
+		}
+	}
+	th := theme.New(config.ThemeTerminal, config.IconAuto, true)
+	if !isColor {
+		th = theme.New(config.ThemeMono, config.IconAscii, true)
+	}
+	s := styler{
+		color: isColor,
+		th:    th,
+	}
+	if isColor {
+		s.sec = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.BrightBlue)
+		s.cmd = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.BrightCyan)
+		s.flag = lipgloss.NewStyle().Foreground(lipgloss.Cyan)
+		s.arg = lipgloss.NewStyle().Foreground(lipgloss.Yellow)
+		s.accent = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.BrightWhite)
+		s.ok = lipgloss.NewStyle().Foreground(lipgloss.BrightGreen)
+		s.warn = lipgloss.NewStyle().Foreground(lipgloss.BrightYellow)
+		s.err = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.BrightRed)
+		s.muted = th.Muted
+	}
+	return s
+}
+
+func (s styler) render(st lipgloss.Style, txt string) string {
+	if !s.color {
+		return txt
+	}
+	return st.Render(txt)
+}
+
+func renderOptRow(s styler, opt, desc string) string {
+	const colWidth = 24
+	pad := max(1, colWidth-len(opt))
+	styledOpt := opt
+	if s.color {
+		if i := strings.IndexByte(opt, '<'); i >= 0 {
+			styledOpt = s.flag.Render(opt[:i]) + s.arg.Render(opt[i:])
+		} else {
+			styledOpt = s.flag.Render(opt)
+		}
+	}
+	return "  " + styledOpt + strings.Repeat(" ", pad) + desc
+}
+
+func renderCmdRow(s styler, cmd, desc string) string {
+	const colWidth = 24
+	pad := max(1, colWidth-len(cmd))
+	styledCmd := cmd
+	if s.color {
+		if i := strings.IndexAny(cmd, "<["); i >= 0 {
+			styledCmd = s.cmd.Render(cmd[:i]) + s.arg.Render(cmd[i:])
+		} else {
+			styledCmd = s.cmd.Render(cmd)
+		}
+	}
+	return "  " + styledCmd + strings.Repeat(" ", pad) + desc
+}
+
+// FormatHelp returns formatted terminal help with ANSI 16 colors when writing to a TTY.
+func FormatHelp(w io.Writer) string {
+	s := newStyler(w)
+	var b strings.Builder
+
+	header := fmt.Sprintf("%s — Unified Cross-Distro Package Manager (%s)", appmeta.Name, appmeta.FullVersion())
+	b.WriteString(s.render(s.accent, header) + "\n\n")
+
+	b.WriteString(s.render(s.sec, "Usage:") + "\n")
+	b.WriteString("  " + s.render(s.cmd, appmeta.Name) + " " + s.render(s.arg, "[options]") + "                           Launch interactive TUI\n")
+	b.WriteString("  " + s.render(s.cmd, appmeta.Name) + " " + s.render(s.arg, "<command> [options] [targets...]") + "    Run headless CLI command\n\n")
+
+	b.WriteString(s.render(s.sec, "Commands:") + "\n")
+	cmds := [][2]string{
+		{"install <pkg...>", "Install packages cleanly (aliases: i, add)"},
+		{"remove <pkg...>", "Remove installed packages (aliases: rm, uninstall)"},
+		{"update", "Upgrade all packages across backends (aliases: upgrade, up)"},
+		{"search <query>", "Search across enabled repos & layers (alias: find)"},
+		{"info <pkg>", "Show detailed package metadata (alias: show)"},
+		{"list", "List installed, upgradable, or orphan packages (alias: ls)"},
+		{"orphans", "Remove unused orphan dependencies (alias: autoremove)"},
+		{"clean-cache", "Clean downloaded package cache (alias: clean)"},
+		{"reinstall <pkg...>", "Reinstall specific native packages"},
+		{"reinstall-all", "Reinstall all native (non-foreign) OS packages"},
+		{"repos [action]", "Show repo priority order, list backups, or rollback <id>"},
+	}
+	for _, c := range cmds {
+		b.WriteString(renderCmdRow(s, c[0], c[1]) + "\n")
+	}
+
+	b.WriteString("\n" + s.render(s.sec, "Source Filters:") + "\n")
+	srcFlags := [][2]string{
+		{"--source <source>", "Filter by backend, status, or repo (aur, flatpak, extra...)"},
+		{"--pacman / --apt", "Use native OS package manager (also --dnf / --zypper / --apk)"},
+		{"--aur / --flatpak", "Restrict selection or browse to AUR or Flatpak"},
+		{"--snap", "Restrict selection or browse to Snap packages"},
+	}
+	for _, f := range srcFlags {
+		b.WriteString(renderOptRow(s, f[0], f[1]) + "\n")
+	}
+
+	b.WriteString("\n" + s.render(s.sec, "Execution & List Flags:") + "\n")
+	execFlags := [][2]string{
+		{"-i, --interactive", "Choose interactively when multiple sources match & allow prompts"},
+		{"-y, --yes", "Non-interactive auto-confirm mode (CLI default)"},
+		{"-n, --dry-run", "Simulate & print commands without modifying the system"},
+		{"    --installed", "List/filter installed packages"},
+		{"    --updates", "List/filter packages with available updates"},
+		{"    --orphans", "List/filter unused orphan packages"},
+		{"    --explicit", "List explicitly installed packages"},
+		{"    --foreign", "List foreign / AUR packages"},
+	}
+	for _, f := range execFlags {
+		b.WriteString(renderOptRow(s, f[0], f[1]) + "\n")
+	}
+
+	b.WriteString("\n" + s.render(s.sec, "TUI & General Options:") + "\n")
+	tuiFlags := [][2]string{
+		{"    --tab <tab>", "Initial TUI tab: install, remove, updates, repos"},
+		{"    --variant <layout>", "UI layout: modern, minimal, workbench, compact"},
+		{"    --search <query>", "Pre-fill TUI package search query on startup"},
+		{"    --update", "Open TUI Updates tab ready for system update"},
+		{"    --sync", "Force fresh catalog sync"},
+		{"    --config <path>", "Path to config.toml"},
+		{"    --allow-root", "Allow running as root (UID 0, containers/CI)"},
+		{"    --backends", "Show detected OS, backends, AUR helper, XDG paths and exit"},
+		{"-V, --version", "Print version information and exit"},
+		{"-h, --help", "Show this help message"},
+	}
+	for _, f := range tuiFlags {
+		b.WriteString(renderOptRow(s, f[0], f[1]) + "\n")
+	}
+
+	b.WriteString("\n" + s.render(s.sec, "Examples:") + "\n")
+	examples := [][2]string{
+		{appmeta.Name, "Open interactive TUI"},
+		{appmeta.Name + " --source aur --search yay", "Open TUI filtered to AUR searching yay"},
+		{appmeta.Name + " install firefox", "Install preferring native OS repo/priority"},
+		{appmeta.Name + " install -i firefox", "Choose source interactively across repos/layers"},
+		{appmeta.Name + " install --aur yay-bin", "Install explicitly from AUR"},
+		{appmeta.Name + " update --dry-run", "Preview full cross-backend upgrade"},
+		{appmeta.Name + " list --orphans", "List unused orphan packages"},
+		{appmeta.Name + " reinstall-all --dry-run", "Preview reinstallation of all native packages"},
+	}
+	for _, ex := range examples {
+		pad := max(2, 42-len(ex[0]))
+		b.WriteString("  " + s.render(s.cmd, ex[0]) + strings.Repeat(" ", pad) + s.render(s.muted, "# "+ex[1]) + "\n")
+	}
+
+	return b.String()
+}
+
+// FormatBackends renders OS, detected backends, AUR status, and XDG paths.
+func FormatBackends(w io.Writer, caps backend.SystemCapabilities, cfg config.Config, cfgPath string) string {
+	s := newStyler(w)
+	var b strings.Builder
+	b.WriteString(s.render(s.accent, appmeta.FullVersion()) + "\n")
+	b.WriteString(fmt.Sprintf("%s %s (id=%s arch-based=%v)\n", s.render(s.muted, "OS        :"), caps.OS.PrettyName, caps.OS.ID, caps.IsArchBased()))
+
+	aurHelper := "none found (read-only AUR browse/search/RPC active)"
+	switch {
+	case !caps.IsArchBased():
+		aurHelper = "unavailable (non-Arch distro)"
+	case cfg.General.AURHelper == config.AUROff:
+		aurHelper = "disabled in config (off)"
+	case caps.HasYay && caps.HasParu:
+		aurHelper = "yay, paru (pref=" + string(cfg.General.AURHelper) + ")"
+	case caps.HasYay:
+		aurHelper = "yay"
+	case caps.HasParu:
+		aurHelper = "paru"
+	}
+	b.WriteString(fmt.Sprintf("%s %s\n", s.render(s.muted, "AUR       :"), aurHelper))
+	b.WriteString(fmt.Sprintf("%s pacman=%v apt=%v dnf=%v(%s) zypper=%v apk=%v flatpak=%v snap=%v\n",
+		s.render(s.muted, "Backends  :"),
+		caps.HasPacman, caps.HasApt, caps.HasDnf, caps.DnfBinary, caps.HasZypper, caps.HasApk, caps.HasFlatpak, caps.HasSnap))
+	b.WriteString(fmt.Sprintf("%s %s\n", s.render(s.muted, "Config    :"), cfgPath))
+	if cacheDir, err := cache.DefaultDir(); err == nil {
+		b.WriteString(fmt.Sprintf("%s %s\n", s.render(s.muted, "Cache Dir :"), cacheDir))
+	}
+	if stateDir, err := history.DefaultDir(); err == nil {
+		b.WriteString(fmt.Sprintf("%s %s\n", s.render(s.muted, "State Dir :"), stateDir))
+	}
+	return b.String()
+}
+
+func sourceLabel(p backend.Package) string {
+	if p.Key.Repo != "" && p.Key.Repo != p.Key.Backend {
+		return p.Key.Backend + ":" + p.Key.Repo + "/" + p.Key.Name
+	}
+	return p.Key.Backend + "/" + p.Key.Name
+}
+
+func statusIcon(s styler, p backend.Package) string {
+	switch {
+	case p.Upgradable:
+		return s.render(s.th.BadgeUpdate, s.th.Icons.Update)
+	case p.Installed:
+		return s.render(s.th.BadgeInstall, s.th.Icons.Installed)
+	default:
+		return " "
+	}
+}
+
+func truncateCell(v string, maxW int) string {
+	if maxW <= 3 || len(v) <= maxW {
+		return v
+	}
+	return v[:maxW-1] + "~"
+}

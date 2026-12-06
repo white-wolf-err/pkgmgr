@@ -21,7 +21,9 @@
   - `3 Updates` — Split pending updates view showing `Current -> New`, sizes, one-key `U` full multi-backend system update, and `a` select-all.
   - `4 Repos` — Reorder repository/remote priorities (`K`/`J`), inspect unified diffs (`Enter`), validate natively (`pacman-conf`, etc.), save automatic backups, and roll back in one keypress (`b`).
 - **4 Switchable Layout Variations (`v`)**: `modern` (rounded panels + responsive side/stacked tiling), `minimal` (borderless hairline rules), `workbench` (3-column source/count cockpit), and `compact` (dense full-width list).
-- **Dual Execution Modes**: Clean non-interactive progress streaming by default, or press `i` at confirmation to run in an embedded interactive PTY (`cvt`) — plus automatic `sudo` / `doas` prompt fallback when needed.
+- **Dual Mode (Headless CLI + Interactive TUI)**: Run direct non-interactive CLI commands (`install`, `remove`, `update`, `search`, `info`, `list`, `orphans`, `clean-cache`, `reinstall`, `reinstall-all`, `repos`) or launch the interactive TUI with zero arguments. Pass `-i` / `--interactive` to choose interactively across multiple sources or run in an embedded PTY (`cvt`).
+- **Smart Multi-Source Resolution**: Automatically searches all enabled sources on your distro and selects the highest-priority native repository (`PreferredRepo` / `#1` repo) ahead of secondary layers (`native > flatpak/aur > snap`), unless pinned with `--pacman`/`--aur`/`--flatpak`/`--snap` or chosen interactively with `-i`.
+- **Dual Execution & Sudo Elevation**: Clean non-interactive progress streaming by default with automatic `sudo` / `doas` prompt fallback, plus optional interactive PTY execution.
 - **Audit Logs & Crash Recovery (`o`)**: Append-only JSONL (`history.log`), readable text log (`operations.log`), signal tracking (`SIGTERM`/`SIGHUP`/`SIGQUIT`/`SIGINT`), stale PID reconciliation, and in-TUI history viewer with `All | Transactions | Issues` filters.
 
 ## Build & Run
@@ -30,18 +32,29 @@
 # Build static binary (CGO_ENABLED=0) to ./bin/pkgmgr
 ./scripts/build.sh
 
-# Read-only safe host inspection (makes no system modifications)
-./bin/pkgmgr --dry-run
-
-# Source / diagnostic flags
+# Prettified help & backend diagnostics
+./bin/pkgmgr --help
 ./bin/pkgmgr --backends      # Print detected OS, active backends & XDG paths
-./bin/pkgmgr --aur           # Filter to AUR (validates Arch/Arch-based host; read-only browse if helper missing)
-./bin/pkgmgr --flatpak       # Filter to Flatpak packages
-./bin/pkgmgr --snap          # Filter to Snap packages (errors cleanly if snapd not installed)
-./bin/pkgmgr --pacman        # Filter to Pacman repositories (--apt / --dnf / --zypper / --apk also supported)
-./bin/pkgmgr --source extra --search neovim
 
-# Navigation & execution flags
+# Headless CLI (non-interactive by default)
+./bin/pkgmgr search firefox
+./bin/pkgmgr info firefox
+./bin/pkgmgr install firefox                  # Prefers native repo priority (or use -i to pick)
+./bin/pkgmgr install -i firefox               # Interactive source selector + interactive execution
+./bin/pkgmgr install --aur yay-bin            # Explicit AUR install (--pacman/--apt/--dnf/--zypper/--apk/--flatpak/--snap)
+./bin/pkgmgr remove firefox
+./bin/pkgmgr update --dry-run                 # Full cross-backend upgrade preview
+./bin/pkgmgr list --orphans                   # Filter: --installed, --updates, --orphans, --explicit, --foreign
+./bin/pkgmgr orphans                          # Remove unused orphan packages
+./bin/pkgmgr clean-cache                      # Trim/clean package cache
+./bin/pkgmgr reinstall bash pacman            # Reinstall specific native packages
+./bin/pkgmgr reinstall-all --dry-run          # Reinstall all native (non-foreign) packages
+./bin/pkgmgr repos                            # Inspect repo priority order, backups, or `repos rollback <id>`
+
+# Interactive TUI (default with no subcommand)
+./bin/pkgmgr
+./bin/pkgmgr --dry-run
+./bin/pkgmgr --source aur --search yay
 ./bin/pkgmgr --tab updates --variant workbench
 ./bin/pkgmgr --update        # Start on Updates ready to confirm
 ./bin/pkgmgr --sync          # Force catalog refresh on startup

@@ -94,6 +94,10 @@ if [[ "$TARGET" == "all" || "$TARGET" == "arch" ]]; then
         bash -ceu '
             pacman -Sy --noconfirm >/dev/null
             /opt/pkgmgr-test/pkgmgr --version
+            /opt/pkgmgr-test/pkgmgr --allow-root --backends
+            /opt/pkgmgr-test/pkgmgr --allow-root search jq | grep -q jq
+            /opt/pkgmgr-test/pkgmgr --allow-root install --dry-run jq | grep -q "pacman -S"
+            /opt/pkgmgr-test/pkgmgr --allow-root reinstall-all --dry-run | grep -q "Reinstall All"
             /opt/pkgmgr-test/arch-integration.test -test.v
             /opt/pkgmgr-test/aur-integration.test -test.v
         '
@@ -109,6 +113,12 @@ if [[ "$TARGET" == "all" || "$TARGET" == "alpine" ]]; then
         sh -ceu '
             apk update >/dev/null
             /opt/pkgmgr-test/pkgmgr --version
+            /opt/pkgmgr-test/pkgmgr --allow-root --backends
+            /opt/pkgmgr-test/pkgmgr --allow-root install jq && command -v jq >/dev/null
+            /opt/pkgmgr-test/pkgmgr --allow-root reinstall jq
+            /opt/pkgmgr-test/pkgmgr --allow-root remove jq
+            /opt/pkgmgr-test/pkgmgr --allow-root clean-cache
+            /opt/pkgmgr-test/pkgmgr --allow-root reinstall-all --dry-run | grep -q "apk fix --reinstall"
             /opt/pkgmgr-test/apk-integration.test -test.v
         '
     run_pty_tui_smoke "docker.io/library/alpine:latest" "apk update >/dev/null" "Alpine"
@@ -123,6 +133,10 @@ if [[ "$TARGET" == "all" || "$TARGET" == "debian" ]]; then
         sh -ceu '
             apt-get update -qq >/dev/null
             /opt/pkgmgr-test/pkgmgr --version
+            /opt/pkgmgr-test/pkgmgr --allow-root --backends
+            /opt/pkgmgr-test/pkgmgr --allow-root list | grep -q bash
+            /opt/pkgmgr-test/pkgmgr --allow-root install --dry-run nano | grep -q "apt-get install -y nano"
+            /opt/pkgmgr-test/pkgmgr --allow-root reinstall-all --dry-run | grep -q "apt-get install --reinstall"
             /opt/pkgmgr-test/apt-integration.test -test.v
         '
     run_pty_tui_smoke "docker.io/library/debian:bookworm-slim" "apt-get update -qq >/dev/null" "Debian"
@@ -136,6 +150,10 @@ if [[ "$TARGET" == "all" || "$TARGET" == "fedora" ]]; then
         registry.fedoraproject.org/fedora:latest \
         sh -ceu '
             /opt/pkgmgr-test/pkgmgr --version
+            /opt/pkgmgr-test/pkgmgr --allow-root --backends
+            /opt/pkgmgr-test/pkgmgr --allow-root list | grep -q bash
+            /opt/pkgmgr-test/pkgmgr --allow-root repos | grep -q fedora
+            ! /opt/pkgmgr-test/pkgmgr --allow-root reinstall-all --dry-run | grep -q gpg-pubkey
             /opt/pkgmgr-test/dnf-integration.test -test.v
         '
     run_pty_tui_smoke "registry.fedoraproject.org/fedora:latest" "true" "Fedora"
@@ -149,6 +167,10 @@ if [[ "$TARGET" == "all" || "$TARGET" == "opensuse" ]]; then
         registry.opensuse.org/opensuse/tumbleweed:latest \
         sh -ceu '
             /opt/pkgmgr-test/pkgmgr --version
+            /opt/pkgmgr-test/pkgmgr --allow-root --backends
+            /opt/pkgmgr-test/pkgmgr --allow-root list | grep -q bash
+            /opt/pkgmgr-test/pkgmgr --allow-root repos | grep -q repo-oss
+            ! /opt/pkgmgr-test/pkgmgr --allow-root reinstall-all --dry-run | grep -q gpg-pubkey
             /opt/pkgmgr-test/zypper-integration.test -test.v
         '
     run_pty_tui_smoke "registry.opensuse.org/opensuse/tumbleweed:latest" "true" "openSUSE"
