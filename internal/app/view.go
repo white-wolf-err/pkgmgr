@@ -124,9 +124,19 @@ func (m Model) searchBeamCursor(packedOffset int) *tea.Cursor {
 func (m Model) renderActiveList(innerW, innerH int, showDesc bool) string {
 	switch m.activeTab {
 	case components.TabInstall:
+		if len(m.availMatches) == 0 && m.syncing {
+			msg := "Loading package catalog..."
+			if m.opts.InitialSource != "" {
+				msg = "Loading " + m.opts.InitialSource + " catalog..."
+			}
+			return m.theme.BadgeInfo.Render("  " + m.syncSpinner.View() + " " + msg)
+		}
 		out, _, _ := views.RenderInstallList(m.theme, m.available, m.availMatches, m.installCursor, m.installOffset, innerH, innerW, showDesc, m.queuedOp)
 		return out
 	case components.TabRemove:
+		if len(m.instMatches) == 0 && m.syncing {
+			return m.theme.BadgeInfo.Render("  " + m.syncSpinner.View() + " Loading installed packages...")
+		}
 		out, _, _ := views.RenderRemoveList(m.theme, m.installed, m.instMatches, m.removeCursor, m.removeOffset, innerH, innerW, showDesc, m.queuedOp)
 		return out
 	case components.TabUpdates:

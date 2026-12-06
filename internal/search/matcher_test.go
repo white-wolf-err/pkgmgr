@@ -91,3 +91,15 @@ func BenchmarkSearch150k(b *testing.B) {
 		_ = idx.Search(ctx, "sample042", FilterOptions{})
 	}
 }
+
+func TestSearchBackendFilter(t *testing.T) {
+	idx := NewIndex([]backend.Package{
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "core", Name: "bash"}, RepoPriority: 1},
+		{Key: backend.PkgKey{Backend: "aur", Repo: "aur", Name: "yay-bin"}, RepoPriority: 1000},
+		{Key: backend.PkgKey{Backend: "flatpak", Repo: "flathub", Scope: "user", Name: "org.mozilla.firefox"}, RepoPriority: 950},
+	})
+	matches := idx.Search(context.Background(), "", FilterOptions{Backend: "flatpak"})
+	if len(matches) != 1 || matches[0].Index != 2 {
+		t.Fatalf("expected only flatpak backend match, got %+v", matches)
+	}
+}

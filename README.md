@@ -16,7 +16,7 @@
 ## Key Features
 
 - **4 Focused Screens (`1`–`4` / `Tab`)**:
-  - `1 Install` — Instant sharded parallel `fzf` fuzzy search across 145k+ packages, primary repo tiering, filter chips (`All`, `Installed`, `Updates`, `Not Installed`, per-repo, `aur`, `flathub`), live `●` / `↑` status column, multi-select queue, and full `Package Info` card.
+  - `1 Install` — Instant sharded parallel `fzf` fuzzy search across 145k+ packages, primary repo tiering, filter chips (`All`, `Installed`, `Updates`, `Not Installed`, per-repo, `aur`, `flathub`), live trailing `●` / `↑` status column, multi-select queue, and full `Package Info` card with always-visible `Description:`.
   - `2 Remove` — Scope filters (`All`, `Explicit`, `Deps`, `Foreign`, `Orphans`), configurable flags (`-Rs` / `-Rns` / `-R`), orphan cleanup, and `CONFIRM` safety lock for protected system/kernel packages.
   - `3 Updates` — Split pending updates view showing `Current -> New`, sizes, one-key `U` full multi-backend system update, and `a` select-all.
   - `4 Repos` — Reorder repository/remote priorities (`K`/`J`), inspect unified diffs (`Enter`), validate natively (`pacman-conf`, etc.), save automatic backups, and roll back in one keypress (`b`).
@@ -33,10 +33,18 @@
 # Read-only safe host inspection (makes no system modifications)
 ./bin/pkgmgr --dry-run
 
-# Useful flags
+# Source / diagnostic flags
+./bin/pkgmgr --backends      # Print detected OS, active backends & XDG paths
+./bin/pkgmgr --aur           # Filter to AUR (validates Arch/Arch-based host; read-only browse if helper missing)
+./bin/pkgmgr --flatpak       # Filter to Flatpak packages
+./bin/pkgmgr --snap          # Filter to Snap packages (errors cleanly if snapd not installed)
+./bin/pkgmgr --pacman        # Filter to Pacman repositories (--apt / --dnf / --zypper / --apk also supported)
+./bin/pkgmgr --source extra --search neovim
+
+# Navigation & execution flags
 ./bin/pkgmgr --tab updates --variant workbench
 ./bin/pkgmgr --update        # Start on Updates ready to confirm
-./bin/pkgmgr --sync          # Bypass cached snapshot and force live sync
+./bin/pkgmgr --sync          # Force catalog refresh on startup
 ./bin/pkgmgr --interactive   # Default to embedded interactive PTY execution
 ```
 
@@ -80,6 +88,27 @@ go test -race ./...
 
 # Optional read-only host live verification (Arch/AUR + Flatpak)
 PKGMGR_ALLOW_LIVE_HOST_READONLY=1 go test -count=1 -tags integration -v ./internal/backend/aur ./internal/backend/flatpak
+```
+
+### Trying Distros Interactively Yourself (Rootless Podman / Distrobox)
+
+Since `./bin/pkgmgr` is a single `CGO_ENABLED=0` static binary, you can mount it directly into any ephemeral distro container (always use isolated `--config` / `XDG_*` dirs in Distrobox so host caches are untouched):
+
+```bash
+# Arch Linux (pacman):
+podman run --rm -it -v ./bin/pkgmgr:/usr/local/bin/pkgmgr:ro,Z archlinux:latest sh -c 'pacman -Sy && pkgmgr --allow-root --dry-run'
+
+# Debian / Ubuntu (apt):
+podman run --rm -it -v ./bin/pkgmgr:/usr/local/bin/pkgmgr:ro,Z debian:bookworm-slim sh -c 'apt-get update && pkgmgr --allow-root --dry-run'
+
+# Fedora (dnf5):
+podman run --rm -it -v ./bin/pkgmgr:/usr/local/bin/pkgmgr:ro,Z registry.fedoraproject.org/fedora:latest sh -c 'dnf makecache && pkgmgr --allow-root --dry-run'
+
+# openSUSE Tumbleweed (zypper):
+podman run --rm -it -v ./bin/pkgmgr:/usr/local/bin/pkgmgr:ro,Z opensuse/tumbleweed:latest sh -c 'zypper --non-interactive ref && pkgmgr --allow-root --dry-run'
+
+# Alpine Linux (apk):
+podman run --rm -it -v ./bin/pkgmgr:/usr/local/bin/pkgmgr:ro,Z alpine:latest sh -c 'apk update && pkgmgr --allow-root --dry-run'
 ```
 
 More architectural and backend notes live in [`docs/architecture.md`](docs/architecture.md) and [`docs/backends.md`](docs/backends.md).

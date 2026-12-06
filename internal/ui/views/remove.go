@@ -99,13 +99,14 @@ func RenderRemoveList(
 
 	var lines []string
 	if hdrRows > 0 {
-		hdrCols := "   " + components.PadRight("REPO", repoW) + " S " + components.PadRight("PACKAGE", nameW)
+		hdrCols := "   " + components.PadRight("REPO", repoW) + " " + components.PadRight("PACKAGE", nameW)
 		if descW > 0 {
 			hdrCols += " " + components.PadRight("DESCRIPTION", descW)
 		}
 		if showSize {
 			hdrCols += " " + components.PadRight("SIZE", sizeW)
 		}
+		hdrCols += " S"
 		lines = append(lines, th.TableHeader.Render(components.PadRight(hdrCols, innerW)))
 	}
 
@@ -163,13 +164,14 @@ func RenderRemoveList(
 		}
 
 		if isCursor {
-			rowPlain := th.Icons.Cursor + markPlain + " " + repoStr + " " + badgePlain + " " + nameStr
+			rowPlain := th.Icons.Cursor + markPlain + " " + repoStr + " " + nameStr
 			if descW > 0 {
 				rowPlain += " " + descPlain
 			}
 			if showSize {
 				rowPlain += " " + szPlain
 			}
+			rowPlain += " " + badgePlain
 			lines = append(lines, th.RowActiveRow.Render(components.PadRight(rowPlain, innerW)))
 			continue
 		}
@@ -185,8 +187,6 @@ func RenderRemoveList(
 		b.WriteString(" ")
 		b.WriteString(repoStyled)
 		b.WriteString(" ")
-		b.WriteString(badgeStyled)
-		b.WriteString(" ")
 		b.WriteString(nameStyle.Render(nameStr))
 		if descW > 0 {
 			b.WriteString(" ")
@@ -196,6 +196,8 @@ func RenderRemoveList(
 			b.WriteString(" ")
 			b.WriteString(th.Muted.Render(szPlain))
 		}
+		b.WriteString(" ")
+		b.WriteString(badgeStyled)
 		lines = append(lines, ansi.Truncate(b.String(), innerW, "…"))
 	}
 	body := components.AttachScrollbar(th, strings.Join(lines, "\n"), len(matches)+hdrRows, off, height, width)

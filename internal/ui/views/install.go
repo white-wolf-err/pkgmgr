@@ -19,6 +19,7 @@ import (
 type InstallFilterChip struct {
 	Label   string
 	Repo    string
+	Backend string
 	OnlyIn  bool
 	NotIn   bool
 	OnlyUpd bool
@@ -101,8 +102,8 @@ func RenderInstallList(
 		sizeW = 7
 	}
 
-	// fixed columns: prefix(3) + repo + sp(1) + badge(1) + sp(1) + ver + [sp(1)+size]
-	fixedNonDesc := 3 + repoW + 1 + 1 + 1 + 1 + verW
+	// fixed columns: prefix(3) + repo + sp(1) + name + ver + [sp(1)+size] + sp(1) + S(1)
+	fixedNonDesc := 3 + repoW + 1 + 1 + verW + 2
 	if showSize {
 		fixedNonDesc += sizeW + 1
 	}
@@ -114,7 +115,7 @@ func RenderInstallList(
 
 	var lines []string
 	if hdrRows > 0 {
-		hdrCols := fmt.Sprintf("   %s S %s",
+		hdrCols := fmt.Sprintf("   %s %s",
 			components.PadRight("REPO", repoW),
 			components.PadRight("PACKAGE", nameW),
 		)
@@ -125,6 +126,7 @@ func RenderInstallList(
 		if showSize {
 			hdrCols += " " + components.PadRight("SIZE", sizeW)
 		}
+		hdrCols += " S"
 		lines = append(lines, th.TableHeader.Render(components.PadRight(hdrCols, innerW)))
 	}
 
@@ -172,7 +174,7 @@ func RenderInstallList(
 		}
 
 		if isCursor {
-			rowPlain := th.Icons.Cursor + markPlain + " " + repoStr + " " + badgePlain + " " + nameStr
+			rowPlain := th.Icons.Cursor + markPlain + " " + repoStr + " " + nameStr
 			if descW > 0 {
 				rowPlain += " " + descPlain
 			}
@@ -180,6 +182,7 @@ func RenderInstallList(
 			if showSize {
 				rowPlain += " " + szPlain
 			}
+			rowPlain += " " + badgePlain
 			lines = append(lines, th.RowActiveRow.Render(components.PadRight(rowPlain, innerW)))
 			continue
 		}
@@ -195,8 +198,6 @@ func RenderInstallList(
 		b.WriteString(" ")
 		b.WriteString(repoStyled)
 		b.WriteString(" ")
-		b.WriteString(badgeStyled)
-		b.WriteString(" ")
 		b.WriteString(nameStyle.Render(nameStr))
 		if descW > 0 {
 			b.WriteString(" ")
@@ -208,6 +209,8 @@ func RenderInstallList(
 			b.WriteString(" ")
 			b.WriteString(th.Muted.Render(szPlain))
 		}
+		b.WriteString(" ")
+		b.WriteString(badgeStyled)
 		lines = append(lines, ansi.Truncate(b.String(), innerW, "…"))
 	}
 

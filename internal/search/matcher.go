@@ -16,9 +16,10 @@ import (
 	"github.com/white-wolf-err/pkgmgr/internal/backend"
 )
 
-// FilterOptions restricts search results by repository or installation state.
+// FilterOptions restricts search results by repository, backend, or installation state.
 type FilterOptions struct {
 	Repo           string
+	Backend        string
 	OnlyInstalled  bool
 	OnlyNotInst    bool
 	OnlyExplicit   bool
@@ -201,7 +202,7 @@ func (idx *Index) filterOnly(ctx context.Context, opts FilterOptions) []Match {
 		// When browsing all sources without an explicit repo filter, show primary OS
 		// repository packages before secondary catalogs (AUR/Flatpak/Snap, prio >= 900)
 		// so installed and core distro packages are immediately visible at the top.
-		if opts.Repo == "" {
+		if opts.Repo == "" && opts.Backend == "" {
 			secI := pi.repoPrio >= 900
 			secJ := pj.repoPrio >= 900
 			if secI != secJ {
@@ -221,6 +222,9 @@ func (idx *Index) filterOnly(ctx context.Context, opts FilterOptions) []Match {
 
 func matchesFilter(pkg backend.Package, opts FilterOptions) bool {
 	if opts.Repo != "" && pkg.Key.Repo != opts.Repo {
+		return false
+	}
+	if opts.Backend != "" && pkg.Key.Backend != opts.Backend {
 		return false
 	}
 	if opts.OnlyInstalled && !pkg.Installed {

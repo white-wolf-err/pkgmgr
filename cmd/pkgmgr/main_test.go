@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/pkgmgr/internal/config"
 	"github.com/white-wolf-err/pkgmgr/internal/history"
 )
 
@@ -142,5 +143,38 @@ func TestMainLogsUnexpectedSIGHUPAndSIGTERM(t *testing.T) {
 				t.Fatalf("expected operations.log to mention %s; err=%v log=%q", tc.wantSig, err, string(humanBytes))
 			}
 		})
+	}
+}
+
+func TestResolveSourceFlagsAndArchChecks(t *testing.T) {
+	debCaps := backend.SystemCapabilities{
+		OS:     backend.OSRelease{ID: "debian", PrettyName: "Debian GNU/Linux 12"},
+		HasApt: true,
+	}
+	if _, _, err := resolveSourceFlags(debCaps, config.Default(), "/tmp/cfg.toml", "", true, false, false, false, false, false, false, false); err == nil || !strings.Contains(err.Error(), "Arch or Arch-based") {
+		t.Fatalf("expected --aur rejection on Debian, got err=%v", err)
+	}
+	if _, _, err := resolveSourceFlags(debCaps, config.Default(), "/tmp/cfg.toml", "", false, false, true, false, false, false, false, false); err == nil || !strings.Contains(err.Error(), "snap") {
+		t.Fatalf("expected --snap rejection when snap binary missing, got err=%v", err)
+	}
+	if src, _, err := resolveSourceFlags(debCaps, config.Default(), "/tmp/cfg.toml", "", false, false, false, false, true, false, false, false); err != nil || src != "apt" {
+		t.Fatalf("expected --apt accepted on Debian, got src=%q err=%v", src, err)
+	}
+
+	omarchyNoHelper := backend.SystemCapabilities{
+		OS:        backend.OSRelease{ID: "omarchy", IDLike: []string{"arch"}, PrettyName: "Omarchy"},
+		HasPacman: true,
+	}
+	if !omarchyNoHelper.IsArchBased() {
+		t.Fatalf("expected Omarchy (id_like=arch) to be recognized as Arch-based")
+	}
+	src, note, err := resolveSourceFlags(omarchyNoHelper, config.Default(), "/tmp/cfg.toml", "", true, false, false, false, false, false, false, false)
+	if err != nil || src != "aur" || !strings.Contains(note, "no yay/paru") {
+		t.Fatalf("expected --aur read-only warning on Arch without helper, got src=%q note=%q err=%v", src, note, err)
+	}
+	cfgOff := config.Default()
+	cfgOff.General.AURHelper = config.AUROff
+	if _, _, err := resolveSourceFlags(omarchyNoHelper, cfgOff, "/tmp/cfg.toml", "", true, false, false, false, false, false, false, false); err == nil || !strings.Contains(err.Error(), "disabled in config") {
+		t.Fatalf("expected --aur error when aur_helper=off, got err=%v", err)
 	}
 }

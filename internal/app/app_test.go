@@ -700,12 +700,22 @@ func TestLongPackageNamesTiledDescriptionHiddenAndRichDetails(t *testing.T) {
 		t.Fatalf("expected REPO column and installed/update status icons on Remove tab:\n%s", remView)
 	}
 
-	// 3b. Install tab shows prominent S status column right between REPO and PACKAGE,
+	// 3b. Install tab shows prominent S status column as the LAST column,
 	// including Updates chip filtering and reconciled Installed/Upgradable badges.
 	m.activeTab = components.TabInstall
 	instView := ansi.Strip(m.View().Content)
-	if !strings.Contains(instView, "REPO") || !strings.Contains(instView, " S ") || !strings.Contains(instView, "●") || !strings.Contains(instView, "↑") {
+	if !strings.Contains(instView, "REPO") || !strings.Contains(instView, " S") || !strings.Contains(instView, "●") || !strings.Contains(instView, "↑") {
 		t.Fatalf("expected prominent S column with ● and ↑ badges on Install tab:\n%s", instView)
+	}
+	for _, line := range strings.Split(instView, "\n") {
+		if strings.Contains(line, "REPO") && strings.Contains(line, "PACKAGE") && strings.Contains(line, "VERSION") {
+			verIdx := strings.Index(line, "VERSION")
+			sIdx := strings.LastIndex(line, " S")
+			if sIdx <= verIdx {
+				t.Fatalf("expected status column S after VERSION in last column, got header: %q", line)
+			}
+			break
+		}
 	}
 	// Updates chip (index 2) filters cleanly to chromium only.
 	m.installChipIdx = 2
@@ -716,10 +726,11 @@ func TestLongPackageNamesTiledDescriptionHiddenAndRichDetails(t *testing.T) {
 	m.installChipIdx = 0
 	m.availMatches = m.availIdx.Search(context.Background(), "", m.syncInstallOpts())
 
-	// 4. Rich Package Info card metadata & scrolling.
+	// 4. Rich Package Info card metadata, explicit Description row & scrolling.
 	th := theme.New(config.ThemeTerminal, config.IconUnicode, true)
 	richPkg := &backend.Package{
 		Key:           backend.PkgKey{Backend: "pacman", Repo: "core", Scope: "system", Name: "pacman"},
+		Description:   "A library-based package manager with dependency support",
 		Version:       "7.1.0-1",
 		Installed:     true,
 		Reason:        backend.ReasonDependency,
@@ -739,8 +750,8 @@ func TestLongPackageNamesTiledDescriptionHiddenAndRichDetails(t *testing.T) {
 		IsQueued: true,
 		QueuedOp: backend.OpRemove,
 	})
-	if !strings.Contains(card, "[- Queued]") || !strings.Contains(card, "Also In:") {
-		t.Fatalf("expected queued badge and Also In repos in detail card:\n%s", card)
+	if !strings.Contains(card, "[- Queued]") || !strings.Contains(card, "Description:") || !strings.Contains(card, "Also In:") {
+		t.Fatalf("expected queued badge, Description row, and Also In repos in detail card:\n%s", card)
 	}
 	if maxScroll <= 0 {
 		t.Fatalf("expected scrollable overflow for rich detail card at height 12")
@@ -754,5 +765,32 @@ func TestLongPackageNamesTiledDescriptionHiddenAndRichDetails(t *testing.T) {
 	})
 	if !strings.Contains(scrolledCard, "426 installed file(s)") || !strings.Contains(scrolledCard, "/etc/pacman.conf [modified]") {
 		t.Fatalf("expected installed file count, binaries, and modified backup files after scrolling:\n%s", scrolledCard)
+	}
+
+	// 5. Progressive sync primarySyncedMsg displays native packages before full catalog finishes,
+	// and InitialSource chip identity stays locked across new repo additions (e.g. flathub inserted before aur).
+	mSync := NewModel(Options{
+		Provider:      m.provider,
+		InitialSource: "aur",
+		Caps:          backend.SystemCapabilities{OS: backend.OSRelease{ID: "arch"}, HasPacman: true, HasYay: true},
+	})
+	ns1, _ := mSync.Update(primarySyncedMsg{
+		repos:     []backend.RepoInfo{{ID: "core"}, {ID: "extra"}},
+		available: []backend.Package{{Key: backend.PkgKey{Backend: "pacman", Repo: "core", Name: "bash"}, Description: "GNU Bourne Again shell", Version: "5.2-1"}},
+	})
+	mSync1 := ns1.(Model)
+	if len(mSync1.availMatches) != 0 {
+		t.Fatalf("expected aur filter active on primarySyncedMsg before aur arrives, got %+v", mSync1.availMatches)
+	}
+	ns2, _ := mSync1.Update(catalogSyncedMsg{
+		repos: []backend.RepoInfo{{ID: "core"}, {ID: "extra"}, {ID: "flathub (user)", Backend: "flatpak"}},
+		available: []backend.Package{
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "core", Name: "bash"}, Description: "GNU Bourne Again shell", Version: "5.2-1"},
+			{Key: backend.PkgKey{Backend: "aur", Repo: "aur", Name: "yay-bin"}, Description: "AUR helper", Version: "13.1.0-1", RepoPriority: 1000},
+		},
+	})
+	mSync2 := ns2.(Model)
+	if mSync2.installChips[mSync2.installChipIdx].Label != "aur" || len(mSync2.availMatches) != 1 || mSync2.available[mSync2.availMatches[0].Index].Key.Name != "yay-bin" {
+		t.Fatalf("expected active chip to remain 'aur' and show yay-bin after flathub insertion, got chip=%+v matches=%+v", mSync2.installChips[mSync2.installChipIdx], mSync2.availMatches)
 	}
 }

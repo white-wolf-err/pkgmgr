@@ -24,20 +24,23 @@ import (
 
 // Options configures the root TUI Model at startup.
 type Options struct {
-	Provider    backend.PackageProvider
-	RepoManager backend.RepoManager
-	Caps        backend.SystemCapabilities
-	Config      config.Config
-	ConfigPath  string
-	CacheStore  *cache.Store
-	History     *history.Store
-	Tracker     *history.RunTracker
-	InitialTab  components.TabID
-	Variant     config.UIVariant
-	DryRun      bool
-	ForceSync   bool
-	Interactive bool
-	UpdateFocus bool
+	Provider      backend.PackageProvider
+	RepoManager   backend.RepoManager
+	Caps          backend.SystemCapabilities
+	Config        config.Config
+	ConfigPath    string
+	CacheStore    *cache.Store
+	History       *history.Store
+	Tracker       *history.RunTracker
+	InitialTab    components.TabID
+	InitialSource string
+	InitialQuery  string
+	InitialStatus string
+	Variant       config.UIVariant
+	DryRun        bool
+	ForceSync     bool
+	Interactive   bool
+	UpdateFocus   bool
 }
 
 // Model is the root Bubble Tea v2 application model.
@@ -119,27 +122,29 @@ type Model struct {
 	sysUpgrade bool
 
 	// Overlays & lifecycle tracking
-	confirm        modals.ConfirmState
-	progress       modals.ProgressState
-	progressCh     chan tea.Msg
-	txCancel       context.CancelFunc
-	activeTxRunID  string
-	txAborting     bool
-	settingsCur    int
-	cleanupCur     int
-	historyEntries []history.TxRecord
-	historyCursor  int
-	historyFilter  int // 0: All, 1: Transactions, 2: Issues
-	sudoInput      textinput.Model
-	sudoErr        string
-	pendingSpecs    []backend.CommandSpec
-	pendingTarget   []string
-	ptyQueue        []backend.CommandSpec
-	ptyTargets      []string
-	interactiveSess *runner.InteractiveSession
-	ptyScroll       int
-	ptySummary      string
-	ptyResult       *runner.TxResult
+	confirm           modals.ConfirmState
+	progress          modals.ProgressState
+	progressCh        chan tea.Msg
+	txCancel          context.CancelFunc
+	activeTxRunID     string
+	txAborting        bool
+	settingsCur       int
+	cleanupCur        int
+	historyEntries    []history.TxRecord
+	historyCursor     int
+	historyFilter     int // 0: All, 1: Transactions, 2: Issues
+	sudoInput         textinput.Model
+	sudoErr           string
+	sudoPass          string
+	initSourceApplied bool
+	pendingSpecs      []backend.CommandSpec
+	pendingTarget     []string
+	ptyQueue          []backend.CommandSpec
+	ptyTargets        []string
+	interactiveSess   *runner.InteractiveSession
+	ptyScroll         int
+	ptySummary        string
+	ptyResult         *runner.TxResult
 }
 
 // NewModel initializes the Bubble Tea v2 root Model.
@@ -221,6 +226,14 @@ func NewModel(opts Options) Model {
 	if opts.UpdateFocus {
 		m.activeTab = components.TabUpdates
 	}
+	if opts.InitialStatus != "" {
+		m.statusMsg = opts.InitialStatus
+	}
+	if opts.InitialQuery != "" {
+		m.installInput.SetValue(opts.InitialQuery)
+		m.removeInput.SetValue(opts.InitialQuery)
+	}
+	m.applyInitialSourceChip()
 	return m
 }
 
@@ -440,6 +453,12 @@ func chipRepoID(r backend.RepoInfo) string {
 }
 
 func (m *Model) rebuildInstallChips(repos []backend.RepoInfo) {
+	var prevChip views.InstallFilterChip
+	hasPrev := m.installChipIdx >= 0 && m.installChipIdx < len(m.installChips)
+	if hasPrev {
+		prevChip = m.installChips[m.installChipIdx]
+	}
+
 	chips := []views.InstallFilterChip{
 		{Label: "All"},
 		{Label: "Installed", OnlyIn: true},
@@ -471,9 +490,64 @@ func (m *Model) rebuildInstallChips(repos []backend.RepoInfo) {
 			Repo:  extraRepo,
 		})
 	}
+	// If launched with a backend filter spanning multiple repos (e.g. --pacman/--apt/--flatpak),
+	// ensure a dedicated chip exists for that backend when needed.
+	if src := strings.ToLower(strings.TrimSpace(m.opts.InitialSource)); src != "" {
+		matched := false
+		for _, c := range chips {
+			if strings.EqualFold(c.Repo, src) || strings.EqualFold(c.Label, src) {
+				matched = true
+				break
+			}
+		}
+		if !matched && isBackendSourceName(src) {
+			chips = append(chips, views.InstallFilterChip{
+				Label:   src,
+				Backend: src,
+			})
+		}
+	}
 	m.installChips = chips
-	if m.installChipIdx >= len(chips) {
-		m.installChipIdx = 0
+	m.installChipIdx = 0
+	if hasPrev {
+		for i, c := range chips {
+			if c.Label == prevChip.Label && c.Repo == prevChip.Repo && c.Backend == prevChip.Backend &&
+				c.OnlyIn == prevChip.OnlyIn && c.NotIn == prevChip.NotIn && c.OnlyUpd == prevChip.OnlyUpd {
+				m.installChipIdx = i
+				break
+			}
+		}
+	}
+	m.applyInitialSourceChip()
+}
+
+func isBackendSourceName(src string) bool {
+	switch src {
+	case "pacman", "aur", "flatpak", "snap", "apt", "dnf", "zypper", "apk":
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Model) applyInitialSourceChip() {
+	if m.initSourceApplied || strings.TrimSpace(m.opts.InitialSource) == "" {
+		return
+	}
+	src := strings.ToLower(strings.TrimSpace(m.opts.InitialSource))
+	for i, c := range m.installChips {
+		if strings.EqualFold(c.Label, src) || strings.EqualFold(c.Repo, src) || strings.EqualFold(c.Backend, src) {
+			m.installChipIdx = i
+			m.initSourceApplied = true
+			return
+		}
+	}
+	if isBackendSourceName(src) {
+		m.installChips = append(m.installChips, views.InstallFilterChip{
+			Label:   src,
+			Backend: src,
+		})
+		m.installChipIdx = len(m.installChips) - 1
 	}
 }
 
@@ -497,7 +571,10 @@ func (m *Model) extraSourceChips(seen map[string]bool) []string {
 }
 
 func (m *Model) hasAURChip() bool {
-	if m.cfg.General.AURHelper != config.AUROff && (m.caps.HasParu || m.caps.HasYay) {
+	if !m.caps.IsArchBased() {
+		return false
+	}
+	if m.cfg.General.AURHelper != config.AUROff && (m.caps.HasParu || m.caps.HasYay || m.caps.HasPacman) {
 		return true
 	}
 	for _, p := range m.available {
@@ -515,6 +592,7 @@ func (m *Model) syncInstallOpts() search.FilterOptions {
 	c := m.installChips[m.installChipIdx]
 	return search.FilterOptions{
 		Repo:           c.Repo,
+		Backend:        c.Backend,
 		OnlyInstalled:  c.OnlyIn,
 		OnlyNotInst:    c.NotIn,
 		OnlyUpgradable: c.OnlyUpd,

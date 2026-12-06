@@ -28,6 +28,13 @@ type cacheLoadedMsg struct {
 	ok   bool
 }
 
+type primarySyncedMsg struct {
+	available []backend.Package
+	installed []backend.Package
+	repos     []backend.RepoInfo
+	err       error
+}
+
 type catalogSyncedMsg struct {
 	available []backend.Package
 	installed []backend.Package
@@ -76,6 +83,7 @@ type repoAppliedMsg struct {
 }
 
 type sudoAuthMsg struct {
+	pw  string
 	err error
 }
 
@@ -163,18 +171,32 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.origRepoOrder[i] = r.ID
 				}
 			}
-			m.applySnapshot(msg.snap.Available, msg.snap.Installed, msg.snap.Updates)
+			m.available = msg.snap.Available
+			m.installed = msg.snap.Installed
 			if len(msg.snap.Repos) > 0 {
 				m.rebuildInstallChips(msg.snap.Repos)
 			}
-			ttl := time.Duration(m.cfg.General.CacheTTLSeconds) * time.Second
-			if m.opts.ForceSync || !msg.snap.IsFresh(ttl, time.Now().UTC()) {
-				return m, m.startSyncCmd()
-			}
-			// Still refresh repos & updates silently in background.
+			m.applySnapshot(msg.snap.Available, msg.snap.Installed, msg.snap.Updates)
+			// Warm cache hit: keep cached catalog visible while refreshing full state asynchronously.
 			return m, m.startSyncCmd()
 		}
-		return m, m.startSyncCmd()
+		// Cold first start (no valid cache): load primary OS catalog first for instant UI, then extras/updates.
+		return m, m.startPrimarySyncCmd()
+
+	case primarySyncedMsg:
+		if msg.err == nil && (len(msg.available) > 0 || len(msg.installed) > 0) {
+			m.repos = msg.repos
+			m.origRepoOrder = make([]string, len(msg.repos))
+			for i, r := range msg.repos {
+				m.origRepoOrder[i] = r.ID
+			}
+			m.reposDirty = false
+			m.available = msg.available
+			m.installed = msg.installed
+			m.rebuildInstallChips(msg.repos)
+			m.applySnapshot(msg.available, msg.installed, nil)
+		}
+		return m, tea.Batch(m.inspectSelectedCmd(), m.execFullSyncCmd())
 
 	case catalogSyncedMsg:
 		m.syncing = false
@@ -189,9 +211,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.origRepoOrder[i] = r.ID
 		}
 		m.reposDirty = false
-		m.applySnapshot(msg.available, msg.installed, msg.updates)
+		m.available = msg.available
+		m.installed = msg.installed
 		m.rebuildInstallChips(msg.repos)
-		m.statusMsg = ""
+		m.applySnapshot(msg.available, msg.installed, msg.updates)
+		if m.opts.InitialStatus != "" {
+			// Preserve explicit CLI warning (e.g. missing AUR helper notice).
+			m.statusMsg = m.opts.InitialStatus
+		} else {
+			m.statusMsg = ""
+		}
 		return m, m.inspectSelectedCmd()
 
 	case searchResultMsg:
@@ -258,6 +287,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				runner.NotifyDesktop(m.caps, appmeta.Name, "Transaction completed successfully.")
 				return m, m.startSyncCmd()
 			}
+		} else if runner.IsAuthFailure(res.Lines) {
+			m.sudoPass = ""
 		}
 		return m, nil
 
@@ -299,6 +330,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.modal = ModalNone
 		m.sudoErr = ""
+		m.sudoPass = msg.pw
 		m.sudoInput.SetValue("")
 		switch m.pendingAction {
 		case "repo_apply":
@@ -693,7 +725,7 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.C
 			pw := m.sudoInput.Value()
 			return m, func() tea.Msg {
 				err := runner.ValidateSudoPassword(context.Background(), pw)
-				return sudoAuthMsg{err: err}
+				return sudoAuthMsg{pw: pw, err: err}
 			}
 		default:
 			var cmd tea.Cmd
@@ -954,7 +986,7 @@ func (m Model) handleBackupsKey(key string) (tea.Model, tea.Cmd) {
 		}
 	case "enter":
 		if m.backupCursor < len(m.backups) {
-			if runner.NeedsSudoPassword([]backend.CommandSpec{{NeedsRoot: true}}) {
+			if runner.NeedsSudoPrompt([]backend.CommandSpec{{NeedsRoot: true}}, m.sudoPass != "") {
 				m.pendingAction = "repo_rollback"
 				m.modal = ModalSudoPrompt
 				m.sudoErr = ""
@@ -1263,7 +1295,7 @@ func (m Model) executeRepoApply() (tea.Model, tea.Cmd) {
 		m.statusMsg = "[DRY-RUN] Validated pacman.conf diff — no changes written"
 		return m, nil
 	}
-	if runner.NeedsSudoPassword([]backend.CommandSpec{{NeedsRoot: true}}) {
+	if runner.NeedsSudoPrompt([]backend.CommandSpec{{NeedsRoot: true}}, m.sudoPass != "") {
 		m.pendingAction = "repo_apply"
 		m.modal = ModalSudoPrompt
 		m.sudoErr = ""
@@ -1274,9 +1306,11 @@ func (m Model) executeRepoApply() (tea.Model, tea.Cmd) {
 
 func (m Model) applyRepoDiffCmd() tea.Cmd {
 	diff := m.pendingDiff
+	sudoPass := m.sudoPass
 	cmdDesc := fmt.Sprintf("reorder %s -> %s", strings.Join(diff.OldOrder, ","), strings.Join(diff.NewOrder, ","))
 	return func() tea.Msg {
-		if err := m.repoManager.ApplyReorder(context.Background(), diff); err != nil {
+		ctx := backend.WithSudoPassword(context.Background(), sudoPass)
+		if err := m.repoManager.ApplyReorder(ctx, diff); err != nil {
 			return repoAppliedMsg{op: "repo_reorder", command: cmdDesc, targets: diff.NewOrder, err: err}
 		}
 		m.cfg.Priorities.PacmanRepoOrder = append([]string(nil), diff.NewOrder...)
@@ -1292,11 +1326,13 @@ func (m Model) applyRepoDiffCmd() tea.Cmd {
 }
 
 func (m Model) rollbackBackupCmd(id string) tea.Cmd {
+	sudoPass := m.sudoPass
 	return func() tea.Msg {
 		if m.opts.DryRun {
 			return repoAppliedMsg{op: "dry_run", command: "verify backup " + id, targets: []string{id}, msg: "[DRY-RUN] Backup " + id + " verified"}
 		}
-		if err := m.repoManager.RollbackBackup(context.Background(), id); err != nil {
+		ctx := backend.WithSudoPassword(context.Background(), sudoPass)
+		if err := m.repoManager.RollbackBackup(ctx, id); err != nil {
 			return repoAppliedMsg{op: "repo_rollback", command: "rollback " + id, targets: []string{id}, err: err}
 		}
 		return repoAppliedMsg{
@@ -1400,7 +1436,7 @@ func (m Model) beginNonInteractiveOrSudo(specs []backend.CommandSpec, targets []
 		}
 	}
 
-	if runner.NeedsSudoPassword(specs) {
+	if runner.NeedsSudoPrompt(specs, m.sudoPass != "") {
 		m.pendingAction = action
 		m.pendingSpecs = specs
 		m.pendingTarget = targets
@@ -1442,9 +1478,10 @@ func (m Model) launchNonInteractive(specs []backend.CommandSpec, targets []strin
 		HistoryPath:   m.progress.HistoryPath,
 	}
 	m.modal = ModalProgress
+	sudoPass := m.sudoPass
 
 	go func() {
-		res := runner.RunNonInteractiveTracked(txCtx, specs, m.history, m.tracker, runID, opName, targets, planned, txCancel, func(ev runner.ProgressEvent) {
+		res := runner.RunNonInteractiveWithAuth(txCtx, specs, m.history, m.tracker, runID, opName, targets, planned, txCancel, sudoPass, func(ev runner.ProgressEvent) {
 			ch <- txProgressMsg{ev: ev}
 		})
 		ch <- txFinishedMsg{res: res}
@@ -1666,24 +1703,61 @@ func (m Model) loadInitialCmd() tea.Cmd {
 	}
 }
 
+func (m *Model) startPrimarySyncCmd() tea.Cmd {
+	if m.syncing {
+		return nil
+	}
+	m.syncing = true
+	if mp, ok := m.provider.(*backend.MultiProvider); ok {
+		return tea.Batch(m.syncSpinner.Tick, func() tea.Msg {
+			ctx := context.Background()
+			avail, inst, repos, err := mp.ListPrimaryCatalog(ctx, m.repoManager)
+			return primarySyncedMsg{
+				available: avail,
+				installed: inst,
+				repos:     repos,
+				err:       err,
+			}
+		})
+	}
+	return tea.Batch(m.syncSpinner.Tick, m.execFullSyncCmd())
+}
+
 func (m *Model) startSyncCmd() tea.Cmd {
 	if m.syncing {
 		return nil
 	}
 	m.syncing = true
-	return tea.Batch(m.syncSpinner.Tick, func() tea.Msg {
+	return tea.Batch(m.syncSpinner.Tick, m.execFullSyncCmd())
+}
+
+func (m *Model) execFullSyncCmd() tea.Cmd {
+	return func() tea.Msg {
 		ctx := context.Background()
-		avail, err := m.provider.ListAvailable(ctx)
+		var (
+			avail   []backend.Package
+			inst    []backend.Package
+			updates []backend.UpdateItem
+			repos   []backend.RepoInfo
+			backups []backend.BackupEntry
+			err     error
+		)
+		if mp, ok := m.provider.(*backend.MultiProvider); ok {
+			avail, inst, updates, repos, backups, err = mp.SyncAllFast(ctx, m.repoManager)
+		} else {
+			avail, err = m.provider.ListAvailable(ctx)
+			if err == nil {
+				inst, err = m.provider.ListInstalled(ctx)
+			}
+			if err == nil {
+				updates, _ = m.provider.ListUpdates(ctx)
+				repos, _ = m.repoManager.ListRepos(ctx)
+				backups, _ = m.repoManager.ListBackups(ctx)
+			}
+		}
 		if err != nil {
 			return catalogSyncedMsg{err: err}
 		}
-		inst, err := m.provider.ListInstalled(ctx)
-		if err != nil {
-			return catalogSyncedMsg{err: err}
-		}
-		updates, _ := m.provider.ListUpdates(ctx)
-		repos, _ := m.repoManager.ListRepos(ctx)
-		backups, _ := m.repoManager.ListBackups(ctx)
 
 		if m.cacheStore != nil {
 			repoOrder := make([]string, len(repos))
@@ -1708,7 +1782,7 @@ func (m *Model) startSyncCmd() tea.Cmd {
 			repos:     repos,
 			backups:   backups,
 		}
-	})
+	}
 }
 
 func (m *Model) applySnapshot(avail, inst []backend.Package, updates []backend.UpdateItem) {

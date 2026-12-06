@@ -512,10 +512,6 @@ func RenderDetailCardView(th theme.Theme, pkg *backend.Package, opts DetailCardO
 	indentPad := strings.Repeat(" ", labelColW)
 
 	var lines []string
-	appendWrapped := func(s string) {
-		rendered := lipgloss.NewStyle().Width(innerW).Render(s)
-		lines = append(lines, strings.Split(rendered, "\n")...)
-	}
 
 	title := pkg.Key.Name
 	if pkg.Key.Repo != "" {
@@ -552,9 +548,6 @@ func RenderDetailCardView(th theme.Theme, pkg *backend.Package, opts DetailCardO
 	}
 	lines = append(lines, header)
 
-	if pkg.Description != "" {
-		appendWrapped(th.RowNormal.Render(pkg.Description))
-	}
 	if !opts.Compact {
 		lines = append(lines, th.Rule.Render(strings.Repeat("─", min(innerW, 56))))
 	}
@@ -570,6 +563,10 @@ func RenderDetailCardView(th theme.Theme, pkg *backend.Package, opts DetailCardO
 		for _, cont := range parts[1:] {
 			lines = append(lines, indentPad+cont)
 		}
+	}
+
+	if pkg.Description != "" {
+		writeKV("Description", th.RowNormal.Render(pkg.Description))
 	}
 
 	verStr := pkg.Version
