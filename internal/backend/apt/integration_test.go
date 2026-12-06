@@ -9,13 +9,13 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/history"
 )
 
 func TestLiveDebianContainerFlow(t *testing.T) {
-	if os.Getenv("PKGMGR_ALLOW_LIVE_CONTAINER_TEST") != "1" {
-		t.Skip("set PKGMGR_ALLOW_LIVE_CONTAINER_TEST=1 inside an ephemeral Debian/Ubuntu container")
+	if os.Getenv("RIG_ALLOW_LIVE_CONTAINER_TEST") != "1" {
+		t.Skip("set RIG_ALLOW_LIVE_CONTAINER_TEST=1 inside an ephemeral Debian/Ubuntu container")
 	}
 	caps := backend.DetectSystem()
 	if !caps.HasApt {
@@ -28,7 +28,7 @@ func TestLiveDebianContainerFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := NewProvider(Options{
-		PrefPath:     filepath.Join(t.TempDir(), "99-pkgmgr.pref"),
+		PrefPath:     filepath.Join(t.TempDir(), "99-rig.pref"),
 		HistoryStore: hist,
 		Caps:         caps,
 	})

@@ -1,18 +1,17 @@
 // Package appmeta holds the centralized application identity and build metadata.
 //
-// When renaming this project from the working placeholder "pkgmgr" to a final
-// name, update Name here alongside go.mod, Makefile, scripts/build.sh, and
-// cmd/<name>. All XDG paths, lockfiles, and UI titles derive from Name.
+// All XDG paths, lockfiles, repo override/pin filenames, and UI titles derive
+// dynamically from Name.
 package appmeta
 
 import "fmt"
 
 // Identity constants used across CLI output, XDG paths, and UI titles.
 const (
-	Name        = "pkgmgr"
+	Name        = "rig"
 	Tagline     = "Unified Cross-Distro Package Manager TUI"
 	RepoOwner   = "white-wolf-err"
-	RepoName    = "pkgmgr"
+	RepoName    = "rig"
 	DefaultMode = "non_interactive"
 )
 

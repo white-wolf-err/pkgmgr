@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 const (
@@ -29,8 +29,8 @@ var completionSubcommands = []completionItem{
 	{Value: "search", Desc: "Search packages using fuzzy text or structured filters"},
 	{Value: "info", Desc: "Show detailed package metadata (alias: show)"},
 	{Value: "list", Desc: "List installed, upgradable, or orphan packages"},
-	{Value: "orphans", Desc: "Remove unused orphan dependencies"},
-	{Value: "clean-cache", Desc: "Clean downloaded package cache"},
+	{Value: "orphans", Desc: "Remove unused orphan packages & Flatpak runtimes"},
+	{Value: "clean-cache", Desc: "Clean package, AUR, Flatpak & Snap caches (--full to purge all)"},
 	{Value: "reinstall", Desc: "Reinstall specific native packages"},
 	{Value: "reinstall-all", Desc: "Reinstall all native (non-foreign) OS packages"},
 	{Value: "repos", Desc: "Inspect repo priority order, backups, or rollback"},
@@ -56,6 +56,9 @@ var completionLongFlags = []completionItem{
 	{Value: "--config", Desc: "Path to config.toml"},
 	{Value: "--allow-root", Desc: "Allow running as root (UID 0, containers/CI)"},
 	{Value: "--dry-run", Desc: "Simulate and print commands without modifying system"},
+	{Value: "--full", Desc: "Purge entire package & AUR caches (with clean-cache)"},
+	{Value: "--all", Desc: "Purge entire package & AUR caches (alias for --full)"},
+	{Value: "--bypass-omarchy-hook", Desc: "Bypass Omarchy update guard hook (OMARCHY_ALLOW_DIRECT_PACMAN=1)"},
 	{Value: "--interactive", Desc: "Interactive source choice, prompts, or fzf picker"},
 	{Value: "--yes", Desc: "Non-interactive auto-confirm mode"},
 	{Value: "--fzf", Desc: "Select packages interactively using fzf"},
@@ -164,7 +167,7 @@ type completeState struct {
 func parseCompleteState(args []string) completeState {
 	st := completeState{
 		usedTargets: make(map[string]bool),
-		fzfMode:     strings.EqualFold(strings.TrimSpace(os.Getenv("PKGMGR_COMPLETE_SHELL")), "fzf"),
+		fzfMode:     strings.EqualFold(strings.TrimSpace(os.Getenv("RIG_COMPLETE_SHELL")), "fzf"),
 	}
 	var prior []string
 	if len(args) > 0 {

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 const defaultStoreFindURL = "https://api.snapcraft.io/v2/snaps/find"
@@ -20,6 +20,7 @@ type Options struct {
 	HTTPClient *http.Client
 	SocketPath string
 	Caps       backend.SystemCapabilities
+	RunCmd     func(ctx context.Context, env []string, name string, args ...string) (string, string, int, error)
 }
 
 // Provider implements backend.PackageProvider for Ubuntu Snap packages.
@@ -39,6 +40,13 @@ func NewProvider(opts Options) *Provider {
 		opts.SocketPath = "/run/snapd.socket"
 	}
 	return &Provider{opts: opts}
+}
+
+func (p *Provider) runCmd(ctx context.Context, env []string, name string, args ...string) (string, string, int, error) {
+	if p.opts.RunCmd != nil {
+		return p.opts.RunCmd(ctx, env, name, args...)
+	}
+	return backend.RunLocaleCmd(ctx, env, name, args...)
 }
 
 func (p *Provider) ID() string          { return "snap" }
@@ -110,7 +118,7 @@ func (p *Provider) ListInstalled(ctx context.Context) ([]backend.Package, error)
 	if !p.Available(ctx) {
 		return nil, nil
 	}
-	out, _, code, _ := backend.RunLocaleCmd(ctx, nil, "snap", "list", "--unicode=never")
+	out, _, code, _ := p.runCmd(ctx, nil, "snap", "list", "--unicode=never")
 	if code != 0 || strings.TrimSpace(out) == "" {
 		return nil, nil
 	}
@@ -126,7 +134,7 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 	for _, ip := range inst {
 		curVer[ip.Key.Name] = ip.Version
 	}
-	out, _, code, _ := backend.RunLocaleCmd(ctx, nil, "snap", "refresh", "--list")
+	out, _, code, _ := p.runCmd(ctx, nil, "snap", "refresh", "--list")
 	if code != 0 || strings.TrimSpace(out) == "" {
 		return nil, nil
 	}
@@ -134,10 +142,13 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 }
 
 func (p *Provider) Inspect(ctx context.Context, key backend.PkgKey) (backend.Package, error) {
-	base := backend.Package{Key: key}
-	out, _, code, _ := backend.RunLocaleCmd(ctx, nil, "snap", "info", key.Name)
+	return p.inspectWithBase(ctx, backend.Package{Key: key})
+}
+
+func (p *Provider) inspectWithBase(ctx context.Context, base backend.Package) (backend.Package, error) {
+	out, _, code, _ := p.runCmd(ctx, nil, "snap", "info", base.Key.Name)
 	if code != 0 || strings.TrimSpace(out) == "" {
-		return base, fmt.Errorf("no Snap metadata found for %s", key.Name)
+		return base, fmt.Errorf("no Snap metadata found for %s", base.Key.Name)
 	}
 	return parseSnapInfo(out, base), nil
 }
@@ -147,7 +158,7 @@ func (p *Provider) DryRun(ctx context.Context, actions []backend.TxAction, _ boo
 	for _, a := range actions {
 		switch a.Op {
 		case backend.OpInstall, backend.OpUpgrade:
-			full, err := p.Inspect(ctx, a.Pkg.Key)
+			full, err := p.inspectWithBase(ctx, a.Pkg)
 			if err != nil {
 				full = a.Pkg
 			}
@@ -244,8 +255,34 @@ func (p *Provider) BuildCleanupOrphans(_ []string, _ bool) ([]backend.CommandSpe
 	return nil, fmt.Errorf("snap handles dependencies internally via base snaps")
 }
 
-func (p *Provider) BuildCleanupCache(_ bool) ([]backend.CommandSpec, error) {
-	return nil, fmt.Errorf("snap manages cache retention automatically")
+func (p *Provider) BuildCleanupCache(interactive bool) ([]backend.CommandSpec, error) {
+	return p.BuildCleanupCacheMode(backend.CacheCleanSmart, interactive)
+}
+
+func (p *Provider) BuildCleanupCacheMode(_ backend.CacheCleanMode, _ bool) ([]backend.CommandSpec, error) {
+	if !p.Available(context.Background()) {
+		return nil, fmt.Errorf("snap daemon is not available")
+	}
+	out, _, code, _ := p.runCmd(context.Background(), nil, "snap", "list", "--all", "--unicode=never")
+	if code != 0 && strings.TrimSpace(out) == "" {
+		return nil, fmt.Errorf("no disabled snap revisions found")
+	}
+	revs := parseSnapDisabledRevisions(out)
+	if len(revs) == 0 {
+		return nil, fmt.Errorf("no disabled snap revisions to clean")
+	}
+	needsRoot := os.Geteuid() != 0
+	cmds := make([]backend.CommandSpec, 0, len(revs))
+	for _, r := range revs {
+		cmds = append(cmds, backend.CommandSpec{
+			Name:        "snap",
+			Args:        []string{"remove", r.Name, "--revision=" + r.Rev},
+			NeedsRoot:   needsRoot,
+			Description: fmt.Sprintf("Remove disabled Snap revision %s (%s)", r.Name, r.Rev),
+			AllowCancel: true,
+		})
+	}
+	return cmds, nil
 }
 
 func (p *Provider) ProtectedPackages(context.Context) (map[string]string, error) {

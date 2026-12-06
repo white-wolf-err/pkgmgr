@@ -6,10 +6,10 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/arch"
-	"github.com/white-wolf-err/pkgmgr/internal/runner"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/theme"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend/arch"
+	"github.com/white-wolf-err/rig/internal/runner"
+	"github.com/white-wolf-err/rig/internal/ui/theme"
 )
 
 // TxSummaryInput supplies transaction result and optional pre-flight DryRun metadata

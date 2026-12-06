@@ -10,13 +10,13 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/term"
 
-	"github.com/white-wolf-err/pkgmgr/internal/appmeta"
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/arch"
-	"github.com/white-wolf-err/pkgmgr/internal/cache"
-	"github.com/white-wolf-err/pkgmgr/internal/config"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/theme"
+	"github.com/white-wolf-err/rig/internal/appmeta"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend/arch"
+	"github.com/white-wolf-err/rig/internal/cache"
+	"github.com/white-wolf-err/rig/internal/config"
+	"github.com/white-wolf-err/rig/internal/history"
+	"github.com/white-wolf-err/rig/internal/ui/theme"
 )
 
 type styler struct {
@@ -117,8 +117,8 @@ func FormatHelp(w io.Writer) string {
 		{"search <query>", "Search with fuzzy text or structured filters (alias: find)"},
 		{"info <pkg>", "Show detailed package metadata (alias: show; -i/--fzf picks)"},
 		{"list", "List installed, upgradable, or orphan packages (alias: ls)"},
-		{"orphans", "Remove unused orphan dependencies (alias: autoremove)"},
-		{"clean-cache", "Clean downloaded package cache (alias: clean)"},
+		{"orphans", "Remove unused orphan packages/runtimes (native + AUR + Flatpak)"},
+		{"clean-cache", "Clean package caches & disabled snaps (--full / --all to purge all)"},
 		{"reinstall <pkg...>", "Reinstall specific native packages (-i/--fzf picks)"},
 		{"reinstall-all", "Reinstall all native (non-foreign) OS packages"},
 		{"pick", "Interactively pick packages with fzf and install"},
@@ -146,6 +146,8 @@ func FormatHelp(w io.Writer) string {
 		{"    --fzf", "Select packages interactively using fzf multi-select"},
 		{"-y, --yes", "Non-interactive auto-confirm mode (CLI default)"},
 		{"-n, --dry-run", "Simulate & print commands without modifying the system"},
+		{"    --full, --all", "Purge entire caches (clean-cache: -Scc, apt clean, dnf clean all, apk purge)"},
+		{"    --bypass-omarchy-hook", "Bypass Omarchy pacman upgrade guard (OMARCHY_ALLOW_DIRECT_PACMAN=1)"},
 		{"    --installed", "List/filter installed packages"},
 		{"    --updates", "List/filter packages with available updates"},
 		{"    --orphans", "List/filter unused orphan packages"},
@@ -189,6 +191,8 @@ func FormatHelp(w io.Writer) string {
 		{appmeta.Name + " install --aur yay-bin", "Install explicitly from AUR"},
 		{appmeta.Name + " update --dry-run", "Preview full cross-backend upgrade"},
 		{appmeta.Name + " list --orphans", "List unused orphan packages"},
+		{appmeta.Name + " orphans", "Clean unused orphans across native + AUR + Flatpak"},
+		{appmeta.Name + " clean-cache --full", "Purge package, AUR, Flatpak & disabled Snap caches"},
 		{appmeta.Name + " reinstall-all --dry-run", "Preview reinstallation of all native packages"},
 		{appmeta.Name + " completion zsh", "Output Zsh completion + fzf integration script"},
 	}
@@ -345,7 +349,11 @@ func FormatBackends(w io.Writer, caps backend.SystemCapabilities, cfg config.Con
 	s := newStyler(w)
 	var b strings.Builder
 	b.WriteString(s.render(s.accent, appmeta.FullVersion()) + "\n")
-	b.WriteString(fmt.Sprintf("%s %s (id=%s arch-based=%v)\n", s.render(s.muted, "OS        :"), caps.OS.PrettyName, caps.OS.ID, caps.IsArchBased()))
+	guardTag := ""
+	if caps.HasOmarchyGuard {
+		guardTag = ", omarchy-guard=true"
+	}
+	b.WriteString(fmt.Sprintf("%s %s (id=%s arch-based=%v%s)\n", s.render(s.muted, "OS        :"), caps.OS.PrettyName, caps.OS.ID, caps.IsArchBased(), guardTag))
 
 	aurHelper := "none found (read-only AUR browse/search/RPC active)"
 	switch {

@@ -11,8 +11,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/history"
 )
 
 func TestInteractiveSessionPromptInputScrollbackAndCtrlC(t *testing.T) {

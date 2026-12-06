@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/white-wolf-err/pkgmgr/internal/config"
+	"github.com/white-wolf-err/rig/internal/config"
 )
 
 // Command names the requested CLI operation. Empty means launch the TUI.
@@ -48,16 +48,18 @@ type Options struct {
 	Apk       bool
 	UpdateTab bool
 
-	Interactive bool
-	Yes         bool
-	DryRun      bool
-	Sync        bool
-	Fzf         bool
-	AllowRoot   bool
-	Backends    bool
-	Version     bool
-	Help        bool
-	ConfigPath  string
+	Interactive       bool
+	Yes               bool
+	DryRun            bool
+	Sync              bool
+	Fzf               bool
+	FullClean         bool
+	BypassOmarchyHook bool
+	AllowRoot         bool
+	Backends          bool
+	Version           bool
+	Help              bool
+	ConfigPath        string
 
 	// List/search state filters
 	OnlyInstalled bool
@@ -133,7 +135,7 @@ func ParseArgs(argv []string) (Options, error) {
 			name := arg[1:]
 			if valueFlags[name] {
 				if i+1 >= len(argv) {
-					return opts, fmt.Errorf("flag %s requires a value\nRun 'pkgmgr --help' for usage", arg)
+					return opts, fmt.Errorf("flag %s requires a value\nRun 'rig --help' for usage", arg)
 				}
 				i++
 				setValueFlag(&opts, name, argv[i])
@@ -158,7 +160,7 @@ func ParseArgs(argv []string) (Options, error) {
 		if valueFlags[name] {
 			if !hasEq {
 				if i+1 >= len(argv) {
-					return opts, fmt.Errorf("flag --%s requires a value\nRun 'pkgmgr --help' for usage", name)
+					return opts, fmt.Errorf("flag --%s requires a value\nRun 'rig --help' for usage", name)
 				}
 				i++
 				val = argv[i]
@@ -200,7 +202,7 @@ func ParseArgs(argv []string) (Options, error) {
 		}
 		cmd, ok := resolveSubcommand(cmdName)
 		if !ok {
-			return opts, fmt.Errorf("unknown command %q\n\nRun 'pkgmgr --help' to see available commands and options", positional[0])
+			return opts, fmt.Errorf("unknown command %q\n\nRun 'rig --help' to see available commands and options", positional[0])
 		}
 		opts.Command = cmd
 		opts.Args = rest
@@ -280,6 +282,10 @@ func applyLongFlag(opts *Options, name, val string, hasEq bool) error {
 		opts.Sync = b
 	case "fzf":
 		opts.Fzf = b
+	case "full", "all":
+		opts.FullClean = b
+	case "bypass-omarchy-hook":
+		opts.BypassOmarchyHook = b
 	case "allow-root":
 		opts.AllowRoot = b
 	case "backends":
@@ -297,9 +303,9 @@ func applyLongFlag(opts *Options, name, val string, hasEq bool) error {
 	case "foreign":
 		opts.OnlyForeign = b
 	case "install", "remove", "upgrade", "info", "list", "reinstall", "reinstall-all":
-		return fmt.Errorf("unknown flag --%s (did you mean subcommand %q? Try: pkgmgr %s ...)", name, name, name)
+		return fmt.Errorf("unknown flag --%s (did you mean subcommand %q? Try: rig %s ...)", name, name, name)
 	default:
-		return fmt.Errorf("unknown flag --%s\nRun 'pkgmgr --help' for available flags and commands", name)
+		return fmt.Errorf("unknown flag --%s\nRun 'rig --help' for available flags and commands", name)
 	}
 	return nil
 }
@@ -410,23 +416,23 @@ func validateCommandArgs(opts Options) error {
 	switch opts.Command {
 	case CmdInstall:
 		if len(opts.Args) == 0 && !opts.Interactive && !opts.Fzf {
-			return fmt.Errorf("usage: pkgmgr install [options] <pkg...>")
+			return fmt.Errorf("usage: rig install [options] <pkg...>")
 		}
 	case CmdRemove:
 		if len(opts.Args) == 0 && !opts.Interactive && !opts.Fzf {
-			return fmt.Errorf("usage: pkgmgr remove [options] <pkg...>")
+			return fmt.Errorf("usage: rig remove [options] <pkg...>")
 		}
 	case CmdReinstall:
 		if len(opts.Args) == 0 && !opts.Interactive && !opts.Fzf {
-			return fmt.Errorf("usage: pkgmgr reinstall [options] <pkg...>")
+			return fmt.Errorf("usage: rig reinstall [options] <pkg...>")
 		}
 	case CmdInfo:
 		if len(opts.Args) == 0 && !opts.Interactive && !opts.Fzf {
-			return fmt.Errorf("usage: pkgmgr info [options] <pkg...>")
+			return fmt.Errorf("usage: rig info [options] <pkg...>")
 		}
 	case CmdCompletion:
 		if len(opts.Args) != 1 {
-			return fmt.Errorf("usage: pkgmgr completion <zsh|fish|bash|nushell>")
+			return fmt.Errorf("usage: rig completion <zsh|fish|bash|nushell>")
 		}
 		if _, ok := normalizeShellName(opts.Args[0]); !ok {
 			return fmt.Errorf("unsupported shell %q (valid: zsh, fish, bash, nushell)", opts.Args[0])
@@ -434,8 +440,8 @@ func validateCommandArgs(opts Options) error {
 	case CmdSearch:
 		if len(opts.Args) == 0 && opts.Source == "" && !opts.Aur && !opts.Flatpak && !opts.Snap &&
 			!opts.Pacman && !opts.Apt && !opts.Dnf && !opts.Zypper && !opts.Apk &&
-			!opts.OnlyInstalled && !opts.OnlyUpdates {
-			return fmt.Errorf("usage: pkgmgr search [options] <query>")
+			!opts.OnlyInstalled && !opts.OnlyUpdates && !opts.OnlyOrphans && !opts.OnlyExplicit && !opts.OnlyForeign {
+			return fmt.Errorf("usage: rig search [options] <query>")
 		}
 	case CmdRepos:
 		if len(opts.Args) > 0 {
@@ -444,7 +450,7 @@ func validateCommandArgs(opts Options) error {
 			case "list", "backups":
 			case "rollback":
 				if len(opts.Args) < 2 {
-					return fmt.Errorf("usage: pkgmgr repos rollback <backup-id>")
+					return fmt.Errorf("usage: rig repos rollback <backup-id>")
 				}
 			default:
 				return fmt.Errorf("unknown repos subcommand %q (valid: list, backups, rollback <id>)", opts.Args[0])

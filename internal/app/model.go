@@ -9,17 +9,18 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/cache"
-	"github.com/white-wolf-err/pkgmgr/internal/config"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
-	"github.com/white-wolf-err/pkgmgr/internal/runner"
-	"github.com/white-wolf-err/pkgmgr/internal/search"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/components"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/modals"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/theme"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/views"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/cache"
+	"github.com/white-wolf-err/rig/internal/config"
+	"github.com/white-wolf-err/rig/internal/history"
+	"github.com/white-wolf-err/rig/internal/runner"
+	"github.com/white-wolf-err/rig/internal/search"
+	"github.com/white-wolf-err/rig/internal/ui/components"
+	"github.com/white-wolf-err/rig/internal/ui/modals"
+	"github.com/white-wolf-err/rig/internal/ui/theme"
+	"github.com/white-wolf-err/rig/internal/ui/views"
 )
 
 // Options configures the root TUI Model at startup.
@@ -134,7 +135,10 @@ type Model struct {
 	txAborting        bool
 	txForceStopping   bool
 	settingsCur       int
+	helpScroll        int
 	cleanupCur        int
+	cleanupScopes     []string
+	cleanupScopeIdx   int
 	historyEntries    []history.TxRecord
 	historyCursor     int
 	historyFilter     int // 0: All, 1: Transactions, 2: Issues
@@ -167,11 +171,14 @@ const (
 )
 
 type txRetryOrigin struct {
-	kind           txSourceKind
-	actions        []backend.TxAction
-	sysUpgrade     bool
-	explicitPrefix bool
-	cleanupPkgs    []string
+	kind               txSourceKind
+	actions            []backend.TxAction
+	sysUpgrade         bool
+	explicitPrefix     bool
+	bypassOmarchyGuard bool
+	cleanupPkgs        []string
+	cleanupScope       string
+	cleanupMode        backend.CacheCleanMode
 }
 
 // NewModel initializes the Bubble Tea v2 root Model.
@@ -190,19 +197,19 @@ func NewModel(opts Options) Model {
 
 	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
 
-	instIn := newBeamInput("type / to search packages...", 28, false, true)
-	remIn := newBeamInput("type / to filter installed...", 26, false, true)
+	instIn := newBeamInput("type / to search packages...", 28, false, th)
+	remIn := newBeamInput("type / to filter installed...", 26, false, th)
 	protIn := textinput.New()
 	protIn.Placeholder = "CONFIRM"
 	protIn.SetWidth(14)
-	protIn.SetStyles(textinput.DefaultStyles(true))
+	protIn.SetStyles(themeInputStyles(th, false))
 
 	sudoIn := textinput.New()
 	sudoIn.Placeholder = "sudo password"
 	sudoIn.EchoMode = textinput.EchoPassword
 	sudoIn.EchoCharacter = '•'
 	sudoIn.SetWidth(28)
-	sudoIn.SetStyles(textinput.DefaultStyles(true))
+	sudoIn.SetStyles(themeInputStyles(th, false))
 
 	chips := []views.InstallFilterChip{
 		{Label: "All"},
@@ -248,7 +255,7 @@ func NewModel(opts Options) Model {
 		sudoInput: sudoIn,
 	}
 	if opts.History != nil {
-		m.progress.HistoryPath = opts.History.LogPath()
+		m.progress.HistoryPath = opts.History.HumanLogPath()
 	}
 	if opts.UpdateFocus {
 		m.activeTab = components.TabUpdates
@@ -261,6 +268,7 @@ func NewModel(opts Options) Model {
 		m.removeInput.SetValue(opts.InitialQuery)
 	}
 	m.applyInitialSourceChip()
+	m.syncInputWidths()
 	return m
 }
 
@@ -277,7 +285,7 @@ func (m Model) isInteractiveDefault() bool {
 	return m.cfg.General.ExecutionMode == config.ExecInteractive
 }
 
-func newBeamInput(placeholder string, width int, password bool, isDark bool) textinput.Model {
+func newBeamInput(placeholder string, width int, password bool, th theme.Theme) textinput.Model {
 	in := textinput.New()
 	in.Prompt = ""
 	in.Placeholder = placeholder
@@ -287,24 +295,64 @@ func newBeamInput(placeholder string, width int, password bool, isDark bool) tex
 		in.EchoMode = textinput.EchoPassword
 		in.EchoCharacter = '•'
 	}
-	st := beamStyles(isDark)
-	in.SetStyles(st)
+	in.SetStyles(themeInputStyles(th, true))
 	return in
 }
 
-func beamStyles(isDark bool) textinput.Styles {
-	st := textinput.DefaultStyles(isDark)
-	st.Cursor.Shape = tea.CursorBar
-	st.Cursor.Blink = true
-	return st
+func themeInputStyles(th theme.Theme, beam bool) textinput.Styles {
+	cursorShape := tea.CursorBlock
+	if beam {
+		cursorShape = tea.CursorBar
+	}
+	if th.Mono {
+		plain := lipgloss.NewStyle()
+		return textinput.Styles{
+			Focused: textinput.StyleState{
+				Placeholder: plain.Faint(true),
+				Suggestion:  plain.Faint(true),
+				Prompt:      plain.Bold(true),
+				Text:        plain,
+			},
+			Blurred: textinput.StyleState{
+				Placeholder: plain.Faint(true),
+				Suggestion:  plain.Faint(true),
+				Prompt:      plain.Faint(true),
+				Text:        plain.Faint(true),
+			},
+			Cursor: textinput.CursorStyle{
+				Color: lipgloss.NoColor{},
+				Shape: cursorShape,
+				Blink: true,
+			},
+		}
+	}
+	return textinput.Styles{
+		Focused: textinput.StyleState{
+			Placeholder: th.Muted,
+			Suggestion:  th.Muted,
+			Prompt:      th.Keycap,
+			Text:        th.RowNormal,
+		},
+		Blurred: textinput.StyleState{
+			Placeholder: th.Muted,
+			Suggestion:  th.Muted,
+			Prompt:      th.Muted,
+			Text:        th.Subtitle,
+		},
+		Cursor: textinput.CursorStyle{
+			Color: th.AccentColor,
+			Shape: cursorShape,
+			Blink: true,
+		},
+	}
 }
 
 func (m *Model) rebuildTheme() {
 	m.theme = theme.New(m.cfg.General.ThemeMode, m.cfg.General.IconMode, m.isDark)
-	st := beamStyles(m.isDark)
-	m.installInput.SetStyles(st)
-	m.removeInput.SetStyles(st)
-	modalSt := textinput.DefaultStyles(m.isDark)
+	beamSt := themeInputStyles(m.theme, true)
+	m.installInput.SetStyles(beamSt)
+	m.removeInput.SetStyles(beamSt)
+	modalSt := themeInputStyles(m.theme, false)
 	m.confirm.ProtectedInput.SetStyles(modalSt)
 	m.sudoInput.SetStyles(modalSt)
 }
@@ -732,14 +780,32 @@ func (m *Model) updateListLengthsAndClamp() {
 }
 
 func (m Model) searchInputWidth(w int) int {
-	if w >= 112 && m.height >= 22 {
-		searchW := min(48, max(34, (w*36)/100))
-		return max(16, searchW-8)
-	}
-	if m.height >= 22 {
+	h := max(14, m.height)
+	showTopChips := !(m.cfg.General.UIVariant == config.VariantWorkbench && w >= 115)
+	compactChrome := m.cfg.General.UIVariant == config.VariantMinimal || m.cfg.General.UIVariant == config.VariantCompact
+	if !compactChrome && h >= 22 {
+		if showTopChips && w >= 112 {
+			searchW := min(48, max(34, (w*36)/100))
+			return max(16, searchW-8)
+		}
 		return max(16, w-10)
 	}
-	return max(16, min(32, w-12))
+	if showTopChips && w >= 100 {
+		return max(16, min(38, w-62))
+	}
+	if !showTopChips {
+		return max(16, min(48, w-14))
+	}
+	return max(16, w-14)
+}
+
+func (m *Model) syncInputWidths() {
+	w := max(40, m.width)
+	inW := m.searchInputWidth(w)
+	m.installInput.SetWidth(inW)
+	m.removeInput.SetWidth(inW)
+	m.sudoInput.SetWidth(min(28, max(12, w-14)))
+	m.confirm.ProtectedInput.SetWidth(min(14, max(8, w-24)))
 }
 
 func (m Model) chromeSpacingLines(h int) int {
@@ -750,31 +816,7 @@ func (m Model) chromeSpacingLines(h int) int {
 }
 
 func (m Model) bodyHeight(w, h int) int {
-	headerLines := 2
-	if m.cfg.General.UIVariant == config.VariantCompact && w >= 100 {
-		headerLines = 1
-	}
-	filterLines := 1
-	showTopChips := !(m.cfg.General.UIVariant == config.VariantWorkbench && w >= 115)
-	compactChrome := m.cfg.General.UIVariant == config.VariantMinimal || m.cfg.General.UIVariant == config.VariantCompact
-
-	if !compactChrome && h >= 22 {
-		switch m.activeTab {
-		case components.TabInstall, components.TabRemove:
-			if showTopChips && w < 112 {
-				filterLines = 4 // 3-line search box + 1-line filter strip
-			} else {
-				filterLines = 3 // 3-line search box (+ filter box beside it)
-			}
-		default:
-			filterLines = 3
-		}
-	} else if showTopChips && (m.activeTab == components.TabInstall || m.activeTab == components.TabRemove) {
-		if w < 100 {
-			filterLines = 2
-		}
-	}
-	spacerLines := m.chromeSpacingLines(h)
+	_, _, headerLines, spacerLines, filterLines, _, _ := m.renderChromeTop(w, h)
 	footerLines := 2
 	return max(6, h-headerLines-spacerLines-filterLines-footerLines)
 }
@@ -792,8 +834,12 @@ func (m Model) listHeight() int {
 			boxH = bodyH
 		}
 	case config.VariantMinimal:
-		if w < 110 && w >= 80 && m.showPreview {
-			boxH = max(5, (bodyH*55)/100)
+		if w < 110 && w >= 80 && m.showPreview && bodyH >= 9 {
+			topH := max(5, (bodyH*55)/100)
+			if bodyH-topH < 4 {
+				topH = bodyH - 4
+			}
+			boxH = topH
 		} else {
 			boxH = bodyH
 		}
@@ -822,34 +868,70 @@ func sameOrder(a, b []string) bool {
 	return true
 }
 
-func hasPendingOrphans(pkgs []backend.Package) []string {
+func (m Model) cleanupScopeList() []string {
+	if mp, ok := m.provider.(*backend.MultiProvider); ok {
+		scopes := mp.CleanupSources(context.Background())
+		if len(scopes) > 0 {
+			return scopes
+		}
+	}
+	if m.provider != nil && m.provider.ID() != "" && m.provider.ID() != "multi" {
+		return []string{"all", m.provider.ID()}
+	}
+	return []string{"all"}
+}
+
+func (m Model) activeCleanupScope() string {
+	if len(m.cleanupScopes) == 0 {
+		return "all"
+	}
+	idx := m.cleanupScopeIdx
+	if idx < 0 || idx >= len(m.cleanupScopes) {
+		return "all"
+	}
+	return m.cleanupScopes[idx]
+}
+
+func (m Model) hasCleanupScope(id string) bool {
+	for _, s := range m.cleanupScopes {
+		if strings.EqualFold(s, id) {
+			return true
+		}
+	}
+	return false
+}
+
+func orphansForScope(pkgs []backend.Package, scope string) []string {
+	sc := strings.ToLower(strings.TrimSpace(scope))
 	var out []string
 	for _, p := range pkgs {
-		if p.Orphan && !p.Protected {
-			out = append(out, p.Key.Name)
+		if !p.Orphan || p.Protected {
+			continue
 		}
+		if sc != "" && sc != "all" && !strings.EqualFold(p.Key.Backend, sc) {
+			continue
+		}
+		out = append(out, p.Key.Name)
 	}
 	return out
 }
 
-func countOrphans(pkgs []backend.Package) int {
-	n := 0
-	for _, p := range pkgs {
-		if p.Orphan {
-			n++
-		}
+func countOrphansForScope(pkgs []backend.Package, scope string) int {
+	return len(orphansForScope(pkgs, scope))
+}
+
+func primaryProviderID(provider backend.PackageProvider) string {
+	if p, ok := provider.(interface{ PrimaryID() string }); ok {
+		return p.PrimaryID()
 	}
-	return n
+	if provider != nil && provider.ID() != "multi" {
+		return provider.ID()
+	}
+	return ""
 }
 
 func nativeInstalledPackages(pkgs []backend.Package, provider backend.PackageProvider) []string {
-	primaryID := ""
-	if p, ok := provider.(interface{ PrimaryID() string }); ok {
-		primaryID = p.PrimaryID()
-	} else if provider != nil && provider.ID() != "multi" {
-		primaryID = provider.ID()
-	}
-	return backend.NativeInstalledNames(primaryID, pkgs)
+	return backend.NativeInstalledNames(primaryProviderID(provider), pkgs)
 }
 
 func stringsJoinTargets(actions []backend.TxAction, sysUpgrade bool) []string {

@@ -4,16 +4,18 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 // Options configures the Flatpak PackageProvider & RepoManager.
 type Options struct {
-	Caps backend.SystemCapabilities
+	Caps   backend.SystemCapabilities
+	RunCmd func(ctx context.Context, env []string, name string, args ...string) (string, string, int, error)
 }
 
 // Provider implements backend.PackageProvider and backend.RepoManager for Flatpak.
@@ -24,6 +26,23 @@ type Provider struct {
 // NewProvider initializes a Flatpak Provider.
 func NewProvider(opts Options) *Provider {
 	return &Provider{opts: opts}
+}
+
+func (p *Provider) runCmd(ctx context.Context, env []string, name string, args ...string) (string, string, int, error) {
+	if p.opts.RunCmd != nil {
+		return p.opts.RunCmd(ctx, env, name, args...)
+	}
+	return backend.RunLocaleCmd(ctx, env, name, args...)
+}
+
+func (p *Provider) runElevatedScopeCmd(ctx context.Context, scope string, env []string, name string, args ...string) (string, string, int, error) {
+	if p.opts.RunCmd != nil {
+		return p.opts.RunCmd(ctx, env, name, args...)
+	}
+	if needsSystemRoot(scope, p.opts.Caps) {
+		return backend.RunElevatedLocaleCmd(ctx, env, name, args...)
+	}
+	return backend.RunLocaleCmd(ctx, env, name, args...)
 }
 
 func (p *Provider) ID() string          { return "flatpak" }
@@ -53,11 +72,22 @@ func (p *Provider) remotePriorityMap(ctx context.Context) map[string]int {
 }
 
 func (p *Provider) listRemotes(ctx context.Context) ([]remoteEntry, error) {
-	out, stderr, code, err := backend.RunLocaleCmd(ctx, nil, "flatpak", "remotes", "--show-disabled", "--columns=name:full,title:full,url:full,options:full,priority:full")
+	out, stderr, code, err := p.runCmd(ctx, nil, "flatpak", "remotes", "--show-disabled", "--columns=name:full,title:full,url:full,options:full,priority:full")
 	if err != nil && code != 0 {
 		return nil, fmt.Errorf("flatpak remotes failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
 	return parseRemotes(out), nil
+}
+
+func (p *Provider) listRemotesSorted(ctx context.Context) ([]remoteEntry, error) {
+	remotes, err := p.listRemotes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sort.SliceStable(remotes, func(i, j int) bool {
+		return remotes[i].Priority > remotes[j].Priority
+	})
+	return remotes, nil
 }
 
 func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error) {
@@ -77,7 +107,7 @@ func (p *Provider) listAvailableCore(ctx context.Context, withUpdates bool) ([]b
 	prioMap := p.remotePriorityMap(ctx)
 	var all []backend.Package
 	for _, scope := range []string{"user", "system"} {
-		out, _, code, _ := backend.RunLocaleCmd(ctx, nil, "flatpak", "remote-ls", "--"+scope, "--app",
+		out, _, code, _ := p.runCmd(ctx, nil, "flatpak", "remote-ls", "--"+scope, "--app",
 			"--columns=origin:full,application:full,name:full,version:full,branch:full,description:full,download-size:full,installed-size:full")
 		if code == 0 && strings.TrimSpace(out) != "" {
 			all = append(all, parseRemoteLs(out, scope, prioMap)...)
@@ -90,13 +120,17 @@ func (p *Provider) listAvailableCore(ctx context.Context, withUpdates bool) ([]b
 		instMap[ip.Key.String()] = ip
 		instMap[ip.Key.Scope+":"+ip.Key.Name] = ip
 	}
-	var updSet map[string]bool
+	var updByKey map[string]bool
+	var updByScopeName map[string]bool
 	if withUpdates {
 		ups, _ := p.ListUpdates(ctx)
-		updSet = make(map[string]bool, len(ups))
+		updByKey = make(map[string]bool, len(ups))
+		updByScopeName = make(map[string]bool)
 		for _, u := range ups {
-			updSet[u.Key.String()] = true
-			updSet[u.Key.Name] = true
+			updByKey[u.Key.String()] = true
+			if u.Key.Repo == "" {
+				updByScopeName[u.Key.Scope+":"+u.Key.Name] = true
+			}
 		}
 	}
 	for i := range all {
@@ -110,7 +144,7 @@ func (p *Provider) listAvailableCore(ctx context.Context, withUpdates bool) ([]b
 			pk.InstalledVersion = ip.InstalledVersion
 			pk.Reason = backend.ReasonExplicit
 		}
-		if pk.Installed && len(updSet) > 0 && (updSet[pk.Key.String()] || updSet[pk.Key.Name]) {
+		if pk.Installed && (updByKey[pk.Key.String()] || updByScopeName[pk.Key.Scope+":"+pk.Key.Name]) {
 			pk.Upgradable = true
 		}
 	}
@@ -121,7 +155,7 @@ func (p *Provider) ListInstalled(ctx context.Context) ([]backend.Package, error)
 	if !p.Available(ctx) {
 		return nil, nil
 	}
-	out, _, code, _ := backend.RunLocaleCmd(ctx, nil, "flatpak", "list", "--app",
+	out, _, code, _ := p.runCmd(ctx, nil, "flatpak", "list", "--app",
 		"--columns=origin:full,application:full,name:full,version:full,branch:full,installation:full,size:full,description:full")
 	if code != 0 || strings.TrimSpace(out) == "" {
 		return nil, nil
@@ -137,12 +171,12 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 	instVer := make(map[string]string, len(inst)*2)
 	for _, ip := range inst {
 		instVer[ip.Key.String()] = ip.Version
-		instVer[ip.Key.Name] = ip.Version
+		instVer[ip.Key.Scope+":"+ip.Key.Name] = ip.Version
 	}
 
 	var updates []backend.UpdateItem
 	for _, scope := range []string{"user", "system"} {
-		out, _, code, _ := backend.RunLocaleCmd(ctx, nil, "flatpak", "remote-ls", "--updates", "--app", "--"+scope,
+		out, _, code, _ := p.runCmd(ctx, nil, "flatpak", "remote-ls", "--updates", "--app", "--"+scope,
 			"--columns=origin:full,application:full,name:full,version:full,branch:full")
 		if code == 0 && strings.TrimSpace(out) != "" {
 			updates = append(updates, parseUpdateList(out, scope, instVer)...)
@@ -158,17 +192,17 @@ func (p *Provider) Inspect(ctx context.Context, key backend.PkgKey) (backend.Pac
 		scopeFlag = "--system"
 	}
 	if key.Repo != "" {
-		out, _, code, _ := backend.RunLocaleCmd(ctx, nil, "flatpak", "remote-info", scopeFlag, key.Repo, key.Name)
+		out, _, code, _ := p.runCmd(ctx, nil, "flatpak", "remote-info", scopeFlag, key.Repo, key.Name)
 		if code != 0 || strings.TrimSpace(out) == "" {
-			out, _, code, _ = backend.RunLocaleCmd(ctx, nil, "flatpak", "remote-info", key.Repo, key.Name)
+			out, _, code, _ = p.runCmd(ctx, nil, "flatpak", "remote-info", key.Repo, key.Name)
 		}
 		if code == 0 && strings.TrimSpace(out) != "" {
 			base = parseInfo(out, base)
 		}
 	}
-	iOut, _, iCode, _ := backend.RunLocaleCmd(ctx, nil, "flatpak", "info", scopeFlag, key.Name)
+	iOut, _, iCode, _ := p.runCmd(ctx, nil, "flatpak", "info", scopeFlag, key.Name)
 	if iCode != 0 || strings.TrimSpace(iOut) == "" {
-		iOut, _, iCode, _ = backend.RunLocaleCmd(ctx, nil, "flatpak", "info", key.Name)
+		iOut, _, iCode, _ = p.runCmd(ctx, nil, "flatpak", "info", key.Name)
 	}
 	if iCode == 0 && strings.TrimSpace(iOut) != "" {
 		base.Installed = true
@@ -304,19 +338,48 @@ func (p *Provider) BuildSystemUpgrade(interactive bool) ([]backend.CommandSpec, 
 }
 
 func (p *Provider) BuildCleanupOrphans(_ []string, interactive bool) ([]backend.CommandSpec, error) {
-	args := []string{"uninstall", "--unused"}
-	if !interactive {
-		args = append(args, "--noninteractive", "-y")
+	ctx := context.Background()
+	hasScopeRefs := func(scope string) bool {
+		out, _, code, _ := p.runCmd(ctx, nil, "flatpak", "list", "--"+scope, "--columns=application:full")
+		return code == 0 && strings.TrimSpace(out) != ""
 	}
-	return []backend.CommandSpec{{
-		Name:        "flatpak",
-		Args:        args,
-		Description: "Remove unused Flatpak runtimes",
-		AllowCancel: true,
-	}}, nil
+	hasUser := hasScopeRefs("user")
+	hasSystem := hasScopeRefs("system")
+
+	addScope := func(scope, scopeFlag, desc string) backend.CommandSpec {
+		args := []string{"uninstall", "--unused"}
+		if scopeFlag != "" {
+			args = append(args, scopeFlag)
+		}
+		if !interactive {
+			args = append(args, "--noninteractive", "-y")
+		}
+		return backend.CommandSpec{
+			Name:        "flatpak",
+			Args:        args,
+			NeedsRoot:   needsSystemRoot(scope, p.opts.Caps),
+			Description: desc,
+			AllowCancel: true,
+		}
+	}
+	var specs []backend.CommandSpec
+	if hasUser {
+		specs = append(specs, addScope("user", "--user", "Remove unused user Flatpak runtimes"))
+	}
+	if hasSystem {
+		specs = append(specs, addScope("system", "--system", "Remove unused system Flatpak runtimes"))
+	}
+	if len(specs) == 0 {
+		return nil, fmt.Errorf("no installed Flatpak apps or runtimes to clean")
+	}
+	return specs, nil
 }
 
 func (p *Provider) BuildCleanupCache(interactive bool) ([]backend.CommandSpec, error) {
+	return p.BuildCleanupOrphans(nil, interactive)
+}
+
+func (p *Provider) BuildCleanupCacheMode(_ backend.CacheCleanMode, interactive bool) ([]backend.CommandSpec, error) {
 	return p.BuildCleanupOrphans(nil, interactive)
 }
 
@@ -327,7 +390,7 @@ func (p *Provider) ProtectedPackages(context.Context) (map[string]string, error)
 func (p *Provider) listRemoteAppCounts(ctx context.Context) map[string]int {
 	counts := make(map[string]int)
 	for _, scope := range []string{"user", "system"} {
-		out, _, code, _ := backend.RunLocaleCmd(ctx, nil, "flatpak", "remote-ls", "--"+scope, "--app", "--columns=origin:full")
+		out, _, code, _ := p.runCmd(ctx, nil, "flatpak", "remote-ls", "--"+scope, "--app", "--columns=origin:full")
 		if code != 0 || strings.TrimSpace(out) == "" {
 			continue
 		}
@@ -346,13 +409,10 @@ func (p *Provider) ListRepos(ctx context.Context) ([]backend.RepoInfo, error) {
 	if !p.Available(ctx) {
 		return nil, nil
 	}
-	remotes, err := p.listRemotes(ctx)
+	remotes, err := p.listRemotesSorted(ctx)
 	if err != nil {
 		return nil, err
 	}
-	sort.SliceStable(remotes, func(i, j int) bool {
-		return remotes[i].Priority > remotes[j].Priority
-	})
 	counts := p.listRemoteAppCounts(ctx)
 
 	out := make([]backend.RepoInfo, 0, len(remotes))
@@ -388,7 +448,7 @@ func splitFlatpakRepoID(id string) (name, scope string) {
 }
 
 func (p *Provider) PreviewReorder(ctx context.Context, orderedIDs []string) (backend.RepoChangeDiff, error) {
-	remotes, err := p.listRemotes(ctx)
+	remotes, err := p.listRemotesSorted(ctx)
 	if err != nil {
 		return backend.RepoChangeDiff{}, err
 	}
@@ -399,11 +459,15 @@ func (p *Provider) PreviewReorder(ctx context.Context, orderedIDs []string) (bac
 		beforeLines = append(beforeLines, fmt.Sprintf("%s (%s): prio=%d", r.Name, r.Scope, r.Priority))
 	}
 	afterLines := make([]string, 0, len(orderedIDs))
-	n := len(orderedIDs)
-	for i, id := range orderedIDs {
-		name, scope := splitFlatpakRepoID(id)
-		prio := max(1, (n-i)*10)
-		afterLines = append(afterLines, fmt.Sprintf("%s (%s): prio=%d", name, scope, prio))
+	if slices.Equal(oldOrder, orderedIDs) {
+		afterLines = append(afterLines, beforeLines...)
+	} else {
+		n := len(orderedIDs)
+		for i, id := range orderedIDs {
+			name, scope := splitFlatpakRepoID(id)
+			prio := max(1, (n-i)*10)
+			afterLines = append(afterLines, fmt.Sprintf("%s (%s): prio=%d", name, scope, prio))
+		}
 	}
 	before := strings.Join(beforeLines, "\n") + "\n"
 	after := strings.Join(afterLines, "\n") + "\n"
@@ -418,11 +482,14 @@ func (p *Provider) PreviewReorder(ctx context.Context, orderedIDs []string) (bac
 }
 
 func (p *Provider) ApplyReorder(ctx context.Context, diff backend.RepoChangeDiff) error {
+	if len(diff.NewOrder) == 0 || (len(diff.OldOrder) > 0 && slices.Equal(diff.OldOrder, diff.NewOrder)) {
+		return nil
+	}
 	n := len(diff.NewOrder)
 	for i, id := range diff.NewOrder {
 		name, scope := splitFlatpakRepoID(id)
 		prio := max(1, (n-i)*10)
-		_, stderr, code, err := backend.RunLocaleCmd(ctx, nil, "flatpak", "remote-modify", "--"+scope, "--prio="+strconv.Itoa(prio), name)
+		_, stderr, code, err := p.runElevatedScopeCmd(ctx, scope, nil, "flatpak", "remote-modify", "--"+scope, "--prio="+strconv.Itoa(prio), name)
 		if err != nil || code != 0 {
 			return fmt.Errorf("flatpak remote-modify %s failed: %s", name, strings.TrimSpace(stderr))
 		}

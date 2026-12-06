@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 func TestParseQuery(t *testing.T) {

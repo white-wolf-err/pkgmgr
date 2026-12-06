@@ -1,10 +1,12 @@
 package arch
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 func TestParsePacmanSlIgnoresMisleadingInstalledTag(t *testing.T) {
@@ -160,20 +162,96 @@ Backup Files    : /etc/pacman.conf [modified]
 }
 
 func TestBuildReinstallAndCleanupCache(t *testing.T) {
-	p := NewProvider(Options{Caps: backend.SystemCapabilities{HasPacman: true, HasPaccache: true}})
+	cacheDir := t.TempDir()
+	confPath := filepath.Join(t.TempDir(), "pacman.conf")
+	if err := os.WriteFile(confPath, []byte("[options]\nCacheDir = "+cacheDir+"\n"), 0o644); err != nil {
+		t.Fatalf("write mock pacman.conf: %v", err)
+	}
+
+	p := NewProvider(Options{
+		ConfPath: confPath,
+		Caps:     backend.SystemCapabilities{HasPacman: true, HasPaccache: true},
+	})
 	specs, err := p.BuildReinstall([]string{"bash", "pacman"}, false)
 	if err != nil || len(specs) != 1 || specs[0].Name != "pacman" {
 		t.Fatalf("unexpected BuildReinstall result: %+v err=%v", specs, err)
 	}
 	cmd := specs[0].CommandLine()
-	if !strings.Contains(cmd, "pacman -S --noconfirm --noprogressbar bash pacman") || strings.Contains(cmd, "--needed") {
+	if !strings.Contains(cmd, "pacman --config "+confPath+" -S --noconfirm --noprogressbar bash pacman") || strings.Contains(cmd, "--needed") {
 		t.Fatalf("expected pacman -S without --needed, got %s", cmd)
 	}
 	if _, err := p.BuildReinstall(nil, false); err == nil {
 		t.Fatalf("expected error on empty reinstall package list")
 	}
 	cacheSpecs, err := p.BuildCleanupCache(false)
-	if err != nil || len(cacheSpecs) != 1 || cacheSpecs[0].Name != "paccache" {
+	if err != nil || len(cacheSpecs) != 1 || cacheSpecs[0].Name != "paccache" ||
+		!strings.Contains(cacheSpecs[0].CommandLine(), "paccache -rk2 -c "+cacheDir) {
 		t.Fatalf("unexpected BuildCleanupCache result: %+v err=%v", cacheSpecs, err)
+	}
+	fullSpecs, err := p.BuildCleanupCacheMode(backend.CacheCleanFull, false)
+	if err != nil || len(fullSpecs) != 1 || fullSpecs[0].Name != "pacman" ||
+		!strings.Contains(fullSpecs[0].CommandLine(), "--config "+confPath+" -Scc") ||
+		strings.Contains(fullSpecs[0].CommandLine(), "--noconfirm") ||
+		!fullSpecs[0].AutoConfirmPrompts || fullSpecs[0].Stdin != "" {
+		t.Fatalf("unexpected full cache clean spec: %+v err=%v", fullSpecs, err)
+	}
+
+	// Simulate orphaned download-* directory left by interrupted pacman download.
+	if err := os.MkdirAll(filepath.Join(cacheDir, "download-abc123"), 0o700); err != nil {
+		t.Fatalf("mkdir download-*: %v", err)
+	}
+	smartDirtySpecs, err := p.BuildCleanupCacheMode(backend.CacheCleanSmart, false)
+	if err != nil || len(smartDirtySpecs) != 2 || smartDirtySpecs[0].Name != "find" ||
+		!strings.Contains(smartDirtySpecs[0].CommandLine(), "download-*") ||
+		smartDirtySpecs[1].Name != "paccache" ||
+		!strings.Contains(smartDirtySpecs[1].CommandLine(), "-c "+cacheDir) {
+		t.Fatalf("expected stale download-* cleanup before paccache in smart mode, got %+v err=%v", smartDirtySpecs, err)
+	}
+	dirtyFullSpecs, err := p.BuildCleanupCacheMode(backend.CacheCleanFull, false)
+	if err != nil || len(dirtyFullSpecs) != 2 || dirtyFullSpecs[0].Name != "find" ||
+		!strings.Contains(dirtyFullSpecs[0].CommandLine(), cacheDir) ||
+		!strings.Contains(dirtyFullSpecs[0].CommandLine(), "download-*") ||
+		dirtyFullSpecs[1].Name != "pacman" {
+		t.Fatalf("expected stale download-* find cleanup before pacman -Scc, got %+v err=%v", dirtyFullSpecs, err)
+	}
+
+	pNoPaccache := NewProvider(Options{
+		ConfPath: confPath,
+		Caps:     backend.SystemCapabilities{HasPacman: true},
+	})
+	smartNoPac, err := pNoPaccache.BuildCleanupCacheMode(backend.CacheCleanSmart, false)
+	if err != nil || len(smartNoPac) != 2 || smartNoPac[0].Name != "find" ||
+		!strings.Contains(smartNoPac[1].CommandLine(), "--config "+confPath+" -Sc --noconfirm") {
+		t.Fatalf("unexpected smart fallback cache spec: %+v err=%v", smartNoPac, err)
+	}
+}
+
+func TestReconcileCatalogStatusOverlappingRepos(t *testing.T) {
+	pkgs := []backend.Package{
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "firefox"}, Version: "162.0-1"},
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "firefox"}, Version: "158.0-1"},
+		{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "jq"}, Version: "1.8.2-1"},
+	}
+	installed := map[string]string{
+		"firefox": "161.0-1",
+		"jq":      "1.8.2-1",
+	}
+	explicit := map[string]struct{}{"firefox": {}, "jq": {}}
+	updates := []backend.UpdateItem{
+		{
+			Key:            backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "firefox"},
+			CurrentVersion: "161.0-1",
+			NewVersion:     "162.0-1",
+		},
+	}
+	reconcileCatalogStatus(pkgs, installed, explicit, nil, updates)
+	if !pkgs[0].Installed || !pkgs[0].Upgradable || pkgs[0].InstalledVersion != "161.0-1" {
+		t.Fatalf("expected omarchy/firefox installed and upgradable: %+v", pkgs[0])
+	}
+	if !pkgs[1].Installed || pkgs[1].Upgradable {
+		t.Fatalf("expected older extra/firefox NOT marked upgradable: %+v", pkgs[1])
+	}
+	if !pkgs[2].Installed || pkgs[2].Upgradable {
+		t.Fatalf("expected up-to-date jq installed and not upgradable: %+v", pkgs[2])
 	}
 }

@@ -6,9 +6,9 @@ import (
 
 	"charm.land/lipgloss/v2"
 
-	"github.com/white-wolf-err/pkgmgr/internal/config"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/components"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/views"
+	"github.com/white-wolf-err/rig/internal/config"
+	"github.com/white-wolf-err/rig/internal/ui/components"
+	"github.com/white-wolf-err/rig/internal/ui/views"
 )
 
 func (m Model) listMetaCounter() string {
@@ -227,9 +227,12 @@ func (m Model) renderBodyMinimal(w, bodyH int) string {
 		}
 		return lipgloss.JoinHorizontal(lipgloss.Top, leftPane, strings.Join(gutter, "\n"), rightPane)
 	}
-	if w >= 80 && m.showPreview {
+	if w >= 80 && m.showPreview && bodyH >= 9 {
 		topH := max(5, (bodyH*55)/100)
-		botH := max(4, bodyH-topH)
+		if bodyH-topH < 4 {
+			topH = bodyH - 4
+		}
+		botH := bodyH - topH
 		topPane := components.RenderHairlinePanel(m.theme, m.listPanelTitle(), m.listMetaCounter(), m.renderActiveList(w, topH-2, false), w, topH, true)
 		botPane := components.RenderHairlinePanel(m.theme, m.detailPanelTitle(), "", m.renderActiveDetail(w, botH-2, true), w, botH, false)
 		return lipgloss.JoinVertical(lipgloss.Left, topPane, botPane)
@@ -270,8 +273,11 @@ func formatCompactCount(n int) string {
 }
 
 func (m Model) renderWorkbenchRail(railW, bodyH int) string {
-	basketH := max(5, min(12, bodyH/3))
-	sourcesH := max(6, bodyH-basketH)
+	basketH := max(3, min(12, bodyH/3))
+	if bodyH-basketH < 3 {
+		basketH = max(3, bodyH-3)
+	}
+	sourcesH := max(3, bodyH-basketH)
 
 	var srcLines []string
 	switch m.activeTab {

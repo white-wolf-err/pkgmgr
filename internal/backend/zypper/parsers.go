@@ -4,10 +4,11 @@ package zypper
 import (
 	"encoding/xml"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 type zypperRepoStream struct {
@@ -57,6 +58,46 @@ func extractXMLStream(raw string) string {
 		return raw
 	}
 	return raw[idx:]
+}
+
+type zypperXMLMessage struct {
+	Type string `xml:"type,attr"`
+	Text string `xml:",chardata"`
+}
+
+// parseZypperXMLErrors extracts <message type="error"> (or warning) payloads
+// from zypper --xmlout stdout so errors are surfaced even when stderr is empty.
+func parseZypperXMLErrors(raw string) string {
+	dec := xml.NewDecoder(strings.NewReader(extractXMLStream(raw)))
+	var errs, warns []string
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF || err != nil {
+			break
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok || se.Name.Local != "message" {
+			continue
+		}
+		var msg zypperXMLMessage
+		if dErr := dec.DecodeElement(&msg, &se); dErr != nil {
+			break
+		}
+		txt := strings.TrimSpace(msg.Text)
+		if txt == "" {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(msg.Type)) {
+		case "error":
+			errs = append(errs, txt)
+		case "warning":
+			warns = append(warns, txt)
+		}
+	}
+	if len(errs) > 0 {
+		return strings.Join(errs, "; ")
+	}
+	return strings.Join(warns, "; ")
 }
 
 func parseZypperRepos(raw string) ([]backend.RepoInfo, error) {

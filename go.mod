@@ -1,4 +1,4 @@
-module github.com/white-wolf-err/pkgmgr
+module github.com/white-wolf-err/rig
 
 go 1.27.4
 

@@ -16,8 +16,8 @@ import (
 
 	"github.com/charmbracelet/x/term"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/search"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/search"
 )
 
 // FzfCandidate describes a single selectable package row presented to fzf or
@@ -95,6 +95,14 @@ func buildFzfCandidates(pkgs []backend.Package, primaryID string, repos []backen
 		if pi.Key.Name != pj.Key.Name {
 			return pi.Key.Name < pj.Key.Name
 		}
+		if pi.Key.Backend == "flatpak" && pj.Key.Backend == "flatpak" && pi.Key.Scope != pj.Key.Scope {
+			if pi.Key.Scope == "user" {
+				return true
+			}
+			if pj.Key.Scope == "user" {
+				return false
+			}
+		}
 		return pi.Key.String() < pj.Key.String()
 	})
 
@@ -148,17 +156,20 @@ func fzfRepoOrder(p backend.Package, repoOrder map[string]int, pref string) int 
 	return 1000
 }
 
-func resolvePreviewCommand(lookPath func(string) (string, error), configPath string) string {
-	cmdBin := "pkgmgr"
+func resolvePreviewCommand(lookPath func(string) (string, error), configPath string, allowRoot bool) string {
+	cmdBin := "rig"
 	if exe, err := os.Executable(); err == nil && exe != "" {
 		base := filepath.Base(exe)
 		if !strings.HasSuffix(base, ".test") {
-			if lp, lErr := lookPath("pkgmgr"); lErr != nil || lp != exe {
+			if lp, lErr := lookPath("rig"); lErr != nil || lp != exe {
 				cmdBin = shellQuoteArg(exe)
 			}
 		}
 	}
 	preview := cmdBin + " info {1}"
+	if allowRoot || os.Geteuid() == 0 {
+		preview += " --allow-root"
+	}
 	if strings.TrimSpace(configPath) != "" {
 		preview += " --config " + shellQuoteArg(configPath)
 	}
@@ -188,7 +199,7 @@ func runFzfPicker(ctx context.Context, cfg FzfPickConfig) ([]string, error) {
 
 	prompt := cfg.Prompt
 	if prompt == "" {
-		prompt = "pkgmgr> "
+		prompt = "rig> "
 	}
 	header := cfg.Title
 	if header == "" {
@@ -288,7 +299,7 @@ func pickPackagesInteractive(
 		Prompt:     prompt,
 		Query:      initialQuery,
 		Multi:      true,
-		PreviewCmd: resolvePreviewCommand(hooks.LookPath, opts.ConfigPath),
+		PreviewCmd: resolvePreviewCommand(hooks.LookPath, opts.ConfigPath, opts.AllowRoot),
 		Items:      items,
 		In:         env.In,
 		Out:        env.Out,

@@ -2,7 +2,7 @@
 // router, asynchronous catalog/search lifecycle, and responsive TUI layout.
 package app
 
-import "github.com/white-wolf-err/pkgmgr/internal/ui/components"
+import "github.com/white-wolf-err/rig/internal/ui/components"
 
 // ModalKind identifies the currently active overlay, if any.
 type ModalKind uint8

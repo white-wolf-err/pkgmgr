@@ -9,7 +9,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 
-	"github.com/white-wolf-err/pkgmgr/internal/config"
+	"github.com/white-wolf-err/rig/internal/config"
 )
 
 // Icons holds the resolved glyph set for UI chrome and status badges.
@@ -166,14 +166,20 @@ func New(mode config.ThemeMode, iconMode config.IconMode, isDark bool) Theme {
 
 	ld := lipgloss.LightDark(isDark)
 	accent := color.Color(lipgloss.Blue)
-	if mode == config.ThemeHighContrast {
-		accent = lipgloss.BrightCyan
-	}
 	secondary := color.Color(lipgloss.Cyan)
-	mutedCol := ld(lipgloss.Black, lipgloss.BrightBlack)
+	mutedCol := color.Color(lipgloss.BrightBlack)
 	subtleText := ld(lipgloss.Black, lipgloss.White)
 	borderCol := ld(lipgloss.Black, lipgloss.BrightBlack)
 	textDefault := lipgloss.NoColor{}
+	if mode == config.ThemeHighContrast {
+		// On light terminals BrightCyan+BrightWhite pills are unreadable; use Blue/BrightWhite
+		// on light backgrounds and BrightCyan/Black on dark backgrounds.
+		accent = ld(lipgloss.Blue, lipgloss.BrightCyan)
+		secondary = ld(lipgloss.Blue, lipgloss.BrightCyan)
+		mutedCol = ld(lipgloss.Black, lipgloss.White)
+		subtleText = textDefault
+		borderCol = ld(lipgloss.Black, lipgloss.White)
+	}
 
 	cGreen := color.Color(lipgloss.Green)
 	cRed := color.Color(lipgloss.Red)

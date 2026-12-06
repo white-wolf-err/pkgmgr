@@ -183,20 +183,28 @@ type DryRunResult struct {
 
 // CommandSpec describes a single external command prepared for execution.
 type CommandSpec struct {
-	Name          string
-	Args          []string
-	NeedsRoot     bool
-	NeedsSudoAuth bool
-	Env           []string
-	Description   string
-	AllowCancel   bool
+	Name               string
+	Args               []string
+	Stdin              string
+	AutoConfirmPrompts bool // Answer [y/N] / [Y/n] PTY prompts after they render (survives tcflush).
+	BypassOmarchyGuard bool // Pass OMARCHY_ALLOW_DIRECT_PACMAN=1 past sudo/helper env_reset.
+	NeedsRoot          bool
+	NeedsSudoAuth      bool
+	Env                []string
+	Description        string
+	AllowCancel        bool
 }
 
 // CommandLine returns a safe display string for confirmation modals and logs.
 func (c CommandSpec) CommandLine() string {
-	parts := make([]string, 0, len(c.Args)+2)
+	parts := make([]string, 0, len(c.Args)+5)
 	if c.NeedsRoot {
 		parts = append(parts, "sudo")
+		if c.BypassOmarchyGuard {
+			parts = append(parts, "env", "OMARCHY_ALLOW_DIRECT_PACMAN=1")
+		}
+	} else if c.BypassOmarchyGuard {
+		parts = append(parts, "OMARCHY_ALLOW_DIRECT_PACMAN=1")
 	}
 	parts = append(parts, c.Name)
 	parts = append(parts, c.Args...)
@@ -259,4 +267,21 @@ type RepoManager interface {
 // reinstalling installed native packages.
 type ReinstallProvider interface {
 	BuildReinstall(pkgs []string, interactive bool) ([]CommandSpec, error)
+}
+
+// CacheCleanMode selects standard retention vs full cache purge.
+type CacheCleanMode int
+
+const (
+	// CacheCleanSmart keeps recent versions where supported (e.g. paccache -rk2,
+	// uninstalled AUR tarballs, unused Flatpak runtimes, disabled Snap revisions).
+	CacheCleanSmart CacheCleanMode = iota
+	// CacheCleanFull purges all cached packages/build dirs where supported.
+	CacheCleanFull
+)
+
+// DeepCacheCleaner is an optional interface implemented by backends supporting
+// mode-aware cache cleaning (smart retention vs full purge).
+type DeepCacheCleaner interface {
+	BuildCleanupCacheMode(mode CacheCleanMode, interactive bool) ([]CommandSpec, error)
 }

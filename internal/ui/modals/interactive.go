@@ -8,10 +8,10 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/runner"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/components"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/theme"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/runner"
+	"github.com/white-wolf-err/rig/internal/ui/components"
+	"github.com/white-wolf-err/rig/internal/ui/theme"
 )
 
 // InteractiveModalState holds rendering inputs for the embedded VT terminal modal.
@@ -60,12 +60,7 @@ func InteractiveScreenCursor(screenW, screenH int, vp runner.InteractiveViewport
 	return c
 }
 
-// RenderInteractivePTY renders the live or completed embedded terminal screen inside a
-// bordered TUI modal with status, scroll hints, and a final completion summary.
-func RenderInteractivePTY(th theme.Theme, st InteractiveModalState, screenW, screenH int) string {
-	boxW, boxH, termCols, termRows, _, _ := InteractiveModalDims(screenW, screenH)
-
-	var summaryLines []string
+func interactiveSummaryAndRows(th theme.Theme, st InteractiveModalState, termCols, termRows int) (summaryLines []string, vtRows int) {
 	if !st.Running && st.Result != nil {
 		summaryLines = BuildTxSummaryLines(th, TxSummaryInput{
 			Result:              st.Result,
@@ -77,8 +72,7 @@ func RenderInteractivePTY(th theme.Theme, st InteractiveModalState, screenW, scr
 			Compact:             termRows < 14,
 		})
 	}
-
-	vtRows := termRows
+	vtRows = termRows
 	if len(summaryLines) > 0 {
 		// Reserve 1 rule line + summary lines while keeping at least 3 VT output rows.
 		maxSum := max(1, termRows-4)
@@ -87,8 +81,35 @@ func RenderInteractivePTY(th theme.Theme, st InteractiveModalState, screenW, scr
 		}
 		vtRows = max(3, termRows-1-len(summaryLines))
 	}
+	return summaryLines, vtRows
+}
 
-	vtSlice := sliceViewportLines(st.Viewport.Lines, vtRows, st.ScrollOffset)
+// InteractiveModalMaxScroll returns the effective maximum scrollback offset for the
+// current PTY modal state, accounting for rows hidden by the finished summary pane.
+func InteractiveModalMaxScroll(th theme.Theme, st InteractiveModalState, screenW, screenH int) int {
+	_, _, termCols, termRows, _, _ := InteractiveModalDims(screenW, screenH)
+	summaryLines, vtRows := interactiveSummaryAndRows(th, st, termCols, termRows)
+	if len(summaryLines) == 0 || len(st.Viewport.Lines) <= vtRows {
+		return st.Viewport.MaxScroll
+	}
+	if st.Viewport.MaxScroll > 0 {
+		return st.Viewport.MaxScroll + (len(st.Viewport.Lines) - vtRows)
+	}
+	lastNonBlank := findLastNonBlank(st.Viewport.Lines)
+	if lastNonBlank < 0 {
+		return 0
+	}
+	return max(0, lastNonBlank+1-vtRows)
+}
+
+// RenderInteractivePTY renders the live or completed embedded terminal screen inside a
+// bordered TUI modal with status, scroll hints, and a final completion summary.
+func RenderInteractivePTY(th theme.Theme, st InteractiveModalState, screenW, screenH int) string {
+	boxW, boxH, termCols, termRows, _, _ := InteractiveModalDims(screenW, screenH)
+
+	summaryLines, vtRows := interactiveSummaryAndRows(th, st, termCols, termRows)
+
+	vtSlice := sliceViewportLines(st.Viewport.Lines, vtRows, st.ScrollOffset, st.Viewport.MaxScroll)
 	lines := make([]string, 0, termRows+2)
 	for i := 0; i < vtRows; i++ {
 		raw := ""
@@ -159,25 +180,34 @@ func RenderInteractivePTY(th theme.Theme, st InteractiveModalState, screenW, scr
 	return components.RenderTitledPanel(th, title, meta, strings.Join(lines, "\n"), boxW, boxH, st.Running)
 }
 
-func sliceViewportLines(all []string, vtRows, scrollOffset int) []string {
+func findLastNonBlank(all []string) int {
+	for i := len(all) - 1; i >= 0; i-- {
+		if strings.TrimSpace(ansi.Strip(all[i])) != "" {
+			return i
+		}
+	}
+	return -1
+}
+
+func sliceViewportLines(all []string, vtRows, scrollOffset, maxSB int) []string {
 	if len(all) <= vtRows {
 		return all
 	}
-	if scrollOffset > 0 {
-		return all[:vtRows]
-	}
-	lastNonBlank := -1
-	for i := len(all) - 1; i >= 0; i-- {
-		if strings.TrimSpace(ansi.Strip(all[i])) != "" {
-			lastNonBlank = i
-			break
+	if scrollOffset <= 0 || maxSB == 0 {
+		lastNonBlank := findLastNonBlank(all)
+		if lastNonBlank < 0 || lastNonBlank+1 <= vtRows {
+			return all[:vtRows]
 		}
+		end := lastNonBlank + 1
+		if scrollOffset > 0 {
+			end = max(vtRows, end-scrollOffset)
+		}
+		start := max(0, end-vtRows)
+		return all[start : start+vtRows]
 	}
-	if lastNonBlank < 0 || lastNonBlank+1 <= vtRows {
-		return all[:vtRows]
-	}
-	start := lastNonBlank + 1 - vtRows
-	return all[start : lastNonBlank+1]
+	overshoot := max(0, scrollOffset-maxSB)
+	start := max(0, len(all)-vtRows-overshoot)
+	return all[start : start+vtRows]
 }
 
 func labeledRule(label string, width int) string {

@@ -21,10 +21,10 @@ func CompletionScript(shell string) (string, bool) {
 	}
 }
 
-const zshCompletionScript = `#compdef pkgmgr
+const zshCompletionScript = `#compdef rig
 
-# Dynamic Zsh completion for pkgmgr with fzf-tab compatibility and fzf widget support.
-_pkgmgr() {
+# Dynamic Zsh completion for rig with fzf-tab compatibility and fzf widget support.
+_rig() {
   local -a args raw_lines entries
   local line val desc escaped_val
 
@@ -34,12 +34,12 @@ _pkgmgr() {
     args=("")
   fi
 
-  local bin="pkgmgr"
+  local bin="rig"
   if (( $+words[1] )) && [[ -n "${words[1]}" ]]; then
     bin="${words[1]}"
   fi
 
-  raw_lines=("${(@f)$(PKGMGR_COMPLETE_SHELL=zsh command "$bin" __complete "${args[@]}" 2>/dev/null)}")
+  raw_lines=("${(@f)$(RIG_COMPLETE_SHELL=zsh command "$bin" __complete "${args[@]}" 2>/dev/null)}")
   if (( ${#raw_lines} == 0 )); then
     return 1
   fi
@@ -63,11 +63,11 @@ _pkgmgr() {
 
   # _describe produces fzf-tab compatible candidate + description metadata
   # and falls back cleanly when fzf-tab or a TTY is unavailable.
-  _describe -t pkgmgr-candidates 'pkgmgr' entries
+  _describe -t rig-candidates 'rig' entries
 }
 
 # Interactive fzf package selection widget (Ctrl-X Ctrl-P when fzf is installed).
-_pkgmgr_fzf_complete() {
+_rig_fzf_complete() {
   emulate -L zsh
   setopt localoptions no_aliases
 
@@ -81,7 +81,7 @@ _pkgmgr_fzf_complete() {
   [[ "$LBUFFER" == *[[:space:]] ]] && trailing_space=1
   buf_words=(${(z)LBUFFER})
 
-  if (( ${#buf_words} == 0 )) || [[ "${buf_words[1]:t}" != "pkgmgr" ]]; then
+  if (( ${#buf_words} == 0 )) || [[ "${buf_words[1]:t}" != "rig" ]]; then
     zle complete-word
     return
   fi
@@ -114,7 +114,7 @@ _pkgmgr_fzf_complete() {
   [[ -n "${NO_COLOR:-}" ]] && fzf_opts+=(--color=bw)
   [[ -n "$query" ]] && fzf_opts+=(--query="$query")
 
-  selected=("${(@f)$(PKGMGR_COMPLETE_SHELL=fzf command "$bin" __complete "${args[@]}" 2>/dev/null | fzf "${fzf_opts[@]}")}")
+  selected=("${(@f)$(RIG_COMPLETE_SHELL=fzf command "$bin" __complete "${args[@]}" 2>/dev/null | fzf "${fzf_opts[@]}")}")
   zle reset-prompt
 
   if (( ${#selected} == 0 )); then
@@ -139,20 +139,20 @@ _pkgmgr_fzf_complete() {
 }
 
 if [[ -o interactive ]] && (( $+functions[zle] )) && (( $+commands[fzf] )); then
-  zle -N _pkgmgr_fzf_complete
-  bindkey '^X^P' _pkgmgr_fzf_complete
+  zle -N _rig_fzf_complete
+  bindkey '^X^P' _rig_fzf_complete
 fi
 
-if [[ "${funcstack[1]:-}" == "_pkgmgr" ]]; then
-  _pkgmgr "$@"
+if [[ "${funcstack[1]:-}" == "_rig" ]]; then
+  _rig "$@"
 elif (( $+functions[compdef] )); then
-  compdef _pkgmgr pkgmgr
+  compdef _rig rig
 fi
 `
 
-const bashCompletionScript = `# Bash completion for pkgmgr with optional fzf popup integration.
+const bashCompletionScript = `# Bash completion for rig with optional fzf popup integration.
 
-_pkgmgr_completions() {
+_rig_completions() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   local -a args=()
   local i
@@ -160,31 +160,21 @@ _pkgmgr_completions() {
     args+=("${COMP_WORDS[i]}")
   done
 
-  local bin="${COMP_WORDS[0]:-pkgmgr}"
+  local bin="${COMP_WORDS[0]:-rig}"
   local val desc
   local -a candidates=()
 
   while IFS=$'\t' read -r val desc; do
     [[ -z "$val" ]] && continue
     candidates+=("$val")
-  done < <(PKGMGR_COMPLETE_SHELL=bash command "$bin" __complete "${args[@]}" 2>/dev/null)
+  done < <(RIG_COMPLETE_SHELL=bash command "$bin" __complete "${args[@]}" 2>/dev/null)
 
-  COMPREPLY=()
-  if (( ${#candidates[@]} == 0 )); then
-    return 0
-  fi
-
-  local cur_lower="${cur,,}"
-  for val in "${candidates[@]}"; do
-    if [[ -z "$cur" || "${val,,}" == "$cur_lower"* ]]; then
-      COMPREPLY+=("$val")
-    fi
-  done
+  COMPREPLY=("${candidates[@]}")
   return 0
 }
 
 # Interactive fzf popup picker for bash (Ctrl-X Ctrl-P when fzf is installed).
-_pkgmgr_fzf_readline() {
+_rig_fzf_readline() {
   command -v fzf >/dev/null 2>&1 || return 0
   local before="${READLINE_LINE:0:$READLINE_POINT}"
   local after="${READLINE_LINE:$READLINE_POINT}"
@@ -220,7 +210,7 @@ _pkgmgr_fzf_readline() {
   [[ -n "$query" ]] && fzf_opts+=(--query="$query")
 
   local selected
-  selected="$(PKGMGR_COMPLETE_SHELL=fzf command "$bin" __complete "${args[@]}" 2>/dev/null | fzf "${fzf_opts[@]}" | cut -f1 | tr '\n' ' ')"
+  selected="$(RIG_COMPLETE_SHELL=fzf command "$bin" __complete "${args[@]}" 2>/dev/null | fzf "${fzf_opts[@]}" | cut -f1 | tr '\n' ' ')"
   [[ -z "$selected" ]] && return 0
 
   if (( ! trailing_space && ${#args[@]} > 0 )); then
@@ -231,8 +221,8 @@ _pkgmgr_fzf_readline() {
   READLINE_POINT=$(( ${#before} + ${#selected} ))
 }
 
-# Support fzf's ` + "`" + `pkgmgr install **<Tab>` + "`" + ` completion convention when fzf bash integration is loaded.
-_fzf_complete_pkgmgr() {
+# Support fzf's ` + "`" + `rig install **<Tab>` + "`" + ` completion convention when fzf bash integration is loaded.
+_fzf_complete_rig() {
   local -a words=("${COMP_WORDS[@]:1:COMP_CWORD}")
   local prefix=""
   if (( ${#words[@]} > 0 )); then
@@ -241,28 +231,28 @@ _fzf_complete_pkgmgr() {
       words[-1]="${prefix%\*\*}"
     fi
   fi
-  _fzf_complete --multi --reverse --delimiter=$'\t' --with-nth=1,2 --preview='pkgmgr info {1}' -- "$@" < <(
-    PKGMGR_COMPLETE_SHELL=fzf command "${COMP_WORDS[0]:-pkgmgr}" __complete "${words[@]}" 2>/dev/null
+  _fzf_complete --multi --reverse --delimiter=$'\t' --with-nth=1,2 --preview='rig info {1}' -- "$@" < <(
+    RIG_COMPLETE_SHELL=fzf command "${COMP_WORDS[0]:-rig}" __complete "${words[@]}" 2>/dev/null
   )
 }
 
-_fzf_complete_pkgmgr_post() {
+_fzf_complete_rig_post() {
   cut -f1
 }
 
-complete -F _pkgmgr_completions pkgmgr
+complete -F _rig_completions rig
 
 if [[ $- == *i* ]] && command -v fzf >/dev/null 2>&1; then
-  bind -x '"\C-x\C-p": _pkgmgr_fzf_readline' 2>/dev/null || true
+  bind -x '"\C-x\C-p": _rig_fzf_readline' 2>/dev/null || true
 fi
 `
 
-const fishCompletionScript = `# Fish shell completion for pkgmgr with tabular descriptions and fzf helper.
+const fishCompletionScript = `# Fish shell completion for rig with tabular descriptions and fzf helper.
 
-function __pkgmgr_complete
+function __rig_complete
     set -l tokens (commandline -opc)
     set -l cur (commandline -ct)
-    set -l bin pkgmgr
+    set -l bin rig
     if test (count $tokens) -ge 1 -a -n "$tokens[1]"
         set bin $tokens[1]
     end
@@ -271,23 +261,23 @@ function __pkgmgr_complete
         set args $tokens[2..-1]
     end
     set -a args "$cur"
-    set -lx PKGMGR_COMPLETE_SHELL fish
+    set -lx RIG_COMPLETE_SHELL fish
     command $bin __complete $args 2>/dev/null
 end
 
-function __pkgmgr_fzf_complete
+function __rig_fzf_complete
     if not command -q fzf
         commandline -f complete
         return
     end
     set -l tokens (commandline -opc)
     set -l cur (commandline -ct)
-    set -l bin pkgmgr
+    set -l bin rig
     if test (count $tokens) -ge 1 -a -n "$tokens[1]"
         set bin $tokens[1]
     end
     set -l base (string replace -r '.*/' '' -- "$bin")
-    if test "$base" != "pkgmgr"
+    if test "$base" != "rig"
         commandline -f complete
         return
     end
@@ -305,7 +295,7 @@ function __pkgmgr_fzf_complete
         set -a fzf_opts --query="$cur"
     end
 
-    set -l chosen (begin; set -lx PKGMGR_COMPLETE_SHELL fzf; command $bin __complete $args 2>/dev/null; end | fzf $fzf_opts | string split -f1 \t)
+    set -l chosen (begin; set -lx RIG_COMPLETE_SHELL fzf; command $bin __complete $args 2>/dev/null; end | fzf $fzf_opts | string split -f1 \t)
     commandline -f repaint
     if test (count $chosen) -gt 0
         if test -n "$cur"
@@ -316,23 +306,23 @@ function __pkgmgr_fzf_complete
     end
 end
 
-complete -c pkgmgr -e
-complete -c pkgmgr -f -k -a '(__pkgmgr_complete)'
+complete -c rig -e
+complete -c rig -f -k -a '(__rig_complete)'
 
 if status is-interactive; and command -q fzf
-    bind \cx\cp __pkgmgr_fzf_complete
+    bind \cx\cp __rig_fzf_complete
 end
 `
 
-const nushellCompletionScript = `# Nushell completion module and fzf helper for pkgmgr.
+const nushellCompletionScript = `# Nushell completion module and fzf helper for rig.
 
-export def "nu-complete pkgmgr" [context: string] {
+export def "nu-complete rig" [context: string] {
   let trailing_space = ($context | str ends-with " ")
   let parts = ($context | split row " " | where { |it| ($it | str length) > 0 })
-  let bin = if ($parts | length) > 0 { $parts | first } else { "pkgmgr" }
+  let bin = if ($parts | length) > 0 { $parts | first } else { "rig" }
   let rest = if ($parts | length) > 1 { $parts | skip 1 } else { [] }
   let args = if $trailing_space { $rest | append "" } else { $rest }
-  let raw = (with-env { PKGMGR_COMPLETE_SHELL: "nushell" } { ^$bin __complete ...$args } | complete)
+  let raw = (with-env { RIG_COMPLETE_SHELL: "nushell" } { ^$bin __complete ...$args } | complete)
   if $raw.exit_code != 0 {
     return []
   }
@@ -348,22 +338,22 @@ export def "nu-complete pkgmgr" [context: string] {
 }
 
 export extern main [
-  ...args: string@"nu-complete pkgmgr"
+  ...args: string@"nu-complete rig"
 ]
 
-extern "pkgmgr" [
-  ...args: string@"nu-complete pkgmgr"
+extern "rig" [
+  ...args: string@"nu-complete rig"
 ]
 
-export def "pkgmgr-fzf" [
-  ...args: string@"nu-complete pkgmgr"
+export def "rig-fzf" [
+  ...args: string@"nu-complete rig"
 ] {
-  let raw = (with-env { PKGMGR_COMPLETE_SHELL: "fzf" } { ^pkgmgr __complete ...$args } | complete)
+  let raw = (with-env { RIG_COMPLETE_SHELL: "fzf" } { ^rig __complete ...$args } | complete)
   if $raw.exit_code != 0 {
     return []
   }
   $raw.stdout
-  | fzf --multi --height=70% --layout=reverse --border --delimiter="\t" --with-nth=1,2 --tiebreak=begin,length --preview="pkgmgr info {1}" --preview-window="right:55%:wrap"
+  | fzf --multi --height=70% --layout=reverse --border --delimiter="\t" --with-nth=1,2 --tiebreak=begin,length --preview="rig info {1}" --preview-window="right:55%:wrap"
   | lines
   | where { |line| ($line | str trim | str length) > 0 }
   | each { |line| ($line | split row "\t" | first) }

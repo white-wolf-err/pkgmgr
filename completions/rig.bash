@@ -1,6 +1,6 @@
-# Bash completion for pkgmgr with optional fzf popup integration.
+# Bash completion for rig with optional fzf popup integration.
 
-_pkgmgr_completions() {
+_rig_completions() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   local -a args=()
   local i
@@ -8,31 +8,21 @@ _pkgmgr_completions() {
     args+=("${COMP_WORDS[i]}")
   done
 
-  local bin="${COMP_WORDS[0]:-pkgmgr}"
+  local bin="${COMP_WORDS[0]:-rig}"
   local val desc
   local -a candidates=()
 
   while IFS=$'\t' read -r val desc; do
     [[ -z "$val" ]] && continue
     candidates+=("$val")
-  done < <(PKGMGR_COMPLETE_SHELL=bash command "$bin" __complete "${args[@]}" 2>/dev/null)
+  done < <(RIG_COMPLETE_SHELL=bash command "$bin" __complete "${args[@]}" 2>/dev/null)
 
-  COMPREPLY=()
-  if (( ${#candidates[@]} == 0 )); then
-    return 0
-  fi
-
-  local cur_lower="${cur,,}"
-  for val in "${candidates[@]}"; do
-    if [[ -z "$cur" || "${val,,}" == "$cur_lower"* ]]; then
-      COMPREPLY+=("$val")
-    fi
-  done
+  COMPREPLY=("${candidates[@]}")
   return 0
 }
 
 # Interactive fzf popup picker for bash (Ctrl-X Ctrl-P when fzf is installed).
-_pkgmgr_fzf_readline() {
+_rig_fzf_readline() {
   command -v fzf >/dev/null 2>&1 || return 0
   local before="${READLINE_LINE:0:$READLINE_POINT}"
   local after="${READLINE_LINE:$READLINE_POINT}"
@@ -68,7 +58,7 @@ _pkgmgr_fzf_readline() {
   [[ -n "$query" ]] && fzf_opts+=(--query="$query")
 
   local selected
-  selected="$(PKGMGR_COMPLETE_SHELL=fzf command "$bin" __complete "${args[@]}" 2>/dev/null | fzf "${fzf_opts[@]}" | cut -f1 | tr '\n' ' ')"
+  selected="$(RIG_COMPLETE_SHELL=fzf command "$bin" __complete "${args[@]}" 2>/dev/null | fzf "${fzf_opts[@]}" | cut -f1 | tr '\n' ' ')"
   [[ -z "$selected" ]] && return 0
 
   if (( ! trailing_space && ${#args[@]} > 0 )); then
@@ -79,8 +69,8 @@ _pkgmgr_fzf_readline() {
   READLINE_POINT=$(( ${#before} + ${#selected} ))
 }
 
-# Support fzf's `pkgmgr install **<Tab>` completion convention when fzf bash integration is loaded.
-_fzf_complete_pkgmgr() {
+# Support fzf's `rig install **<Tab>` completion convention when fzf bash integration is loaded.
+_fzf_complete_rig() {
   local -a words=("${COMP_WORDS[@]:1:COMP_CWORD}")
   local prefix=""
   if (( ${#words[@]} > 0 )); then
@@ -89,17 +79,17 @@ _fzf_complete_pkgmgr() {
       words[-1]="${prefix%\*\*}"
     fi
   fi
-  _fzf_complete --multi --reverse --delimiter=$'\t' --with-nth=1,2 --preview='pkgmgr info {1}' -- "$@" < <(
-    PKGMGR_COMPLETE_SHELL=fzf command "${COMP_WORDS[0]:-pkgmgr}" __complete "${words[@]}" 2>/dev/null
+  _fzf_complete --multi --reverse --delimiter=$'\t' --with-nth=1,2 --preview='rig info {1}' -- "$@" < <(
+    RIG_COMPLETE_SHELL=fzf command "${COMP_WORDS[0]:-rig}" __complete "${words[@]}" 2>/dev/null
   )
 }
 
-_fzf_complete_pkgmgr_post() {
+_fzf_complete_rig_post() {
   cut -f1
 }
 
-complete -F _pkgmgr_completions pkgmgr
+complete -F _rig_completions rig
 
 if [[ $- == *i* ]] && command -v fzf >/dev/null 2>&1; then
-  bind -x '"\C-x\C-p": _pkgmgr_fzf_readline' 2>/dev/null || true
+  bind -x '"\C-x\C-p": _rig_fzf_readline' 2>/dev/null || true
 fi

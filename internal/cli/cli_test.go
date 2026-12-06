@@ -7,15 +7,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/apk"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/apt"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/dnf"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/zypper"
-	"github.com/white-wolf-err/pkgmgr/internal/cache"
-	"github.com/white-wolf-err/pkgmgr/internal/config"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
-	"github.com/white-wolf-err/pkgmgr/internal/runner"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend/apk"
+	"github.com/white-wolf-err/rig/internal/backend/apt"
+	"github.com/white-wolf-err/rig/internal/backend/dnf"
+	"github.com/white-wolf-err/rig/internal/backend/zypper"
+	"github.com/white-wolf-err/rig/internal/cache"
+	"github.com/white-wolf-err/rig/internal/config"
+	"github.com/white-wolf-err/rig/internal/history"
+	"github.com/white-wolf-err/rig/internal/runner"
 )
 
 type fakeProvider struct {
@@ -27,6 +27,7 @@ type fakeProvider struct {
 	repos      []backend.RepoInfo
 	backups    []backend.BackupEntry
 	rolledBack string
+	rollbackFn func(context.Context, string) error
 	reinstPkgs []string
 }
 
@@ -71,6 +72,8 @@ func (f *fakeProvider) BuildTx(actions []backend.TxAction, interactive bool, exp
 		switch a.Op {
 		case backend.OpRemove:
 			args = []string{"-Rs", a.Pkg.Key.Target(explicitPrefix)}
+		case backend.OpUpgrade:
+			args = []string{"-Syu", "--needed", a.Pkg.Key.Target(explicitPrefix)}
 		default:
 			args = []string{"-S", "--needed", a.Pkg.Key.Target(explicitPrefix)}
 		}
@@ -119,8 +122,11 @@ func (f *fakeProvider) ApplyReorder(context.Context, backend.RepoChangeDiff) err
 func (f *fakeProvider) ListBackups(context.Context) ([]backend.BackupEntry, error) {
 	return f.backups, nil
 }
-func (f *fakeProvider) RollbackBackup(_ context.Context, id string) error {
+func (f *fakeProvider) RollbackBackup(ctx context.Context, id string) error {
 	f.rolledBack = id
+	if f.rollbackFn != nil {
+		return f.rollbackFn(ctx, id)
+	}
 	return nil
 }
 
@@ -150,7 +156,7 @@ func TestParseArgsAndValidation(t *testing.T) {
 	if _, err := ParseArgs([]string{"--variant", "bad"}); err == nil || !strings.Contains(err.Error(), "modern, minimal, workbench, compact") {
 		t.Fatalf("expected helpful invalid --variant error, got %v", err)
 	}
-	if _, err := ParseArgs([]string{"--install", "firefox"}); err == nil || !strings.Contains(err.Error(), `pkgmgr install`) {
+	if _, err := ParseArgs([]string{"--install", "firefox"}); err == nil || !strings.Contains(err.Error(), `rig install`) {
 		t.Fatalf("expected hint for --install typo, got %v", err)
 	}
 	if _, err := ParseArgs([]string{"install"}); err == nil || !strings.Contains(err.Error(), "usage:") {
@@ -358,30 +364,35 @@ func TestCrossDistroHeadlessDryRunReinstallAndCache(t *testing.T) {
 		caps     backend.SystemCapabilities
 		prov     backend.PackageProvider
 		wantLine string
+		wantFull string
 	}{
 		{
 			name:     "apt",
 			caps:     backend.SystemCapabilities{OS: backend.OSRelease{ID: "debian", PrettyName: "Debian"}, HasApt: true},
 			prov:     apt.NewProvider(apt.Options{Caps: backend.SystemCapabilities{HasApt: true}}),
-			wantLine: "apt-get clean",
+			wantLine: "apt-get autoclean -y",
+			wantFull: "apt-get clean",
 		},
 		{
 			name:     "dnf",
 			caps:     backend.SystemCapabilities{OS: backend.OSRelease{ID: "fedora", PrettyName: "Fedora"}, HasDnf: true, DnfBinary: "dnf5"},
 			prov:     dnf.NewProvider(dnf.Options{Caps: backend.SystemCapabilities{HasDnf: true, DnfBinary: "dnf5"}}),
 			wantLine: "dnf5 clean packages",
+			wantFull: "dnf5 clean all",
 		},
 		{
 			name:     "zypper",
 			caps:     backend.SystemCapabilities{OS: backend.OSRelease{ID: "opensuse-tumbleweed", PrettyName: "openSUSE Tumbleweed"}, HasZypper: true},
 			prov:     zypper.NewProvider(zypper.Options{Caps: backend.SystemCapabilities{OS: backend.OSRelease{ID: "opensuse-tumbleweed"}, HasZypper: true}}),
 			wantLine: "zypper --non-interactive clean",
+			wantFull: "zypper --non-interactive clean --all",
 		},
 		{
 			name:     "apk",
 			caps:     backend.SystemCapabilities{OS: backend.OSRelease{ID: "alpine", PrettyName: "Alpine Linux"}, HasApk: true},
 			prov:     apk.NewProvider(apk.Options{Caps: backend.SystemCapabilities{HasApk: true}}),
 			wantLine: "apk cache clean",
+			wantFull: "apk cache purge",
 		},
 	}
 	for _, tc := range cases {
@@ -402,5 +413,206 @@ func TestCrossDistroHeadlessDryRunReinstallAndCache(t *testing.T) {
 		if !strings.Contains(out.String(), tc.wantLine) {
 			t.Fatalf("%s expected %q in output:\n%s", tc.name, tc.wantLine, out.String())
 		}
+
+		out.Reset()
+		oFull, err := ParseArgs([]string{"clean-cache", "--full", "--dry-run"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Run(ctx, oFull, Env{
+			Provider: tc.prov,
+			Caps:     tc.caps,
+			Config:   config.Default(),
+			Out:      &out,
+			Err:      &out,
+		}); err != nil {
+			t.Fatalf("%s clean-cache --full dry-run failed: %v", tc.name, err)
+		}
+		if !strings.Contains(out.String(), tc.wantFull) {
+			t.Fatalf("%s --full expected %q in output:\n%s", tc.name, tc.wantFull, out.String())
+		}
+	}
+}
+
+func TestScopedCleanupCLIAurFlatpakSnap(t *testing.T) {
+	ctx := context.Background()
+	pac := &fakeProvider{
+		id:   "pacman",
+		name: "Pacman",
+		installed: []backend.Package{
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "unused-native"}, Orphan: true, Installed: true},
+		},
+	}
+	aur := &fakeProvider{
+		id:   "aur",
+		name: "AUR",
+		installed: []backend.Package{
+			{Key: backend.PkgKey{Backend: "aur", Repo: "aur", Scope: "system", Name: "unused-aur"}, Orphan: true, Foreign: true, Installed: true},
+		},
+	}
+	fp := &fakeProvider{id: "flatpak", name: "Flatpak"}
+	sn := &fakeProvider{id: "snap", name: "Snap"}
+	mp := backend.NewMultiProvider(pac, aur, fp, sn)
+
+	var out bytes.Buffer
+	env := Env{
+		Provider: mp,
+		Caps:     backend.SystemCapabilities{OS: backend.OSRelease{ID: "arch", PrettyName: "Arch Linux"}, HasPacman: true, HasYay: true, HasFlatpak: true, HasSnap: true},
+		Config:   config.Default(),
+		Out:      &out,
+		Err:      &out,
+	}
+
+	// 1. --pacman orphans only removes native orphan, not aur.
+	oPac, _ := ParseArgs([]string{"orphans", "--pacman", "--dry-run"})
+	if err := Run(ctx, oPac, env); err != nil {
+		t.Fatalf("orphans --pacman failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "unused-native") || strings.Contains(out.String(), "unused-aur") {
+		t.Fatalf("expected only native orphan for --pacman, got:\n%s", out.String())
+	}
+
+	// 2. --flatpak orphans targets flatpak provider cleanly even with 0 native orphans.
+	out.Reset()
+	oFP, _ := ParseArgs([]string{"orphans", "--flatpak", "--dry-run"})
+	if err := Run(ctx, oFP, env); err != nil {
+		t.Fatalf("orphans --flatpak failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "flatpak -Rns") && !strings.Contains(out.String(), "flatpak") {
+		t.Fatalf("expected flatpak command for orphans --flatpak, got:\n%s", out.String())
+	}
+
+	// 3. --snap orphans gives actionable error pointing to clean-cache --snap.
+	oSnap, _ := ParseArgs([]string{"orphans", "--snap"})
+	if err := Run(ctx, oSnap, env); err == nil || !strings.Contains(err.Error(), "clean-cache --snap") {
+		t.Fatalf("expected actionable error for orphans --snap, got err=%v", err)
+	}
+
+	// 4. clean-cache --full --dry-run executes across all 4 active backends.
+	out.Reset()
+	oFull, _ := ParseArgs([]string{"clean-cache", "--full", "--dry-run"})
+	if err := Run(ctx, oFull, env); err != nil {
+		t.Fatalf("clean-cache --full failed: %v", err)
+	}
+	for _, want := range []string{"pacman -Sc", "aur -Sc", "flatpak -Sc", "snap -Sc"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("expected %q in all-source clean-cache dry-run:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestOmarchyUpdateGuardCLIBlockAndExplicitBypass(t *testing.T) {
+	ctx := context.Background()
+	pac := &fakeProvider{
+		id:   "pacman",
+		name: "Pacman",
+		updates: []backend.UpdateItem{{
+			Key:            backend.PkgKey{Backend: "pacman", Repo: "core", Name: "bash"},
+			CurrentVersion: "5.2-1",
+			NewVersion:     "5.2-2",
+		}},
+	}
+	fp := &fakeProvider{
+		id:   "flatpak",
+		name: "Flatpak",
+	}
+	mp := backend.NewMultiProvider(pac, fp)
+	caps := backend.SystemCapabilities{
+		OS:              backend.OSRelease{ID: "omarchy", PrettyName: "Omarchy"},
+		HasPacman:       true,
+		HasFlatpak:      true,
+		HasOmarchyGuard: true,
+	}
+
+	var calledNonInteractive bool
+	var capturedSpecs []backend.CommandSpec
+	var outBuf, errBuf bytes.Buffer
+	env := Env{
+		Provider: mp,
+		Caps:     caps,
+		Config:   config.Default(),
+		Out:      &outBuf,
+		Err:      &errBuf,
+		Hooks: RunnerHooks{
+			NeedsSudo: func([]backend.CommandSpec) bool { return false },
+			RunNonInteractive: func(_ context.Context, specs []backend.CommandSpec, _ *history.Store, _ *history.RunTracker, _ string, _ []string, _ []string, _ string, _ func(runner.ProgressEvent)) runner.TxResult {
+				calledNonInteractive = true
+				capturedSpecs = specs
+				return runner.TxResult{Success: true, ExitCode: 0}
+			},
+		},
+	}
+
+	// 1. Default `rig update` on Omarchy blocks safely, explains hook + `omarchy update`, never runs pacman.
+	oDef, err := ParseArgs([]string{"update"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(ctx, oDef, env); err == nil {
+		t.Fatalf("expected default `rig update` on Omarchy to refuse direct pacman -Syu without --bypass-omarchy-hook")
+	}
+	if calledNonInteractive {
+		t.Fatalf("must not invoke RunNonInteractive when stopped by Omarchy guard")
+	}
+	combined := outBuf.String() + errBuf.String()
+	if !strings.Contains(combined, "omarchy update") || !strings.Contains(combined, "--bypass-omarchy-hook") {
+		t.Fatalf("expected explanation naming `omarchy update` and `--bypass-omarchy-hook`, got:\n%s", combined)
+	}
+
+	// 2. Explicit `--flatpak` update on Omarchy runs cleanly without triggering pacman guard.
+	outBuf.Reset()
+	errBuf.Reset()
+	oFP, _ := ParseArgs([]string{"update", "--flatpak"})
+	if err := Run(ctx, oFP, env); err != nil {
+		t.Fatalf("expected flatpak-only update on Omarchy to succeed, got %v", err)
+	}
+	if !calledNonInteractive || len(capturedSpecs) != 1 || capturedSpecs[0].Name != "flatpak" {
+		t.Fatalf("expected flatpak update executed cleanly, got %+v", capturedSpecs)
+	}
+
+	// 3. Explicit `--bypass-omarchy-hook` enables OMARCHY_ALLOW_DIRECT_PACMAN=1 and runs upgrade.
+	calledNonInteractive = false
+	capturedSpecs = nil
+	outBuf.Reset()
+	errBuf.Reset()
+	oBypass, _ := ParseArgs([]string{"update", "--bypass-omarchy-hook"})
+	if err := Run(ctx, oBypass, env); err != nil {
+		t.Fatalf("expected update --bypass-omarchy-hook to succeed, got %v", err)
+	}
+	if !calledNonInteractive || len(capturedSpecs) == 0 || !capturedSpecs[0].BypassOmarchyGuard {
+		t.Fatalf("expected BypassOmarchyGuard enabled on pacman spec, got %+v", capturedSpecs)
+	}
+
+	// 4. `rig install <upgradable-native-pkg>` emitting `pacman -Syu` also enforces Omarchy guard unless --bypass-omarchy-hook.
+	calledNonInteractive = false
+	capturedSpecs = nil
+	outBuf.Reset()
+	errBuf.Reset()
+	pac.avail = []backend.Package{{
+		Key:              backend.PkgKey{Backend: "pacman", Repo: "core", Scope: "system", Name: "bash"},
+		Version:          "5.2-2",
+		Installed:        true,
+		InstalledVersion: "5.2-1",
+		Upgradable:       true,
+	}}
+	pac.installed = []backend.Package{{
+		Key:              backend.PkgKey{Backend: "pacman", Repo: "core", Scope: "system", Name: "bash"},
+		Version:          "5.2-1",
+		Installed:        true,
+		InstalledVersion: "5.2-1",
+	}}
+	oInstUp, _ := ParseArgs([]string{"install", "bash"})
+	if err := Run(ctx, oInstUp, env); err == nil {
+		t.Fatalf("expected `rig install bash` (when upgradable -> -Syu) to stop on Omarchy guard")
+	}
+	if calledNonInteractive {
+		t.Fatalf("must not execute pacman -Syu on install upgrade without --bypass-omarchy-hook")
+	}
+	oInstBypass, _ := ParseArgs([]string{"install", "--bypass-omarchy-hook", "bash"})
+	if err := Run(ctx, oInstBypass, env); err != nil {
+		t.Fatalf("expected `rig install --bypass-omarchy-hook bash` to succeed, got %v", err)
+	}
+	if !calledNonInteractive || len(capturedSpecs) == 0 || !capturedSpecs[0].BypassOmarchyGuard {
+		t.Fatalf("expected BypassOmarchyGuard set on install upgrade spec, got %+v", capturedSpecs)
 	}
 }

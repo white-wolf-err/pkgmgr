@@ -44,6 +44,7 @@ type SystemCapabilities struct {
 	HasPkexec       bool
 	HasNotifySend   bool
 	DBusAvailable   bool
+	HasOmarchyGuard bool
 }
 
 // IsArchBased reports whether the host OS is Arch Linux or an Arch derivative
@@ -138,7 +139,15 @@ func DetectSystem() SystemCapabilities {
 	caps.HasSudo = hasBin("sudo")
 	caps.HasDoas = hasBin("doas")
 	caps.HasPkexec = hasBin("pkexec")
+	hasOmarchyHook := fileExists("/etc/pacman.d/hooks/00-omarchy-update-guard.hook") ||
+		fileExists("/usr/share/libalpm/hooks/00-omarchy-update-guard.hook")
+	caps.HasOmarchyGuard = caps.HasPacman && hasOmarchyHook && (hasBin("omarchy-update-pacman-guard") || hasBin("omarchy"))
 	caps.HasNotifySend = hasBin("notify-send")
 	caps.DBusAvailable = os.Getenv("DBUS_SESSION_BUS_ADDRESS") != ""
 	return caps
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }

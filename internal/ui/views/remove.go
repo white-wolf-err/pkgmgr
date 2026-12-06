@@ -6,11 +6,11 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/arch"
-	"github.com/white-wolf-err/pkgmgr/internal/search"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/components"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/theme"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend/arch"
+	"github.com/white-wolf-err/rig/internal/search"
+	"github.com/white-wolf-err/rig/internal/ui/components"
+	"github.com/white-wolf-err/rig/internal/ui/theme"
 )
 
 // RemoveFilterKind selects which subset of installed packages is shown.

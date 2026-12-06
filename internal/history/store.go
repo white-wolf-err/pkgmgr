@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/white-wolf-err/pkgmgr/internal/appmeta"
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/appmeta"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 // TxRecord represents one run, lifecycle event, or package transaction log entry.

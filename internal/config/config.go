@@ -9,7 +9,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
-	"github.com/white-wolf-err/pkgmgr/internal/appmeta"
+	"github.com/white-wolf-err/rig/internal/appmeta"
 )
 
 // ExecutionMode controls whether transactions run non-interactively by default.

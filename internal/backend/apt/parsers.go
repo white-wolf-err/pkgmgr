@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 // parseDumpAvail parses `apt-cache dumpavail` RFC-822 stanzas into Package entries.
@@ -67,9 +67,11 @@ func parseDumpAvail(raw string, repoPrio map[string]int) []backend.Package {
 		}
 
 		if idx, dup := seen[name]; dup {
-			// Keep newer/higher entry or different repo; avoid flooding duplicates from same stanza.
+			// Keep newest version for same repo; preserve distinct repos.
 			if pkgs[idx].Key.Repo == repo {
-				pkgs[idx] = pkg
+				if compareDebVersions(pkg.Version, pkgs[idx].Version) > 0 {
+					pkgs[idx] = pkg
+				}
 				continue
 			}
 		}
@@ -77,6 +79,120 @@ func parseDumpAvail(raw string, repoPrio map[string]int) []backend.Package {
 		pkgs = append(pkgs, pkg)
 	}
 	return pkgs
+}
+
+// compareDebVersions compares two Debian package versions (<epoch>:<upstream>-<rev>)
+// using dpkg version ordering rules (~ sorts before everything, numeric runs numerically).
+func compareDebVersions(a, b string) int {
+	if a == b {
+		return 0
+	}
+	ea, ra := splitDebEpoch(a)
+	eb, rb := splitDebEpoch(b)
+	if ea != eb {
+		if ea < eb {
+			return -1
+		}
+		return 1
+	}
+	ua, da := splitDebRevision(ra)
+	ub, db := splitDebRevision(rb)
+	if c := compareDebPart(ua, ub); c != 0 {
+		return c
+	}
+	return compareDebPart(da, db)
+}
+
+func splitDebEpoch(v string) (int, string) {
+	if idx := strings.IndexByte(v, ':'); idx >= 0 {
+		ep, err := strconv.Atoi(v[:idx])
+		if err == nil {
+			return ep, v[idx+1:]
+		}
+	}
+	return 0, v
+}
+
+func splitDebRevision(v string) (string, string) {
+	if idx := strings.LastIndexByte(v, '-'); idx >= 0 {
+		return v[:idx], v[idx+1:]
+	}
+	return v, ""
+}
+
+func debCharOrder(c byte) int {
+	if c == '~' {
+		return -1
+	}
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+		return int(c)
+	}
+	return int(c) + 256
+}
+
+func compareDebPart(a, b string) int {
+	ia, ib := 0, 0
+	for ia < len(a) || ib < len(b) {
+		// Compare non-digit segments.
+		for (ia < len(a) && (a[ia] < '0' || a[ia] > '9')) || (ib < len(b) && (b[ib] < '0' || b[ib] > '9')) {
+			ca := 0
+			if ia < len(a) {
+				if a[ia] >= '0' && a[ia] <= '9' {
+					ca = 0
+				} else {
+					ca = debCharOrder(a[ia])
+				}
+			}
+			cb := 0
+			if ib < len(b) {
+				if b[ib] >= '0' && b[ib] <= '9' {
+					cb = 0
+				} else {
+					cb = debCharOrder(b[ib])
+				}
+			}
+			if ca != cb {
+				if ca < cb {
+					return -1
+				}
+				return 1
+			}
+			if ia < len(a) && (a[ia] < '0' || a[ia] > '9') {
+				ia++
+			}
+			if ib < len(b) && (b[ib] < '0' || b[ib] > '9') {
+				ib++
+			}
+		}
+		// Skip leading zeros and compare digit segments numerically.
+		for ia < len(a) && a[ia] == '0' {
+			ia++
+		}
+		for ib < len(b) && b[ib] == '0' {
+			ib++
+		}
+		startA, startB := ia, ib
+		for ia < len(a) && a[ia] >= '0' && a[ia] <= '9' {
+			ia++
+		}
+		for ib < len(b) && b[ib] >= '0' && b[ib] <= '9' {
+			ib++
+		}
+		lenA, lenB := ia-startA, ib-startB
+		if lenA != lenB {
+			if lenA < lenB {
+				return -1
+			}
+			return 1
+		}
+		if numA, numB := a[startA:ia], b[startB:ib]; numA != numB {
+			if numA < numB {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
 }
 
 func parseDeb822(blk string) map[string]string {
@@ -294,10 +410,28 @@ func parseAptSimulate(raw string) ([]backend.UpdateItem, []backend.DryRunItem) {
 	return updates, items
 }
 
+type aptPolicyEntry struct {
+	Info    backend.RepoInfo
+	PinExpr string
+	suite   string
+	archive string
+	origin  string
+}
+
 // parseAptPolicy parses `apt-cache policy` into configured remote repository sources.
 func parseAptPolicy(raw string) []backend.RepoInfo {
-	var repos []backend.RepoInfo
-	seen := make(map[string]bool)
+	entries := parseAptPolicyEntries(raw)
+	out := make([]backend.RepoInfo, len(entries))
+	for i, e := range entries {
+		out[i] = e.Info
+	}
+	return out
+}
+
+func parseAptPolicyEntries(raw string) []aptPolicyEntry {
+	var rawEntries []aptPolicyEntry
+	suiteArchives := make(map[string]map[string]struct{})
+	seenTuple := make(map[string]bool)
 
 	lines := strings.Split(raw, "\n")
 	for i := 0; i < len(lines); i++ {
@@ -316,6 +450,8 @@ func parseAptPolicy(raw string) []backend.RepoInfo {
 		}
 		suite := ""
 		archive := ""
+		origin := ""
+		label := ""
 		releaseMeta := ""
 		if i+1 < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[i+1]), "release ") {
 			releaseMeta = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[i+1]), "release "))
@@ -329,49 +465,124 @@ func parseAptPolicy(raw string) []backend.RepoInfo {
 					suite = v
 				case "a":
 					archive = v
+				case "o":
+					origin = v
+				case "l":
+					label = v
 				}
 			}
-			if suite == "" {
-				suite = archive
-			}
 		}
-		if suite == "" && len(fields) >= 3 {
-			suite = fields[2]
+		fallback := ""
+		if len(fields) >= 3 {
+			fallback = fields[2]
 		}
-		id := suite
-		if id == "" {
-			id = src
+		tupleKey := strings.Join([]string{origin, label, archive, suite}, "\x00")
+		if origin == "" && archive == "" && suite == "" {
+			tupleKey = src
 		}
-		if seen[id] {
+		if seenTuple[tupleKey] {
 			continue
 		}
-		seen[id] = true
-		repos = append(repos, backend.RepoInfo{
-			ID:       id,
-			Backend:  "apt",
-			Source:   src,
-			Detail:   fmt.Sprintf("Pin-Priority=%d · %s", prio, releaseMeta),
-			Priority: prio,
-			Enabled:  true,
+		seenTuple[tupleKey] = true
+
+		if suite != "" && archive != "" {
+			if suiteArchives[suite] == nil {
+				suiteArchives[suite] = make(map[string]struct{})
+			}
+			suiteArchives[suite][archive] = struct{}{}
+		}
+		rawEntries = append(rawEntries, aptPolicyEntry{
+			Info: backend.RepoInfo{
+				Backend:  "apt",
+				Source:   src,
+				Detail:   fmt.Sprintf("Pin-Priority=%d · %s", prio, releaseMeta),
+				Priority: prio,
+				Enabled:  true,
+			},
+			suite:   suite,
+			archive: archive,
+			origin:  origin,
 		})
+		_ = fallback
 	}
-	sort.SliceStable(repos, func(i, j int) bool {
-		return repos[i].Priority > repos[j].Priority
+
+	// Count base IDs across distinct origins so colliding third-party repos can be disambiguated.
+	baseCounts := make(map[string]int, len(rawEntries))
+	baseIDs := make([]string, len(rawEntries))
+	for i, e := range rawEntries {
+		base := e.suite
+		if len(suiteArchives[e.suite]) > 1 && e.archive != "" {
+			// Ubuntu / multi-archive distros share n=<codename> across noble, noble-updates, noble-security.
+			base = e.archive
+		}
+		if base == "" {
+			base = e.archive
+		}
+		if base == "" {
+			base = e.Info.Source
+		}
+		baseIDs[i] = base
+		baseCounts[base]++
+	}
+
+	entries := make([]aptPolicyEntry, 0, len(rawEntries))
+	seenID := make(map[string]bool, len(rawEntries))
+	for i, e := range rawEntries {
+		id := baseIDs[i]
+		needOrigin := baseCounts[id] > 1 && e.origin != ""
+		if needOrigin {
+			id = id + " (" + e.origin + ")"
+		}
+		if seenID[id] {
+			continue
+		}
+		seenID[id] = true
+
+		var pinParts []string
+		if len(suiteArchives[e.suite]) > 1 && e.archive != "" {
+			pinParts = append(pinParts, "a="+e.archive)
+			if e.suite != "" {
+				pinParts = append(pinParts, "n="+e.suite)
+			}
+		} else if e.suite != "" {
+			pinParts = append(pinParts, "n="+e.suite)
+		} else if e.archive != "" {
+			pinParts = append(pinParts, "a="+e.archive)
+		}
+		if needOrigin || (len(pinParts) == 0 && e.origin != "") {
+			pinParts = append(pinParts, "o="+e.origin)
+		}
+
+		e.Info.ID = id
+		e.PinExpr = strings.Join(pinParts, ",")
+		entries = append(entries, e)
+	}
+
+	sort.SliceStable(entries, func(i, j int) bool {
+		return entries[i].Info.Priority > entries[j].Info.Priority
 	})
-	for i := range repos {
-		repos[i].Priority = i + 1
+	for i := range entries {
+		entries[i].Info.Priority = i + 1
 	}
-	return repos
+	return entries
 }
 
-// buildAptPreferences generates deterministic /etc/apt/preferences.d/99-pkgmgr.pref pins.
+// buildAptPreferences generates deterministic /etc/apt/preferences.d/99-rig.pref pins.
 func buildAptPreferences(orderedIDs []string) string {
+	return buildAptPreferencesWithPins(orderedIDs, nil)
+}
+
+func buildAptPreferencesWithPins(orderedIDs []string, pinByID map[string]string) string {
 	var b strings.Builder
-	b.WriteString("# Managed by pkgmgr — safe APT repository pin priorities\n\n")
+	b.WriteString("# Managed by rig — safe APT repository pin priorities\n\n")
 	for i, id := range orderedIDs {
 		prio := max(100, 990-i*50)
+		pin := strings.TrimSpace(pinByID[id])
+		if pin == "" {
+			pin = "n=" + id
+		}
 		b.WriteString("Package: *\n")
-		b.WriteString("Pin: release n=" + id + "\n")
+		b.WriteString("Pin: release " + pin + "\n")
 		b.WriteString(fmt.Sprintf("Pin-Priority: %d\n\n", prio))
 	}
 	return b.String()

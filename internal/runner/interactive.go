@@ -16,8 +16,8 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/history"
 )
 
 // InteractiveViewport holds a thread-safe snapshot of the embedded terminal screen.
@@ -265,7 +265,7 @@ func (s *InteractiveSession) Close() {
 		s.Cancel()
 		select {
 		case <-s.doneCh:
-		case <-time.After(2 * time.Second):
+		case <-time.After(2600 * time.Millisecond):
 		}
 		s.mu.Lock()
 		s.closed = true
@@ -399,6 +399,18 @@ func (s *InteractiveSession) runSteps(specs []backend.CommandSpec, firstMaster, 
 	seenApplied := make(map[string]struct{})
 	defer close(s.doneCh)
 
+	var bypassDir, bypassWrap string
+	for _, sp := range specs {
+		if sp.BypassOmarchyGuard && sp.NeedsSudoAuth && os.Geteuid() != 0 {
+			if d, wp, err := CreateOmarchyBypassWrapper(); err == nil {
+				bypassDir = d
+				bypassWrap = wp
+				defer os.RemoveAll(bypassDir)
+			}
+			break
+		}
+	}
+
 	for i, spec := range specs {
 		if s.isUserInterrupted() || errors.Is(s.ctx.Err(), context.Canceled) {
 			if i == 0 {
@@ -440,7 +452,7 @@ func (s *InteractiveSession) runSteps(specs []backend.CommandSpec, firstMaster, 
 		}
 
 		stepDone := make(chan struct{})
-		cmd := BuildExecCmd(s.ctx, spec, false)
+		cmd := BuildExecCmdWithWrapper(s.ctx, spec, false, bypassWrap)
 		cmd.Env = replaceOrAppendEnv(cmd.Env, "TERM=xterm-256color", "COLORTERM=truecolor")
 		cmd.Cancel = func() error {
 			sendPTYByte(master, 0x03)

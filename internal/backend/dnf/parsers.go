@@ -5,11 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 // parseRepoquery parses `dnf -q repoquery --available --qf '%{repoid}\t%{name}\t%{evr}\t%{downloadsize}\t%{installsize}\t%{arch}\t%{summary}\n'`.
@@ -157,21 +158,70 @@ func parseCheckUpdate(raw string, curVerByName map[string]string) []backend.Upda
 	return updates
 }
 
-// parseDnfInfo parses `dnf -q info <pkg>` output.
+func dnfHostArch() string {
+	switch runtime.GOARCH {
+	case "amd64":
+		return "x86_64"
+	case "arm64":
+		return "aarch64"
+	case "386":
+		return "i686"
+	default:
+		return runtime.GOARCH
+	}
+}
+
+type dnfInfoStanza struct {
+	installed bool
+	fields    map[string][]string
+}
+
+func (s dnfInfoStanza) first(keys ...string) string {
+	for _, k := range keys {
+		if vals := s.fields[k]; len(vals) > 0 {
+			return strings.TrimSpace(strings.Join(vals, " "))
+		}
+	}
+	return ""
+}
+
+// parseDnfInfo parses `dnf -q info <pkg>` output while keeping Installed vs
+// Available and multi-arch stanzas isolated and preserving SPDX licenses.
 func parseDnfInfo(raw string, base backend.Package) backend.Package {
 	pkg := base
+	var stanzas []dnfInfoStanza
+	var cur *dnfInfoStanza
 	var curKey string
-	fields := make(map[string][]string)
+	sectionInstalled := false
 
-	for _, line := range strings.Split(raw, "\n") {
+	flush := func() {
+		if cur != nil && len(cur.fields) > 0 {
+			stanzas = append(stanzas, *cur)
+		}
+		cur = nil
+		curKey = ""
+	}
+
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || trimmed == "Installed packages" || trimmed == "Available packages" {
+		if trimmed == "" {
+			flush()
+			continue
+		}
+		if strings.EqualFold(trimmed, "Installed packages") {
+			flush()
+			sectionInstalled = true
+			continue
+		}
+		if strings.EqualFold(trimmed, "Available packages") {
+			flush()
+			sectionInstalled = false
 			continue
 		}
 		if strings.HasPrefix(line, " ") && strings.Contains(line, ":") {
 			// Continuation lines like "                : text"
-			if _, val, ok := strings.Cut(line, ":"); ok && curKey != "" {
-				fields[curKey] = append(fields[curKey], strings.TrimSpace(val))
+			if _, val, ok := strings.Cut(line, ":"); ok && cur != nil && curKey != "" {
+				cur.fields[curKey] = append(cur.fields[curKey], strings.TrimSpace(val))
 				continue
 			}
 		}
@@ -179,22 +229,58 @@ func parseDnfInfo(raw string, base backend.Package) backend.Package {
 		if !ok {
 			continue
 		}
-		curKey = strings.ToLower(strings.TrimSpace(k))
-		fields[curKey] = []string{strings.TrimSpace(v)}
-	}
-	first := func(keys ...string) string {
-		for _, k := range keys {
-			if vals := fields[k]; len(vals) > 0 {
-				return strings.TrimSpace(strings.Join(vals, " "))
+		key := strings.ToLower(strings.TrimSpace(k))
+		if key == "name" && cur != nil && len(cur.fields["name"]) > 0 {
+			flush()
+		}
+		if cur == nil {
+			cur = &dnfInfoStanza{
+				installed: sectionInstalled,
+				fields:    make(map[string][]string),
 			}
 		}
-		return ""
+		curKey = key
+		cur.fields[curKey] = []string{strings.TrimSpace(v)}
 	}
-	if n := first("name"); n != "" {
+	flush()
+
+	if len(stanzas) == 0 {
+		return pkg
+	}
+
+	hostArch := dnfHostArch()
+	score := func(st dnfInfoStanza) int {
+		s := 0
+		if !st.installed {
+			s += 4
+		}
+		arch := st.first("architecture")
+		if arch == hostArch {
+			s += 2
+		} else if arch == "noarch" {
+			s += 1
+		}
+		return s
+	}
+
+	best := stanzas[0]
+	bestScore := score(best)
+	var instStanza *dnfInfoStanza
+	for i := range stanzas {
+		if stanzas[i].installed && instStanza == nil {
+			instStanza = &stanzas[i]
+		}
+		if sc := score(stanzas[i]); sc > bestScore {
+			best = stanzas[i]
+			bestScore = sc
+		}
+	}
+
+	if n := best.first("name"); n != "" {
 		pkg.Key.Name = n
 	}
-	ev := first("version")
-	rel := first("release")
+	ev := best.first("version")
+	rel := best.first("release")
 	if ev != "" {
 		if rel != "" {
 			pkg.Version = ev + "-" + rel
@@ -202,26 +288,43 @@ func parseDnfInfo(raw string, base backend.Package) backend.Package {
 			pkg.Version = ev
 		}
 	}
-	if r := first("repository", "from repository"); r != "" && !strings.HasPrefix(r, "1") && pkg.Key.Repo == "" {
+	if r := best.first("repository", "from repository"); r != "" && !strings.HasPrefix(r, "1") && pkg.Key.Repo == "" {
 		pkg.Key.Repo = r
 	}
-	if a := first("architecture"); a != "" {
+	if a := best.first("architecture"); a != "" {
 		pkg.Architecture = a
 	}
-	if u := first("url"); u != "" {
+	if u := best.first("url"); u != "" {
 		pkg.URL = u
 	}
-	if l := first("license"); l != "" {
-		pkg.Licenses = strings.Fields(l)
+	if l := best.first("license"); l != "" {
+		pkg.Licenses = []string{l}
 	}
-	if s := first("summary", "description"); s != "" {
+	if s := best.first("summary", "description"); s != "" {
 		pkg.Description = s
 	}
-	if is := first("installed size"); is != "" {
+	if is := best.first("installed size"); is != "" {
 		pkg.InstalledSize = backend.ParseHumanBytes(is)
 	}
-	if ds := first("download size"); ds != "" {
+	if ds := best.first("download size"); ds != "" {
 		pkg.DownloadSize = backend.ParseHumanBytes(ds)
+	}
+	if instStanza != nil {
+		pkg.Installed = true
+		iev := instStanza.first("version")
+		irel := instStanza.first("release")
+		if iev != "" {
+			if irel != "" {
+				pkg.InstalledVersion = iev + "-" + irel
+			} else {
+				pkg.InstalledVersion = iev
+			}
+		}
+		if pkg.InstalledSize == 0 {
+			if is := instStanza.first("installed size"); is != "" {
+				pkg.InstalledSize = backend.ParseHumanBytes(is)
+			}
+		}
 	}
 	if pkg.Key.Name != "" {
 		pkg.DetailLoaded = true

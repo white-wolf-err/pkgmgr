@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 // splitNameVersion splits an Alpine "<pkg>-<pkgver>-r<pkgrel>" token.
@@ -27,7 +27,8 @@ func splitNameVersion(nv string) (name, ver string) {
 func parseApkList(raw string) []backend.Package {
 	var pkgs []backend.Package
 	for _, line := range strings.Split(raw, "\n") {
-		fields := strings.Fields(line)
+		trimmed := strings.TrimSpace(line)
+		fields := strings.Fields(trimmed)
 		if len(fields) < 2 {
 			continue
 		}
@@ -38,14 +39,24 @@ func parseApkList(raw string) []backend.Package {
 		arch := fields[1]
 		var origin, license string
 		installed := false
-		for _, f := range fields[2:] {
-			switch {
-			case strings.HasPrefix(f, "{") && strings.HasSuffix(f, "}"):
-				origin = strings.TrimSuffix(strings.TrimPrefix(f, "{"), "}")
-			case strings.HasPrefix(f, "(") && strings.HasSuffix(f, ")"):
-				license = strings.TrimSuffix(strings.TrimPrefix(f, "("), ")")
-			case f == "[installed]":
-				installed = true
+		if fields[len(fields)-1] == "[installed]" {
+			installed = true
+			trimmed = strings.TrimSpace(strings.TrimSuffix(trimmed, "[installed]"))
+		}
+		// Extract {...} origin and (...) license preserving multi-word SPDX expressions like (MPL-2.0 AND MIT).
+		rest := trimmed
+		if idx := strings.Index(rest, fields[1]); idx >= 0 {
+			rest = strings.TrimSpace(rest[idx+len(fields[1]):])
+		}
+		if oStart := strings.IndexByte(rest, '{'); oStart >= 0 {
+			if oEnd := strings.IndexByte(rest[oStart:], '}'); oEnd > 0 {
+				origin = strings.TrimSpace(rest[oStart+1 : oStart+oEnd])
+				rest = strings.TrimSpace(rest[:oStart] + " " + rest[oStart+oEnd+1:])
+			}
+		}
+		if lStart := strings.IndexByte(rest, '('); lStart >= 0 {
+			if lEnd := strings.LastIndexByte(rest, ')'); lEnd > lStart {
+				license = strings.TrimSpace(rest[lStart+1 : lEnd])
 			}
 		}
 		var licenses []string
@@ -116,8 +127,16 @@ func parseApkInfo(raw string, base backend.Package) backend.Package {
 		}
 		if strings.HasSuffix(trimmed, ":") && strings.Contains(trimmed, " ") {
 			// Header lines look like "<pkg>-<ver> description:" or "<pkg>-<ver> installed size:"
-			_, rest, ok := strings.Cut(trimmed, " ")
+			prefix, rest, ok := strings.Cut(trimmed, " ")
 			if ok {
+				if name, ver := splitNameVersion(prefix); name != "" && ver != "" {
+					if pkg.Key.Name == "" {
+						pkg.Key.Name = name
+					}
+					if pkg.Version == "" {
+						pkg.Version = ver
+					}
+				}
 				section = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rest), ":"))
 				continue
 			}
@@ -132,6 +151,9 @@ func parseApkInfo(raw string, base backend.Package) backend.Package {
 	}
 	if w := sections["webpage"]; len(w) > 0 {
 		pkg.URL = w[0]
+	}
+	if l := sections["license"]; len(l) > 0 && len(pkg.Licenses) == 0 {
+		pkg.Licenses = []string{strings.Join(l, " ")}
 	}
 	if sz := sections["installed size"]; len(sz) > 0 {
 		pkg.InstalledSize = backend.ParseHumanBytes(sz[0])

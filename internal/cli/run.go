@@ -10,16 +10,16 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/white-wolf-err/pkgmgr/internal/appmeta"
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/arch"
-	"github.com/white-wolf-err/pkgmgr/internal/cache"
-	"github.com/white-wolf-err/pkgmgr/internal/config"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
-	"github.com/white-wolf-err/pkgmgr/internal/search"
+	"github.com/white-wolf-err/rig/internal/appmeta"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend/arch"
+	"github.com/white-wolf-err/rig/internal/cache"
+	"github.com/white-wolf-err/rig/internal/config"
+	"github.com/white-wolf-err/rig/internal/history"
+	"github.com/white-wolf-err/rig/internal/search"
 )
 
-// Env provides runtime dependencies injected by cmd/pkgmgr or unit tests.
+// Env provides runtime dependencies injected by cmd/rig or unit tests.
 type Env struct {
 	Provider    backend.PackageProvider
 	RepoManager backend.RepoManager
@@ -239,9 +239,9 @@ func Run(ctx context.Context, opts Options, env Env) error {
 	case CmdList:
 		return runList(ctx, opts, env, sourceFilter, st)
 	case CmdOrphans:
-		return runOrphans(ctx, opts, env, st)
+		return runOrphans(ctx, opts, env, sourceFilter, st)
 	case CmdCleanCache:
-		return runCleanCache(ctx, opts, env, st)
+		return runCleanCache(ctx, opts, env, sourceFilter, st)
 	case CmdReinstall:
 		return runReinstall(ctx, opts, env, repos, st)
 	case CmdReinstallAll:
@@ -297,14 +297,27 @@ func loadCatalog(
 			if err != nil {
 				return nil, nil, loadedRepos, false, err
 			}
-			reconcileInstalledState(avail, inst)
+			if _, okFast := p.(backend.CatalogFastProvider); okFast && !forceSync {
+				reconcileInstalledState(avail, inst)
+				if !strings.EqualFold(sourceFilter, "aur") {
+					if ups, uErr := p.ListUpdates(ctx); uErr == nil {
+						reconcileUpdateState(avail, ups)
+					}
+				}
+			} else {
+				reconcileInstalledStatus(avail, inst, true)
+			}
 		}
 		avail = applyPreferredPriority(avail, loadedRepos, env.Config.Priorities.PreferredRepo)
 		return avail, inst, loadedRepos, false, nil
 	}
 
 	if env.CacheStore != nil && !forceSync {
-		if snap, ok, _ := env.CacheStore.Load(); ok && len(snap.Available) > 0 && snap.IsFresh(6*time.Hour, time.Now()) {
+		ttl := time.Duration(env.Config.General.CacheTTLSeconds) * time.Second
+		if ttl <= 0 {
+			ttl = 6 * time.Hour
+		}
+		if snap, ok, _ := env.CacheStore.Load(); ok && len(snap.Available) > 0 && snap.IsFresh(ttl, time.Now()) {
 			avail = snap.Available
 			if len(loadedRepos) == 0 && len(snap.Repos) > 0 {
 				loadedRepos = snap.Repos
@@ -316,6 +329,7 @@ func loadCatalog(
 					inst = liveInst
 				}
 				reconcileInstalledState(avail, inst)
+				reconcileUpdateState(avail, snap.Updates)
 			}
 			avail = applyPreferredPriority(avail, loadedRepos, env.Config.Priorities.PreferredRepo)
 			return avail, inst, loadedRepos, true, nil
@@ -330,6 +344,7 @@ func loadCatalog(
 		avail = a
 		inst = i
 		reconcileInstalledState(avail, inst)
+		reconcileUpdateState(avail, u)
 		if len(r) > 0 {
 			loadedRepos = r
 		}
@@ -352,6 +367,7 @@ func loadCatalog(
 		return avail, inst, loadedRepos, false, nil
 	}
 
+	_, isFastProv := env.Provider.(backend.CatalogFastProvider)
 	if fast, ok := env.Provider.(backend.CatalogFastProvider); ok && !forceSync {
 		avail, err = fast.ListAvailableFast(ctx)
 	} else {
@@ -365,7 +381,14 @@ func loadCatalog(
 		if err != nil {
 			return nil, nil, loadedRepos, false, err
 		}
-		reconcileInstalledState(avail, inst)
+		if isFastProv && !forceSync {
+			reconcileInstalledState(avail, inst)
+			if ups, uErr := env.Provider.ListUpdates(ctx); uErr == nil {
+				reconcileUpdateState(avail, ups)
+			}
+		} else {
+			reconcileInstalledStatus(avail, inst, true)
+		}
 	}
 	_ = primaryID
 	avail = applyPreferredPriority(avail, loadedRepos, env.Config.Priorities.PreferredRepo)
@@ -373,6 +396,10 @@ func loadCatalog(
 }
 
 func reconcileInstalledState(avail []backend.Package, inst []backend.Package) {
+	reconcileInstalledStatus(avail, inst, false)
+}
+
+func reconcileInstalledStatus(avail []backend.Package, inst []backend.Package, preserveUpgradable bool) {
 	byKey := make(map[string]backend.Package, len(inst))
 	byBackendName := make(map[string]backend.Package, len(inst))
 	foreignByName := make(map[string]backend.Package)
@@ -393,8 +420,12 @@ func reconcileInstalledState(avail []backend.Package, inst []backend.Package) {
 		if ip.Reason != backend.ReasonUnknown {
 			dst.Reason = ip.Reason
 		}
-		dst.Protected = dst.Protected || ip.Protected
-		dst.Orphan = dst.Orphan || ip.Orphan
+		dst.Protected = ip.Protected
+		dst.ProtectReason = ip.ProtectReason
+		dst.Orphan = ip.Orphan
+		if preserveUpgradable && dst.Upgradable && dst.Version != "" && dst.InstalledVersion != "" && dst.Version == dst.InstalledVersion {
+			dst.Upgradable = false
+		}
 		if dst.InstalledSize <= 0 && ip.InstalledSize > 0 {
 			dst.InstalledSize = ip.InstalledSize
 		}
@@ -403,6 +434,16 @@ func reconcileInstalledState(avail []backend.Package, inst []backend.Package) {
 		}
 	}
 	for i := range avail {
+		avail[i].Installed = false
+		avail[i].InstalledVersion = ""
+		if !preserveUpgradable {
+			avail[i].Upgradable = false
+		}
+		avail[i].Orphan = false
+		avail[i].Protected = false
+		avail[i].ProtectReason = ""
+		avail[i].Reason = backend.ReasonUnknown
+
 		if ip, ok := byKey[avail[i].Key.String()]; ok {
 			apply(&avail[i], ip)
 			continue
@@ -416,8 +457,47 @@ func reconcileInstalledState(avail []backend.Package, inst []backend.Package) {
 		if avail[i].Key.Backend == "aur" {
 			if ip, ok := foreignByName[avail[i].Key.Name]; ok {
 				apply(&avail[i], ip)
+				continue
 			}
 		}
+		avail[i].Upgradable = false
+	}
+}
+
+func reconcileUpdateState(avail []backend.Package, updates []backend.UpdateItem) {
+	if len(updates) == 0 {
+		return
+	}
+	byKey := make(map[string]backend.UpdateItem, len(updates))
+	byBackendName := make(map[string]backend.UpdateItem, len(updates))
+	for _, u := range updates {
+		byKey[u.Key.String()] = u
+		if u.Key.Backend != "" && u.Key.Name != "" {
+			byBackendName[u.Key.Backend+"|"+u.Key.Name] = u
+		}
+	}
+	for i := range avail {
+		if !avail[i].Installed {
+			continue
+		}
+		u, ok := byKey[avail[i].Key.String()]
+		if !ok {
+			cand, candOK := byBackendName[avail[i].Key.Backend+"|"+avail[i].Key.Name]
+			if candOK && (avail[i].Key.Repo == "" || cand.Key.Repo == "" || avail[i].Key.Repo == cand.Key.Repo) {
+				u, ok = cand, true
+			}
+		}
+		if !ok {
+			continue
+		}
+		if avail[i].InstalledVersion != "" && u.NewVersion != "" && avail[i].InstalledVersion == u.NewVersion {
+			continue
+		}
+		if avail[i].Key.Backend == "pacman" && avail[i].Version != "" && avail[i].InstalledVersion != "" &&
+			avail[i].Version == avail[i].InstalledVersion && u.NewVersion != avail[i].Version {
+			continue
+		}
+		avail[i].Upgradable = true
 	}
 }
 
@@ -564,6 +644,14 @@ func runInstall(ctx context.Context, opts Options, env Env, sourceFilter string,
 	specs, err := env.Provider.BuildTx(actions, opts.Interactive, explicitPrefix)
 	if err != nil {
 		return err
+	}
+	var stopped bool
+	specs, stopped, err = applyOmarchyUpdateGuard(opts, env, specs, st)
+	if err != nil {
+		return err
+	}
+	if stopped {
+		return nil
 	}
 	plan := txPlanInfo{
 		OpName:    "install",
@@ -726,6 +814,14 @@ func runUpdate(ctx context.Context, opts Options, env Env, sourceFilter string, 
 	if err != nil {
 		return err
 	}
+	var stopped bool
+	specs, stopped, err = applyOmarchyUpdateGuard(opts, env, specs, st)
+	if err != nil {
+		return err
+	}
+	if stopped {
+		return nil
+	}
 	plan := txPlanInfo{
 		OpName:             "system-upgrade",
 		Targets:            []string{"system-upgrade"},
@@ -741,6 +837,56 @@ func runUpdate(ctx context.Context, opts Options, env Env, sourceFilter string, 
 		_ = env.CacheStore.Invalidate()
 	}
 	return nil
+}
+
+func applyOmarchyUpdateGuard(opts Options, env Env, specs []backend.CommandSpec, st styler) ([]backend.CommandSpec, bool, error) {
+	if !env.Caps.HasOmarchyGuard || !specsTriggerOmarchyGuard(specs) {
+		return specs, false, nil
+	}
+	if !opts.BypassOmarchyHook {
+		w := env.Err
+		if opts.DryRun || w == nil {
+			w = env.Out
+		}
+		fmt.Fprintln(w, st.render(st.warn, "Omarchy Update Guard Active (00-omarchy-update-guard.hook)"))
+		fmt.Fprintln(w, "  Direct pacman/yay -Syu upgrades abort during pre-transaction hooks on Omarchy.")
+		fmt.Fprintln(w, "  Use `omarchy update` so snapshots, keyrings, migrations, plugins, and mise run together.")
+		fmt.Fprintf(w, "  To bypass the hook intentionally: rig update --bypass-omarchy-hook\n")
+		if opts.DryRun {
+			return specs, true, nil
+		}
+		return specs, true, &ExitError{Code: 1, Err: fmt.Errorf("system update stopped by Omarchy update hook (run 'omarchy update' or pass --bypass-omarchy-hook)")}
+	}
+	return backend.WithOmarchyBypass(specs), false, nil
+}
+
+func specsTriggerOmarchyGuard(specs []backend.CommandSpec) bool {
+	for _, s := range specs {
+		if s.Name != "pacman" && s.Name != "yay" && s.Name != "paru" {
+			continue
+		}
+		hasSync := false
+		hasSysupgrade := false
+		for _, a := range s.Args {
+			switch {
+			case a == "--sync":
+				hasSync = true
+			case a == "--sysupgrade":
+				hasSysupgrade = true
+			case strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--"):
+				if strings.ContainsRune(a, 'S') {
+					hasSync = true
+				}
+				if strings.ContainsRune(a, 'u') {
+					hasSysupgrade = true
+				}
+			}
+		}
+		if hasSync && hasSysupgrade {
+			return true
+		}
+	}
+	return false
 }
 
 func runSearch(ctx context.Context, opts Options, env Env, sourceFilter string, repos []backend.RepoInfo, st styler) error {
@@ -915,8 +1061,10 @@ func runList(ctx context.Context, opts Options, env Env, sourceFilter string, st
 		tw := tabwriter.NewWriter(env.Out, 0, 2, 2, ' ', 0)
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", "PACKAGE", "REPO", "BACKEND", "CURRENT", "NEW")
 		count := 0
+		srcLower := strings.ToLower(strings.TrimSpace(sourceFilter))
 		for _, u := range ups {
-			if sourceFilter != "" && !strings.EqualFold(u.Key.Backend, sourceFilter) && !strings.EqualFold(stripRepoScope(u.Key.Repo), sourceFilter) {
+			if srcLower != "" && srcLower != "all" && srcLower != "updates" && srcLower != "installed" &&
+				!strings.EqualFold(u.Key.Backend, srcLower) && !strings.EqualFold(stripRepoScope(u.Key.Repo), srcLower) {
 				continue
 			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", u.Key.Name, u.Key.Repo, u.Key.Backend, u.CurrentVersion, st.render(st.ok, u.NewVersion))
@@ -979,7 +1127,20 @@ func runList(ctx context.Context, opts Options, env Env, sourceFilter string, st
 	return nil
 }
 
-func runOrphans(ctx context.Context, opts Options, env Env, st styler) error {
+func isBenignNoCleanupError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no unused") ||
+		strings.Contains(msg, "no unneeded") ||
+		strings.Contains(msg, "no orphan") ||
+		strings.Contains(msg, "no installed flatpak") ||
+		strings.Contains(msg, "no disabled snap") ||
+		strings.Contains(msg, "alpine apk removes unused")
+}
+
+func runOrphans(ctx context.Context, opts Options, env Env, sourceFilter string, st styler) error {
 	inst, err := env.Provider.ListInstalled(ctx)
 	if err != nil {
 		return err
@@ -987,13 +1148,11 @@ func runOrphans(ctx context.Context, opts Options, env Env, st styler) error {
 	var orphans []string
 	for _, p := range inst {
 		if p.Orphan && !p.Protected {
+			if sourceFilter != "" && !matchesSourceFilter(p, sourceFilter) {
+				continue
+			}
 			orphans = append(orphans, p.Key.Name)
 		}
-	}
-	primaryID := primaryBackendID(env.Provider)
-	if len(orphans) == 0 && (primaryID == "pacman" || primaryID == "") {
-		fmt.Fprintln(env.Out, st.render(st.muted, "No unused orphan packages found."))
-		return nil
 	}
 	if len(orphans) > 0 {
 		fmt.Fprintf(env.Out, "%s (%d): %s\n", st.render(st.sec, "Orphan Packages"), len(orphans), strings.Join(orphans, ", "))
@@ -1001,26 +1160,82 @@ func runOrphans(ctx context.Context, opts Options, env Env, st styler) error {
 			return fmt.Errorf("cancelled")
 		}
 	}
-	specs, err := env.Provider.BuildCleanupOrphans(orphans, opts.Interactive)
+
+	cleanupSource := sourceFilter
+	if cleanupSource != "" && !strings.EqualFold(cleanupSource, "all") && !isBackendID(cleanupSource) {
+		cleanupSource = primaryBackendID(env.Provider)
+	}
+	if strings.EqualFold(cleanupSource, "snap") {
+		return fmt.Errorf("snap handles dependencies internally via base snaps (use '%s clean-cache --snap' to remove disabled revisions)", appmeta.Name)
+	}
+
+	var specs []backend.CommandSpec
+	if mp, ok := env.Provider.(*backend.MultiProvider); ok {
+		specs, err = mp.BuildCleanupOrphansForSource(ctx, cleanupSource, orphans, opts.Interactive)
+	} else {
+		specs, err = env.Provider.BuildCleanupOrphans(orphans, opts.Interactive)
+	}
 	if err != nil {
+		if len(orphans) == 0 && isBenignNoCleanupError(err) {
+			fmt.Fprintln(env.Out, st.render(st.muted, "No unused orphan packages or runtimes found."))
+			return nil
+		}
 		return err
 	}
-	return executeSpecs(ctx, specs, txPlanInfo{
+	targets := orphans
+	if len(targets) == 0 {
+		targets = []string{"clean-orphans"}
+	}
+	if err := executeSpecs(ctx, specs, txPlanInfo{
 		OpName:  "cleanup-orphans",
-		Targets: orphans,
+		Targets: targets,
 		Planned: orphans,
-	}, opts, env, st)
+	}, opts, env, st); err != nil {
+		return err
+	}
+	if !opts.DryRun && env.CacheStore != nil {
+		_ = env.CacheStore.Invalidate()
+	}
+	return nil
 }
 
-func runCleanCache(ctx context.Context, opts Options, env Env, st styler) error {
-	specs, err := env.Provider.BuildCleanupCache(opts.Interactive)
+func runCleanCache(ctx context.Context, opts Options, env Env, sourceFilter string, st styler) error {
+	cleanupSource := sourceFilter
+	if cleanupSource != "" && !strings.EqualFold(cleanupSource, "all") && !isBackendID(cleanupSource) {
+		cleanupSource = primaryBackendID(env.Provider)
+	}
+	mode := backend.CacheCleanSmart
+	if opts.FullClean {
+		mode = backend.CacheCleanFull
+	}
+	var (
+		specs []backend.CommandSpec
+		err   error
+	)
+	if mp, ok := env.Provider.(*backend.MultiProvider); ok {
+		specs, err = mp.BuildCleanupCacheForSource(ctx, cleanupSource, mode, opts.Interactive)
+	} else if dc, ok := env.Provider.(backend.DeepCacheCleaner); ok {
+		specs, err = dc.BuildCleanupCacheMode(mode, opts.Interactive)
+	} else {
+		specs, err = env.Provider.BuildCleanupCache(opts.Interactive)
+	}
 	if err != nil {
+		if isBenignNoCleanupError(err) {
+			fmt.Fprintln(env.Out, st.render(st.muted, err.Error()+"."))
+			return nil
+		}
 		return err
 	}
-	return executeSpecs(ctx, specs, txPlanInfo{
+	if err := executeSpecs(ctx, specs, txPlanInfo{
 		OpName:  "cleanup-cache",
 		Targets: []string{"clean-cache"},
-	}, opts, env, st)
+	}, opts, env, st); err != nil {
+		return err
+	}
+	if mode == backend.CacheCleanFull && !opts.DryRun && env.CacheStore != nil {
+		_ = env.CacheStore.Invalidate()
+	}
+	return nil
 }
 
 func runReinstall(ctx context.Context, opts Options, env Env, repos []backend.RepoInfo, st styler) error {
@@ -1033,13 +1248,13 @@ func runReinstall(ctx context.Context, opts Options, env Env, repos []backend.Re
 		return err
 	}
 	primaryID := primaryBackendID(env.Provider)
-	if len(opts.Args) == 0 || opts.Fzf {
-		var nativePool []backend.Package
-		for _, p := range inst {
-			if !p.Foreign && (primaryID == "" || p.Key.Backend == primaryID) {
-				nativePool = append(nativePool, p)
-			}
+	var nativePool []backend.Package
+	for _, p := range inst {
+		if !p.Foreign && (primaryID == "" || p.Key.Backend == primaryID) {
+			nativePool = append(nativePool, p)
 		}
+	}
+	if len(opts.Args) == 0 || opts.Fzf {
 		chosenTargets, pErr := pickPackagesInteractive(
 			ctx,
 			"Select native package(s) to reinstall",
@@ -1057,8 +1272,17 @@ func runReinstall(ctx context.Context, opts Options, env Env, repos []backend.Re
 		}
 		opts.Args = chosenTargets
 	}
-	chosen, err := resolveInstalledTargets(opts.Args, inst, "", primaryID, repos, env.Config, opts.Interactive, env.In, env.Out, st)
+	chosen, err := resolveInstalledTargets(opts.Args, nativePool, "", primaryID, repos, env.Config, opts.Interactive, env.In, env.Out, st)
 	if err != nil {
+		// Provide an actionable source message if target exists in a non-native backend/AUR.
+		if nonNative, nErr := resolveInstalledTargets(opts.Args, inst, "", primaryID, repos, env.Config, false, env.In, env.Out, st); nErr == nil {
+			for _, p := range nonNative {
+				if p.Foreign || (primaryID != "" && p.Key.Backend != primaryID) {
+					return fmt.Errorf("package %q belongs to %s (%s); reinstall only applies to native OS packages",
+						p.Key.Name, p.Key.Backend, p.Key.Repo)
+				}
+			}
+		}
 		return err
 	}
 	names := make([]string, 0, len(chosen))
@@ -1188,8 +1412,26 @@ func runRepos(ctx context.Context, opts Options, env Env, repos []backend.RepoIn
 			fmt.Fprintf(env.Out, "%s Restore repository backup %q\n", st.render(st.warn, "[DRY-RUN]"), id)
 			return nil
 		}
-		if err := env.RepoManager.RollbackBackup(ctx, id); err != nil {
-			if os.IsPermission(err) {
+		rbCtx := ctx
+		err := env.RepoManager.RollbackBackup(rbCtx, id)
+		if err != nil && os.Geteuid() != 0 && isElevationAuthErr(err) {
+			hooks := resolveRunnerHooks(env.Hooks)
+			if pw, pErr := promptSudoPasswordIfNeeded(ctx, hooks, []backend.CommandSpec{{NeedsRoot: true}}, env.Err, st); pErr == nil && pw != "" {
+				rbCtx = backend.WithSudoPassword(ctx, pw)
+				err = env.RepoManager.RollbackBackup(rbCtx, id)
+			}
+		}
+		if env.Tracker != nil {
+			status := "success"
+			errMsg := ""
+			if err != nil {
+				status = "failed"
+				errMsg = err.Error()
+			}
+			env.Tracker.RecordInstant("repo_rollback", "repo_rollback", "cli", status, appmeta.Name+" repos rollback "+id, []string{id}, nil, err == nil, errMsg)
+		}
+		if err != nil {
+			if os.IsPermission(err) || isElevationAuthErr(err) {
 				return fmt.Errorf("permission denied restoring %s (run with sudo %s --allow-root repos rollback %s or use the TUI): %w", id, appmeta.Name, id, err)
 			}
 			return err
@@ -1204,10 +1446,23 @@ func runRepos(ctx context.Context, opts Options, env Env, repos []backend.RepoIn
 	}
 }
 
+func isElevationAuthErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lo := strings.ToLower(err.Error())
+	return os.IsPermission(err) ||
+		strings.Contains(lo, "permission denied") ||
+		strings.Contains(lo, "a password is required") ||
+		strings.Contains(lo, "elevated install") ||
+		strings.Contains(lo, "authentication failure")
+}
+
 func searchFilterFromCLI(opts Options, sourceFilter, preferredRepo string) search.FilterOptions {
 	var fo search.FilterOptions
 	fo.OnlyInstalled = opts.OnlyInstalled
 	fo.OnlyUpgradable = opts.OnlyUpdates
+	fo.OnlyOrphan = opts.OnlyOrphans
 	fo.OnlyExplicit = opts.OnlyExplicit
 	fo.OnlyForeign = opts.OnlyForeign
 	pref := strings.TrimSpace(preferredRepo)

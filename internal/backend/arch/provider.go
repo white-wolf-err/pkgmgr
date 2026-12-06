@@ -11,8 +11,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/history"
 )
 
 // Options configures the Arch/Pacman backend paths and optional tools.
@@ -176,12 +176,22 @@ func (p *Provider) listAvailableCore(ctx context.Context, withUpdates bool) ([]b
 	depOut, _, _, _ := p.runCmd(ctx, nil, "pacman", p.confArgs("-Qdq")...)
 	depSet := parseNameSet(depOut)
 
-	var updateSet map[string]bool
+	var updates []backend.UpdateItem
 	if withUpdates {
-		updates, _ := p.ListUpdates(ctx)
-		updateSet = make(map[string]bool, len(updates))
-		for _, u := range updates {
-			updateSet[u.Key.Name] = true
+		updates, _ = p.ListUpdates(ctx)
+	}
+	reconcileCatalogStatus(pkgs, installed, explicitSet, depSet, updates)
+	return pkgs, nil
+}
+
+func reconcileCatalogStatus(pkgs []backend.Package, installed map[string]string, explicitSet, depSet map[string]struct{}, updates []backend.UpdateItem) {
+	updateByKey := make(map[string]backend.UpdateItem, len(updates))
+	updateByName := make(map[string]backend.UpdateItem)
+	for _, u := range updates {
+		if u.Key.Repo != "" {
+			updateByKey[u.Key.String()] = u
+		} else {
+			updateByName[u.Key.Name] = u
 		}
 	}
 
@@ -196,12 +206,16 @@ func (p *Provider) listAvailableCore(ctx context.Context, withUpdates bool) ([]b
 				pkgs[i].Reason = backend.ReasonDependency
 			}
 		}
-		if len(updateSet) > 0 && updateSet[name] && pkgs[i].Installed && pkgs[i].Version != pkgs[i].InstalledVersion {
-			pkgs[i].Upgradable = true
+		if pkgs[i].Installed && (len(updateByKey) > 0 || len(updateByName) > 0) {
+			u, ok := updateByKey[pkgs[i].Key.String()]
+			if !ok {
+				u, ok = updateByName[name]
+			}
+			if ok && pkgs[i].Version != pkgs[i].InstalledVersion && (u.NewVersion == "" || pkgs[i].Version == u.NewVersion) {
+				pkgs[i].Upgradable = true
+			}
 		}
 	}
-
-	return pkgs, nil
 }
 
 // ListInstalled returns all installed packages enriched with reason, foreign/orphan flags,
@@ -286,6 +300,9 @@ func (p *Provider) ListInstalled(ctx context.Context) ([]backend.Package, error)
 			RepoPriority:     prio,
 		})
 	}
+	sort.Slice(pkgs, func(i, j int) bool {
+		return pkgs[i].Key.Name < pkgs[j].Key.Name
+	})
 	return pkgs, nil
 }
 
@@ -584,26 +601,152 @@ func (p *Provider) BuildCleanupOrphans(pkgs []string, interactive bool) ([]backe
 
 // BuildCleanupCache builds a paccache trim command (keeping 2 versions) when available.
 func (p *Provider) BuildCleanupCache(interactive bool) ([]backend.CommandSpec, error) {
+	return p.BuildCleanupCacheMode(backend.CacheCleanSmart, interactive)
+}
+
+func parsePacmanCacheDirs(raw string) []string {
+	var dirs []string
+	for _, line := range strings.Split(raw, "\n") {
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(k), "CacheDir") {
+			continue
+		}
+		for _, f := range strings.Fields(v) {
+			if c := filepath.Clean(f); c != "" && c != "." {
+				dirs = append(dirs, c)
+			}
+		}
+	}
+	return dirs
+}
+
+func (p *Provider) cacheDirs() []string {
+	var dirs []string
+	if p.opts.Caps.HasPacmanConf {
+		out, _, code, _ := p.runCmd(context.Background(), nil, "pacman-conf", p.confArgs("CacheDir")...)
+		if code == 0 {
+			for _, line := range strings.Split(out, "\n") {
+				if d := filepath.Clean(strings.TrimSpace(line)); d != "" && d != "." {
+					dirs = append(dirs, d)
+				}
+			}
+		}
+	}
+	if len(dirs) == 0 && p.opts.ConfPath != "" {
+		if raw, err := os.ReadFile(p.opts.ConfPath); err == nil {
+			dirs = append(dirs, parsePacmanCacheDirs(string(raw))...)
+		}
+	}
+	if len(dirs) == 0 && (p.opts.ConfPath == "" || p.opts.ConfPath == "/etc/pacman.conf") {
+		dirs = append(dirs, "/var/cache/pacman/pkg")
+	}
+	return dirs
+}
+
+func (p *Provider) staleDownloadCacheDirs() []string {
+	var dirty []string
+	seen := make(map[string]struct{})
+	for _, dir := range p.cacheDirs() {
+		if _, dup := seen[dir]; dup {
+			continue
+		}
+		seen[dir] = struct{}{}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if ent.IsDir() && strings.HasPrefix(ent.Name(), "download-") {
+				dirty = append(dirty, dir)
+				break
+			}
+		}
+	}
+	return dirty
+}
+
+func (p *Provider) staleDownloadCleanupSpec() (backend.CommandSpec, bool) {
+	dirtyDirs := p.staleDownloadCacheDirs()
+	if len(dirtyDirs) == 0 {
+		return backend.CommandSpec{}, false
+	}
+	args := append(append([]string(nil), dirtyDirs...),
+		"-maxdepth", "1", "-mindepth", "1", "-type", "d", "-name", "download-*",
+		"-exec", "rm", "-rf", "--", "{}", "+",
+	)
+	return backend.CommandSpec{
+		Name:        "find",
+		Args:        args,
+		NeedsRoot:   os.Geteuid() != 0,
+		Description: "Remove incomplete pacman download-* directories",
+		AllowCancel: true,
+	}, true
+}
+
+func (p *Provider) hasCustomCacheDirs(dirs []string) bool {
+	if len(dirs) == 0 {
+		return false
+	}
+	if p.opts.ConfPath != "" && p.opts.ConfPath != "/etc/pacman.conf" {
+		return true
+	}
+	return len(dirs) != 1 || filepath.Clean(dirs[0]) != "/var/cache/pacman/pkg"
+}
+
+// BuildCleanupCacheMode trims (CacheCleanSmart) or purges (CacheCleanFull) the pacman cache.
+func (p *Provider) BuildCleanupCacheMode(mode backend.CacheCleanMode, interactive bool) ([]backend.CommandSpec, error) {
+	var specs []backend.CommandSpec
+	if rmSpec, ok := p.staleDownloadCleanupSpec(); ok {
+		specs = append(specs, rmSpec)
+	}
+	if mode == backend.CacheCleanFull {
+		args := p.confArgs("-Scc")
+		specs = append(specs, backend.CommandSpec{
+			Name:               "pacman",
+			Args:               args,
+			AutoConfirmPrompts: !interactive,
+			NeedsRoot:          os.Geteuid() != 0,
+			Description:        "Purge entire pacman package cache (pacman -Scc)",
+			AllowCancel:        true,
+		})
+		return specs, nil
+	}
 	if p.opts.Caps.HasPaccache {
-		return []backend.CommandSpec{{
+		args := []string{"-rk2"}
+		dirs := p.cacheDirs()
+		if p.hasCustomCacheDirs(dirs) {
+			for _, d := range dirs {
+				args = append(args, "-c", d)
+			}
+		}
+		specs = append(specs, backend.CommandSpec{
 			Name:        "paccache",
-			Args:        []string{"-rk2"},
+			Args:        args,
 			NeedsRoot:   os.Geteuid() != 0,
 			Description: "Clean package cache (keep 2 recent versions)",
 			AllowCancel: false,
-		}}, nil
+		})
+		return specs, nil
 	}
 	args := p.confArgs("-Sc")
 	if !interactive {
 		args = append(args, "--noconfirm")
 	}
-	return []backend.CommandSpec{{
+	specs = append(specs, backend.CommandSpec{
 		Name:        "pacman",
 		Args:        args,
 		NeedsRoot:   os.Geteuid() != 0,
 		Description: "Clean uninstalled packages from cache (pacman -Sc)",
 		AllowCancel: true,
-	}}, nil
+	})
+	return specs, nil
 }
 
 // BuildReinstall produces a pacman -S command (without --needed) for native packages.
@@ -779,6 +922,9 @@ func (p *Provider) RollbackBackup(ctx context.Context, backupID string) error {
 	manifest, content, err := p.opts.HistoryStore.LoadBackup(backupID)
 	if err != nil {
 		return err
+	}
+	if manifest.TargetPath != "" && filepath.Clean(manifest.TargetPath) != filepath.Clean(p.opts.ConfPath) {
+		return fmt.Errorf("backup %s targets %s, expected %s", manifest.ID, manifest.TargetPath, p.opts.ConfPath)
 	}
 	if p.opts.Caps.HasPacmanConf {
 		tmpPath, err := WriteTempConfig(content)

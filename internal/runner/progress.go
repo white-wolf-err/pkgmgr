@@ -40,17 +40,18 @@ type ProgressEvent struct {
 
 var (
 	rePkgTotal       = regexp.MustCompile(`^Packages?\s*\((\d+)\)`)
-	rePkgStepCounted = regexp.MustCompile(`(?i)^\((\d+)/(\d+)\)\s+(installing|upgrading|reinstalling|removing|purging|deleting|downgrading)\s+([^\s.(]+)\.{0,3}`)
-	rePkgStepPlain   = regexp.MustCompile(`(?i)^(installing|upgrading|reinstalling|removing|purging|setting up|unpacking|erasing)\s*:?\s+([^\s.(]+)\.{0,3}`)
-	rePurgeConfig    = regexp.MustCompile(`(?i)^purging configuration files for\s+([^\s.(]+)`)
+	rePkgStepCounted = regexp.MustCompile(`(?i)^\((\d+)/(\d+)\)\s+(installing|upgrading|reinstalling|removing|purging|deleting|downgrading)\s+([^\s(]+?)(?:\.{3})?(?:\s|\(|$)`)
+	rePkgStepPlain   = regexp.MustCompile(`(?i)^(installing|upgrading|reinstalling|removing|purging|setting up|unpacking|erasing)\s*:?\s+([^\s(]+?)(?:\.{3})?(?:\s|\(|$)`)
+	rePurgeConfig    = regexp.MustCompile(`(?i)^purging configuration files for\s+([^\s(]+?)(?:\.{3})?(?:\s|\(|$)`)
 	reHookStep       = regexp.MustCompile(`^\((\d+)/(\d+)\)\s+(.+)$`)
 	reDownloading    = regexp.MustCompile(`^([^\s]+)\s+downloading\.\.\.$`)
+	rePacmanDLTotal  = regexp.MustCompile(`^Total\s*\(\s*(\d+)/(\d+)\)`)
 
 	rePacmanDL     = regexp.MustCompile(`(?i)^Total Download Size:\s*([0-9.,]+\s*[KMGTPE]?i?B)`)
 	rePacmanNet    = regexp.MustCompile(`(?i)^Net Upgrade Size:\s*([+-]?[0-9.,]+\s*[KMGTPE]?i?B)`)
 	rePacmanInstSz = regexp.MustCompile(`(?i)^Total Installed Size:\s*([0-9.,]+\s*[KMGTPE]?i?B)`)
 	rePacmanRemSz  = regexp.MustCompile(`(?i)^Total Removed Size:\s*([0-9.,]+\s*[KMGTPE]?i?B)`)
-	reAptDL        = regexp.MustCompile(`(?i)^(?:Need to get|Fetched)\s+([0-9.,]+\s*[KMGTPE]?i?B)`)
+	reAptDL        = regexp.MustCompile(`(?i)^(?:Need to get\s+(?:[0-9.,]+\s*[KMGTPE]?i?B/)?|Fetched\s+)([0-9.,]+\s*[KMGTPE]?i?B)`)
 	reAptUsed      = regexp.MustCompile(`(?i)^After this operation,\s*([0-9.,]+\s*[KMGTPE]?i?B)\s+of additional disk space will be used`)
 	reAptFreed     = regexp.MustCompile(`(?i)^After this operation,\s*([0-9.,]+\s*[KMGTPE]?i?B)\s+disk space will be freed`)
 	reDnfDL        = regexp.MustCompile(`(?i)^Total download size:\s*([0-9.,]+\s*[KMGTPE]?i?B?)`)
@@ -86,26 +87,48 @@ func ParsePacmanLine(line string) ProgressEvent {
 		}
 	}
 
-	if m := rePkgStepCounted.FindStringSubmatch(clean); len(m) == 5 {
+	if m := rePacmanDLTotal.FindStringSubmatch(clean); len(m) == 3 {
 		cur, _ := strconv.Atoi(m[1])
 		tot, _ := strconv.Atoi(m[2])
 		return ProgressEvent{
-			Kind:      EventPkgProgress,
-			PkgAction: strings.ToLower(m[3]),
-			PkgName:   m[4],
-			Current:   cur,
-			Total:     tot,
-			Line:      clean,
+			Kind:    EventDownload,
+			Current: cur,
+			Total:   tot,
+			Line:    clean,
+		}
+	}
+
+	if m := rePkgStepCounted.FindStringSubmatch(clean); len(m) == 5 {
+		cur, _ := strconv.Atoi(m[1])
+		tot, _ := strconv.Atoi(m[2])
+		pkg := strings.TrimRight(m[4], ".")
+		if pkg != "" {
+			return ProgressEvent{
+				Kind:      EventPkgProgress,
+				PkgAction: strings.ToLower(m[3]),
+				PkgName:   pkg,
+				Current:   cur,
+				Total:     tot,
+				Line:      clean,
+			}
 		}
 	}
 
 	if m := rePurgeConfig.FindStringSubmatch(clean); len(m) == 2 {
-		return ProgressEvent{
-			Kind:      EventPkgProgress,
-			PkgAction: "removing",
-			PkgName:   m[1],
-			Line:      clean,
+		pkg := strings.TrimRight(m[1], ".")
+		if pkg != "" {
+			return ProgressEvent{
+				Kind:      EventPkgProgress,
+				PkgAction: "removing",
+				PkgName:   pkg,
+				Line:      clean,
+			}
 		}
+	}
+
+	lower := strings.ToLower(clean)
+	if isProseProgressPhase(lower) {
+		return ProgressEvent{Kind: EventPhase, Phase: strings.TrimSuffix(strings.TrimSuffix(clean, ":"), "..."), Line: clean}
 	}
 
 	if m := rePkgStepPlain.FindStringSubmatch(clean); len(m) == 3 {
@@ -116,27 +139,43 @@ func ParsePacmanLine(line string) ProgressEvent {
 		case "purging", "erasing":
 			act = "removing"
 		}
-		return ProgressEvent{
-			Kind:      EventPkgProgress,
-			PkgAction: act,
-			PkgName:   m[2],
-			Line:      clean,
+		pkg := strings.TrimRight(m[2], ".")
+		if pkg != "" {
+			return ProgressEvent{
+				Kind:      EventPkgProgress,
+				PkgAction: act,
+				PkgName:   pkg,
+				Line:      clean,
+			}
 		}
 	}
 
 	if m := reHookStep.FindStringSubmatch(clean); len(m) == 4 {
 		cur, _ := strconv.Atoi(m[1])
 		tot, _ := strconv.Atoi(m[2])
+		step := strings.TrimSuffix(m[3], "...")
+		loStep := strings.ToLower(step)
+		if strings.HasPrefix(loStep, "checking keys in keyring") ||
+			strings.HasPrefix(loStep, "checking package integrity") ||
+			strings.HasPrefix(loStep, "loading package files") ||
+			strings.HasPrefix(loStep, "checking for file conflicts") ||
+			strings.HasPrefix(loStep, "checking available disk space") {
+			label := strings.SplitN(step, "[", 2)[0]
+			label = strings.TrimSpace(label)
+			if tot > 0 {
+				label = fmt.Sprintf("%s (%d/%d)", label, cur, tot)
+			}
+			return ProgressEvent{Kind: EventPhase, Phase: label, Line: clean}
+		}
 		return ProgressEvent{
 			Kind:    EventHookProgress,
-			Phase:   strings.TrimSuffix(m[3], "..."),
+			Phase:   step,
 			Current: cur,
 			Total:   tot,
 			Line:    clean,
 		}
 	}
 
-	lower := strings.ToLower(clean)
 	switch {
 	case isDiagnosticErrorLine(lower):
 		return ProgressEvent{Kind: EventError, Line: clean}
@@ -158,6 +197,31 @@ func ParsePacmanLine(line string) ProgressEvent {
 	}
 }
 
+func isProseProgressPhase(lower string) bool {
+	if strings.HasPrefix(lower, "removing all files from cache") ||
+		strings.HasPrefix(lower, "removing unused sync repositories") ||
+		strings.HasPrefix(lower, "removing uninstalled packages from cache") ||
+		strings.HasPrefix(lower, "removing old packages from cache") ||
+		strings.HasPrefix(lower, "removing aur packages from cache") ||
+		strings.HasPrefix(lower, "removing untracked aur files from cache") ||
+		strings.HasPrefix(lower, "removing unused dependencies") ||
+		strings.HasPrefix(lower, "removing dependent packages") ||
+		strings.HasPrefix(lower, "installing dependencies") ||
+		strings.HasPrefix(lower, "installing weak dependencies") ||
+		strings.HasPrefix(lower, "installing group") {
+		return true
+	}
+	// DNF transaction table section headers (e.g. "Installing dependencies:", "Upgrading:")
+	if strings.HasSuffix(lower, ":") {
+		for _, pfx := range []string{"installing ", "upgrading ", "reinstalling ", "removing ", "downgrading "} {
+			if strings.HasPrefix(lower, pfx) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isDiagnosticErrorLine(lower string) bool {
 	return strings.HasPrefix(lower, "error:") ||
 		strings.HasPrefix(lower, "e: ") ||
@@ -171,6 +235,10 @@ func isDiagnosticErrorLine(lower string) bool {
 // manual choice that can be resolved cleanly by retrying in Interactive PTY mode.
 func SuggestInteractiveRetry(lines []string) bool {
 	joined := strings.ToLower(strings.Join(lines, "\n"))
+	if strings.Contains(joined, "omarchy_allow_direct_pacman=1") ||
+		strings.Contains(joined, "omarchy updates should normally") {
+		return false
+	}
 	patterns := []string{
 		"are in conflict",
 		"unresolvable package conflicts",
@@ -274,12 +342,45 @@ func parseFlexibleBytes(raw string) (int64, bool) {
 }
 
 // ParseTransactionStats extracts download/disk-size deltas and diagnostic error lines
-// from captured pacman/apt/dnf/zypper output.
+// from captured pacman/apt/dnf/zypper output, summing across multi-step runs cleanly.
 func ParseTransactionStats(lines []string) (stats TxStats, errLines []string) {
 	seenErr := make(map[string]struct{})
-	var hasNetUpgrade bool
-	var fallbackInstBytes int64
-	var hasFallbackInst bool
+
+	type stepSizes struct {
+		dl          int64
+		hasDL       bool
+		pacNet      int64
+		hasPacNet   bool
+		pacInst     int64
+		hasPacInst  bool
+		pacRem      int64
+		hasPacRem   bool
+		otherDelta  int64
+		hasOtherDel bool
+	}
+	var cur stepSizes
+	flushStep := func() {
+		if cur.hasDL {
+			stats.DownloadBytes += cur.dl
+			stats.HasDownloadBytes = true
+		}
+		switch {
+		case cur.hasPacNet:
+			stats.InstalledDeltaBytes += cur.pacNet
+			stats.HasSizeDelta = true
+		case cur.hasPacRem:
+			stats.InstalledDeltaBytes -= cur.pacRem
+			stats.HasSizeDelta = true
+		case cur.hasPacInst:
+			stats.InstalledDeltaBytes += cur.pacInst
+			stats.HasSizeDelta = true
+		}
+		if cur.hasOtherDel {
+			stats.InstalledDeltaBytes += cur.otherDelta
+			stats.HasSizeDelta = true
+		}
+		cur = stepSizes{}
+	}
 
 	for _, raw := range lines {
 		clean := strings.TrimSpace(ansi.Strip(raw))
@@ -304,77 +405,117 @@ func ParseTransactionStats(lines []string) (stats TxStats, errLines []string) {
 		switch {
 		case rePacmanDL.MatchString(clean):
 			if b, ok := parseFlexibleBytes(rePacmanDL.FindStringSubmatch(clean)[1]); ok {
-				stats.DownloadBytes = b
-				stats.HasDownloadBytes = true
+				if cur.hasDL || cur.hasPacRem || cur.hasOtherDel {
+					flushStep()
+				}
+				cur.dl = b
+				cur.hasDL = true
 			}
 		case rePacmanNet.MatchString(clean):
 			if b, ok := parseFlexibleBytes(rePacmanNet.FindStringSubmatch(clean)[1]); ok {
-				stats.InstalledDeltaBytes = b
-				stats.HasSizeDelta = true
-				hasNetUpgrade = true
+				if cur.hasPacNet || cur.hasPacRem || cur.hasOtherDel {
+					flushStep()
+				}
+				cur.pacNet = b
+				cur.hasPacNet = true
 			}
 		case rePacmanInstSz.MatchString(clean):
 			if b, ok := parseFlexibleBytes(rePacmanInstSz.FindStringSubmatch(clean)[1]); ok {
-				fallbackInstBytes = b
-				hasFallbackInst = true
+				if cur.hasPacInst || cur.hasPacRem || cur.hasOtherDel {
+					flushStep()
+				}
+				cur.pacInst = b
+				cur.hasPacInst = true
 			}
 		case rePacmanRemSz.MatchString(clean):
-			if b, ok := parseFlexibleBytes(rePacmanRemSz.FindStringSubmatch(clean)[1]); ok && !hasNetUpgrade {
-				stats.InstalledDeltaBytes = -b
-				stats.HasSizeDelta = true
+			if b, ok := parseFlexibleBytes(rePacmanRemSz.FindStringSubmatch(clean)[1]); ok {
+				if cur.hasPacRem || cur.hasPacInst || cur.hasPacNet || cur.hasDL || cur.hasOtherDel {
+					flushStep()
+				}
+				cur.pacRem = b
+				cur.hasPacRem = true
 			}
 		case reAptDL.MatchString(clean):
 			if b, ok := parseFlexibleBytes(reAptDL.FindStringSubmatch(clean)[1]); ok {
-				stats.DownloadBytes = b
-				stats.HasDownloadBytes = true
+				if strings.HasPrefix(lower, "fetched") {
+					// Fetched refines Need to get for the same apt step.
+					if cur.hasPacInst || cur.hasPacNet || cur.hasPacRem || cur.hasOtherDel {
+						flushStep()
+					}
+				} else if cur.hasDL || cur.hasPacInst || cur.hasPacNet || cur.hasPacRem || cur.hasOtherDel {
+					flushStep()
+				}
+				cur.dl = b
+				cur.hasDL = true
 			}
 		case reAptUsed.MatchString(clean):
 			if b, ok := parseFlexibleBytes(reAptUsed.FindStringSubmatch(clean)[1]); ok {
-				stats.InstalledDeltaBytes = b
-				stats.HasSizeDelta = true
+				if cur.hasOtherDel || cur.hasPacInst || cur.hasPacNet || cur.hasPacRem {
+					flushStep()
+				}
+				cur.otherDelta = b
+				cur.hasOtherDel = true
 			}
 		case reAptFreed.MatchString(clean):
 			if b, ok := parseFlexibleBytes(reAptFreed.FindStringSubmatch(clean)[1]); ok {
-				stats.InstalledDeltaBytes = -b
-				stats.HasSizeDelta = true
+				if cur.hasOtherDel || cur.hasPacInst || cur.hasPacNet || cur.hasPacRem {
+					flushStep()
+				}
+				cur.otherDelta = -b
+				cur.hasOtherDel = true
 			}
 		case reDnfDL.MatchString(clean):
 			if b, ok := parseFlexibleBytes(reDnfDL.FindStringSubmatch(clean)[1]); ok {
-				stats.DownloadBytes = b
-				stats.HasDownloadBytes = true
+				if cur.hasDL || cur.hasOtherDel || cur.hasPacInst || cur.hasPacNet || cur.hasPacRem {
+					flushStep()
+				}
+				cur.dl = b
+				cur.hasDL = true
 			}
 		case reDnfInst.MatchString(clean):
-			if b, ok := parseFlexibleBytes(reDnfInst.FindStringSubmatch(clean)[1]); ok && !stats.HasSizeDelta {
-				stats.InstalledDeltaBytes = b
-				stats.HasSizeDelta = true
+			if b, ok := parseFlexibleBytes(reDnfInst.FindStringSubmatch(clean)[1]); ok && !cur.hasOtherDel {
+				if cur.hasPacInst || cur.hasPacNet || cur.hasPacRem {
+					flushStep()
+				}
+				cur.otherDelta = b
+				cur.hasOtherDel = true
 			}
 		case reDnfFreed.MatchString(clean):
 			if b, ok := parseFlexibleBytes(reDnfFreed.FindStringSubmatch(clean)[1]); ok {
-				stats.InstalledDeltaBytes = -b
-				stats.HasSizeDelta = true
+				if cur.hasOtherDel || cur.hasPacInst || cur.hasPacNet || cur.hasPacRem {
+					flushStep()
+				}
+				cur.otherDelta = -b
+				cur.hasOtherDel = true
 			}
 		case reZypperDL.MatchString(clean):
 			if b, ok := parseFlexibleBytes(reZypperDL.FindStringSubmatch(clean)[1]); ok {
-				stats.DownloadBytes = b
-				stats.HasDownloadBytes = true
+				if cur.hasDL || cur.hasOtherDel || cur.hasPacInst || cur.hasPacNet || cur.hasPacRem {
+					flushStep()
+				}
+				cur.dl = b
+				cur.hasDL = true
 			}
 		case reZypperUsed.MatchString(clean):
 			if b, ok := parseFlexibleBytes(reZypperUsed.FindStringSubmatch(clean)[1]); ok {
-				stats.InstalledDeltaBytes = b
-				stats.HasSizeDelta = true
+				if cur.hasOtherDel || cur.hasPacInst || cur.hasPacNet || cur.hasPacRem {
+					flushStep()
+				}
+				cur.otherDelta = b
+				cur.hasOtherDel = true
 			}
 		case reZypperFreed.MatchString(clean):
 			if b, ok := parseFlexibleBytes(reZypperFreed.FindStringSubmatch(clean)[1]); ok {
-				stats.InstalledDeltaBytes = -b
-				stats.HasSizeDelta = true
+				if cur.hasOtherDel || cur.hasPacInst || cur.hasPacNet || cur.hasPacRem {
+					flushStep()
+				}
+				cur.otherDelta = -b
+				cur.hasOtherDel = true
 			}
 		}
 	}
 
-	if !stats.HasSizeDelta && hasFallbackInst {
-		stats.InstalledDeltaBytes = fallbackInstBytes
-		stats.HasSizeDelta = true
-	}
+	flushStep()
 	return stats, errLines
 }
 
@@ -399,7 +540,7 @@ func FinalizeTxStats(res *TxResult, targets []string) {
 		applied := stats.InstalledCount + stats.UpgradedCount + stats.RemovedCount
 		pkgTargets := 0
 		for _, t := range targets {
-			if t != "" && t != "system-upgrade" && t != "clean-cache" && t != "reinstall-all" {
+			if t != "" && t != "system-upgrade" && t != "clean-cache" && t != "clean-orphans" && t != "reinstall-all" {
 				pkgTargets++
 			}
 		}

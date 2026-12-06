@@ -1,18 +1,21 @@
 package modals
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/textinput"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/config"
-	"github.com/white-wolf-err/pkgmgr/internal/runner"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/theme"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/config"
+	"github.com/white-wolf-err/rig/internal/history"
+	"github.com/white-wolf-err/rig/internal/runner"
+	"github.com/white-wolf-err/rig/internal/ui/theme"
 )
 
 func TestRenderProgressCompletionSummaryAndRetryHint(t *testing.T) {
@@ -251,6 +254,30 @@ func TestModalsWidthBorderAndHeightAcrossViewports(t *testing.T) {
 	}
 	runner.FinalizeTxStats(res, []string{"install:jq"})
 
+	// Verify zero Processed: 0/N during download phase of full update (Updating: N · Downloaded: M/N instead).
+	dlProg := RenderProgress(th, ProgressState{
+		Running:       true,
+		Operation:     "system_upgrade",
+		Phase:         "Retrieving packages",
+		TotalPackages: 398,
+		Downloaded:    17,
+		Processed:     0,
+		Spinner:       sp,
+	}, 100, 26)
+	dlPlain := ansi.Strip(dlProg)
+	if strings.Contains(dlPlain, "Processed: 0/398") || !strings.Contains(dlPlain, "Updating: 398 packages") || !strings.Contains(dlPlain, "Downloaded: 17/398") {
+		t.Fatalf("expected Updating: 398 packages and Downloaded: 17/398 without Processed: 0/398:\n%s", dlPlain)
+	}
+
+	histEntries := []history.TxRecord{
+		{RunID: "op-1", Event: "tx_done", Timestamp: time.Now(), Status: "success", Operation: "install", Mode: "non_interactive", Command: "sudo pacman -S jq", Packages: []string{"installing:jq"}, Success: true, DurationMs: 420},
+		{RunID: "op-1", Event: "tx_start", Timestamp: time.Now(), Status: "started", Operation: "install", Mode: "non_interactive", Command: "sudo pacman -S jq", Targets: []string{"install:jq"}, Success: true},
+		{RunID: "sess-1", Event: "session_start", Timestamp: time.Now(), Status: "started", Operation: "session", Mode: "non_interactive", Success: true},
+	}
+	if txFiltered := FilterHistoryEntries(histEntries, 1); len(txFiltered) != 1 || txFiltered[0].Event != "tx_done" {
+		t.Fatalf("expected Transactions filter to exclude session & tx_start duplicates, got %+v", txFiltered)
+	}
+
 	for _, sz := range [][2]int{{120, 34}, {100, 26}, {80, 24}, {50, 22}, {40, 14}} {
 		w, h := sz[0], sz[1]
 
@@ -274,7 +301,7 @@ func TestModalsWidthBorderAndHeightAcrossViewports(t *testing.T) {
 			RawLines:            res.Lines,
 			Spinner:             sp,
 			Result:              res,
-			HistoryPath:         "/home/user/.local/state/pkgmgr/history.jsonl",
+			HistoryPath:         "/home/user/.local/state/rig/operations.log",
 			DryRunDownloadBytes: 1200 * 1024,
 			DryRunDeltaBytes:    4096 * 1024,
 		}, w, h)
@@ -305,6 +332,120 @@ func TestModalsWidthBorderAndHeightAcrossViewports(t *testing.T) {
 		if gotW := ansi.StringWidth(ptyLines[0]); gotW != boxW {
 			t.Fatalf("%dx%d ModalInteractivePTY: expected exact width %d, got %d", w, h, boxW, gotW)
 		}
+
+		// 3. RenderCleanup & RenderHistory across terminal dimensions fit width/height cleanly.
+		clnOut := RenderCleanup(th, CleanupState{
+			Scope:       "all",
+			OrphanCount: 4,
+			NativeCount: 120,
+			PrimaryID:   "pacman",
+			HasAUR:      true,
+			HasFlatpak:  true,
+			HasSnap:     true,
+			Cursor:      2,
+		}, w, h)
+		assertBoxLinesConsistent(t, "RenderCleanup", clnOut, w, h, true)
+
+		histOut := RenderHistory(th, histEntries, 0, 0, "/state/history.log", "/state/operations.log", w, h)
+		assertBoxLinesConsistent(t, "RenderHistory", histOut, w, h, true)
+	}
+}
+
+func TestAllRemainingModalsAcrossFiveViewportsAndScrollSmoothness(t *testing.T) {
+	th := theme.New(config.ThemeTerminal, config.IconUnicode, true)
+	sp := spinner.New()
+	protIn := textinput.New()
+	protIn.Placeholder = "CONFIRM"
+	protIn.SetWidth(14)
+	protIn.SetValue("CON")
+	sudoIn := textinput.New()
+	sudoIn.Placeholder = "sudo password"
+	sudoIn.EchoMode = textinput.EchoPassword
+	sudoIn.SetWidth(26)
+
+	var backups []backend.BackupEntry
+	for i := 0; i < 15; i++ {
+		backups = append(backups, backend.BackupEntry{
+			ID:        fmt.Sprintf("bk-%02d", i),
+			Timestamp: "2026-12-06 12:00:00",
+			Summary:   "pacman.conf priority reorder snapshot with long description",
+		})
+	}
+	diff := backend.RepoChangeDiff{
+		TargetPath:  "/etc/pacman.conf",
+		BackupDir:   "/home/user/.local/state/rig/backups/20261206-120000",
+		Validated:   true,
+		NewOrder:    []string{"omarchy", "core", "extra", "multilib"},
+		UnifiedDiff: "--- a\n+++ b\n@@ -1,6 +1,6 @@\n-[core]\n+[omarchy]\n+Include = /etc/pacman.d/mirrorlist\n-[extra]\n+[core]\n+SigLevel = Required\n+[extra]\n",
+	}
+
+	for _, sz := range [][2]int{{40, 14}, {50, 22}, {80, 24}, {100, 26}, {120, 34}} {
+		w, h := sz[0], sz[1]
+
+		conf := RenderConfirm(th, ConfirmState{
+			Actions: []backend.TxAction{
+				{Op: backend.OpRemove, Pkg: backend.Package{Key: backend.PkgKey{Backend: "pacman", Name: "pacman"}, Version: "7.1", Protected: true, ProtectReason: "HoldPkg"}},
+			},
+			SysUpgrade:     true,
+			OmarchyGuard:   true,
+			Commands:       []backend.CommandSpec{{Name: "pacman", Args: []string{"-Rns", "pacman", "--noconfirm"}, NeedsRoot: true}},
+			DryRun:         backend.DryRunResult{Items: []backend.DryRunItem{{Key: backend.PkgKey{Name: "pacman"}, Version: "7.1"}}, NetDownloadBytes: 5 * 1024 * 1024},
+			SizeEstimate:   SizeEstimate{InstallBytes: 1024 * 1024, RemoveBytes: 2 * 1024 * 1024, InstallComplete: true, RemoveComplete: true, Available: true},
+			HasProtected:   true,
+			ProtectedInput: protIn,
+			ProtectedErr:   "Type CONFIRM in uppercase to unlock protected package removal.",
+		}, w, h)
+		assertBoxLinesConsistent(t, "ModalConfirm(guard+prot)", conf, w, h, true)
+		confPlain := ansi.Strip(conf)
+		if !strings.Contains(confPlain, "CONFIRM") || !strings.Contains(confPlain, "omarchy update") {
+			t.Fatalf("%dx%d ModalConfirm truncated CONFIRM prompt or omarchy guard:\n%s", w, h, confPlain)
+		}
+
+		assertBoxLinesConsistent(t, "ModalRepoDiff", RenderRepoDiff(th, diff, w, h), w, h, true)
+		assertBoxLinesConsistent(t, "ModalBackups", RenderBackups(th, backups, 7, w, h), w, h, true)
+		assertBoxLinesConsistent(t, "ModalSettings", RenderSettings(th, config.Default(), 6, w, h), w, h, true)
+		assertBoxLinesConsistent(t, "ModalSudoPrompt", RenderSudoPrompt(th, sudoIn, "Sudo authentication failed — please re-enter password.", w, h), w, h, true)
+		assertBoxLinesConsistent(t, "ModalHelp", RenderHelpView(th, HelpMaxScroll(w, h), w, h), w, h, true)
+	}
+
+	// Verify ModalProgress at 40x14 omits metaLines when availLines <= 10 instead of shadowing <= 12.
+	prog40 := RenderProgress(th, ProgressState{
+		Running:       false,
+		Operation:     "system_upgrade",
+		Phase:         "Retrieving packages",
+		TotalPackages: 398,
+		Downloaded:    17,
+		Spinner:       sp,
+		Result:        &runner.TxResult{Success: false, RetryInteractive: true, ExitCode: 1, ErrorSummary: "conflict"},
+	}, 40, 14)
+	assertBoxLinesConsistent(t, "ModalProgress(40x14)", prog40, 40, 14, true)
+	prog40Plain := ansi.Strip(prog40)
+	if strings.Contains(prog40Plain, "Phase:") || !strings.Contains(prog40Plain, "Transaction Summary") && !strings.Contains(prog40Plain, "Error: conflict") {
+		t.Fatalf("expected 40x14 ModalProgress to drop Phase metaLine and keep error summary:\n%s", prog40Plain)
+	}
+
+	// Verify finished ModalInteractivePTY scrolls line-by-line without skipping rows when summary shrinks vtRows.
+	vpLines := make([]string, 26)
+	for i := range vpLines {
+		vpLines[i] = fmt.Sprintf("line-%02d output text", i)
+	}
+	res := &runner.TxResult{Success: true, ExitCode: 0, Elapsed: time.Second, AppliedPackages: []string{"installing:jq"}}
+	st0 := InteractiveModalState{
+		Viewport: runner.InteractiveViewport{Lines: vpLines, MaxScroll: 5},
+		Running:  false,
+		Result:   res,
+	}
+	maxS := InteractiveModalMaxScroll(th, st0, 100, 30)
+	if maxS <= 5 {
+		t.Fatalf("expected InteractiveModalMaxScroll > 5 when summary hides top rows, got %d", maxS)
+	}
+	r0 := ansi.Strip(RenderInteractivePTY(th, st0, 100, 30))
+	st1 := st0
+	st1.ScrollOffset = 1
+	st1.Viewport.Lines = append([]string{"scrollback-last"}, vpLines[:25]...)
+	r1 := ansi.Strip(RenderInteractivePTY(th, st1, 100, 30))
+	if !strings.Contains(r0, "line-25") || !strings.Contains(r1, "line-24") || strings.Contains(r1, "line-25") {
+		t.Fatalf("expected smooth 1-line scrollback from line-25 to line-24:\nr0:\n%s\nr1:\n%s", r0, r1)
 	}
 }
 

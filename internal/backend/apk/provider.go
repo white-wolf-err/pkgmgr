@@ -6,7 +6,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 // Options configures the Alpine APK backend.
@@ -16,6 +16,7 @@ type Options struct {
 	HistoryStore backend.BackupStore
 	Caps         backend.SystemCapabilities
 	MaxBackups   int
+	RunCmd       func(ctx context.Context, env []string, name string, args ...string) (string, string, int, error)
 }
 
 // Provider implements backend.PackageProvider and backend.RepoManager for Alpine Linux.
@@ -33,6 +34,9 @@ func NewProvider(opts Options) *Provider {
 	}
 	if opts.MaxBackups <= 0 {
 		opts.MaxBackups = 10
+	}
+	if opts.RunCmd == nil {
+		opts.RunCmd = backend.RunLocaleCmd
 	}
 	return &Provider{opts: opts}
 }
@@ -61,7 +65,7 @@ func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error)
 	if !p.Available(ctx) {
 		return nil, nil
 	}
-	out, stderr, code, err := backend.RunLocaleCmd(ctx, nil, "apk", "list", "--available")
+	out, stderr, code, err := p.opts.RunCmd(ctx, nil, "apk", "list", "--available")
 	if err != nil && code != 0 {
 		return nil, fmt.Errorf("apk list --available failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
@@ -93,7 +97,7 @@ func (p *Provider) ListInstalled(ctx context.Context) ([]backend.Package, error)
 	if !p.Available(ctx) {
 		return nil, nil
 	}
-	out, stderr, code, err := backend.RunLocaleCmd(ctx, nil, "apk", "list", "--installed")
+	out, stderr, code, err := p.opts.RunCmd(ctx, nil, "apk", "list", "--installed")
 	if err != nil && code != 0 {
 		return nil, fmt.Errorf("apk list --installed failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
@@ -120,7 +124,7 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 	if !p.Available(ctx) {
 		return nil, nil
 	}
-	out, _, code, _ := backend.RunLocaleCmd(ctx, nil, "apk", "version", "-l", "<")
+	out, _, code, _ := p.opts.RunCmd(ctx, nil, "apk", "version", "-l", "<")
 	if code != 0 && strings.TrimSpace(out) == "" {
 		return nil, nil
 	}
@@ -129,13 +133,41 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 
 func (p *Provider) Inspect(ctx context.Context, key backend.PkgKey) (backend.Package, error) {
 	base := backend.Package{Key: key}
-	out, _, code, _ := backend.RunLocaleCmd(ctx, nil, "apk", "info", "-a", key.Name)
-	if code != 0 || strings.TrimSpace(out) == "" {
+	out, _, code, _ := p.opts.RunCmd(ctx, nil, "apk", "info", "-a", key.Name)
+	if strings.TrimSpace(out) == "" || (code != 0 && code != 1) {
 		return base, fmt.Errorf("no apk info found for %s", key.Name)
 	}
 	pkg := parseApkInfo(out, base)
-	if _, _, eCode, _ := backend.RunLocaleCmd(ctx, nil, "apk", "info", "-e", key.Name); eCode == 0 {
+	if !pkg.DetailLoaded {
+		return base, fmt.Errorf("no apk info found for %s", key.Name)
+	}
+	if pkg.Architecture == "" || pkg.Version == "" || len(pkg.Licenses) == 0 {
+		if lOut, _, lCode, _ := p.opts.RunCmd(ctx, nil, "apk", "list", key.Name); lCode == 0 && strings.TrimSpace(lOut) != "" {
+			for _, lp := range parseApkList(lOut) {
+				if lp.Key.Name != key.Name {
+					continue
+				}
+				if pkg.Architecture == "" {
+					pkg.Architecture = lp.Architecture
+				}
+				if pkg.Version == "" {
+					pkg.Version = lp.Version
+				}
+				if len(pkg.Licenses) == 0 {
+					pkg.Licenses = lp.Licenses
+				}
+				if pkg.PackageBase == "" {
+					pkg.PackageBase = lp.PackageBase
+				}
+				break
+			}
+		}
+	}
+	if _, _, eCode, _ := p.opts.RunCmd(ctx, nil, "apk", "info", "-e", key.Name); eCode == 0 {
 		pkg.Installed = true
+		if pkg.InstalledVersion == "" {
+			pkg.InstalledVersion = pkg.Version
+		}
 	}
 	return pkg, nil
 }
@@ -155,7 +187,7 @@ func (p *Provider) DryRun(ctx context.Context, actions []backend.TxAction, _ boo
 		}
 	}
 	if hasUpgrade {
-		out, stderr, code, _ := backend.RunLocaleCmd(ctx, nil, "apk", "upgrade", "--simulate")
+		out, stderr, code, _ := p.opts.RunCmd(ctx, nil, "apk", "upgrade", "--simulate")
 		if code != 0 {
 			res.Warnings = append(res.Warnings, strings.TrimSpace(stderr))
 		} else {
@@ -164,7 +196,7 @@ func (p *Provider) DryRun(ctx context.Context, actions []backend.TxAction, _ boo
 	}
 	if len(addTargets) > 0 {
 		args := append([]string{"add", "--simulate"}, addTargets...)
-		out, stderr, code, _ := backend.RunLocaleCmd(ctx, nil, "apk", args...)
+		out, stderr, code, _ := p.opts.RunCmd(ctx, nil, "apk", args...)
 		if code != 0 {
 			res.BlockingErrors = append(res.BlockingErrors, strings.TrimSpace(stderr))
 		} else {
@@ -173,7 +205,7 @@ func (p *Provider) DryRun(ctx context.Context, actions []backend.TxAction, _ boo
 	}
 	if len(delTargets) > 0 {
 		args := append([]string{"del", "--simulate"}, delTargets...)
-		out, stderr, code, _ := backend.RunLocaleCmd(ctx, nil, "apk", args...)
+		out, stderr, code, _ := p.opts.RunCmd(ctx, nil, "apk", args...)
 		if code != 0 {
 			res.BlockingErrors = append(res.BlockingErrors, strings.TrimSpace(stderr))
 		} else {
@@ -271,12 +303,22 @@ func (p *Provider) BuildCleanupOrphans(_ []string, _ bool) ([]backend.CommandSpe
 	return nil, fmt.Errorf("alpine apk removes unused dependencies automatically on apk del")
 }
 
-func (p *Provider) BuildCleanupCache(_ bool) ([]backend.CommandSpec, error) {
+func (p *Provider) BuildCleanupCache(interactive bool) ([]backend.CommandSpec, error) {
+	return p.BuildCleanupCacheMode(backend.CacheCleanSmart, interactive)
+}
+
+func (p *Provider) BuildCleanupCacheMode(mode backend.CacheCleanMode, _ bool) ([]backend.CommandSpec, error) {
+	sub := "clean"
+	desc := "Clean Alpine APK package cache"
+	if mode == backend.CacheCleanFull {
+		sub = "purge"
+		desc = "Purge all Alpine APK cached packages (apk cache purge)"
+	}
 	return []backend.CommandSpec{{
 		Name:        "apk",
-		Args:        []string{"cache", "clean"},
+		Args:        []string{"cache", sub},
 		NeedsRoot:   os.Geteuid() != 0,
-		Description: "Clean Alpine APK package cache",
+		Description: desc,
 		AllowCancel: true,
 	}}, nil
 }

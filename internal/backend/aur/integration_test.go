@@ -14,18 +14,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/arch"
-	"github.com/white-wolf-err/pkgmgr/internal/cache"
-	"github.com/white-wolf-err/pkgmgr/internal/search"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend/arch"
+	"github.com/white-wolf-err/rig/internal/cache"
+	"github.com/white-wolf-err/rig/internal/search"
 )
 
 // TestLiveHostArchBasedReadOnlyFlow verifies real Arch / Omarchy / AUR read-only
 // discovery, search indexing, metadata caching, Inspect, and -Rns DryRun without
 // mutating host state.
 func TestLiveHostArchBasedReadOnlyFlow(t *testing.T) {
-	if os.Getenv("PKGMGR_ALLOW_LIVE_HOST_READONLY") != "1" {
-		t.Skip("set PKGMGR_ALLOW_LIVE_HOST_READONLY=1 for read-only Arch-based host verification")
+	if os.Getenv("RIG_ALLOW_LIVE_HOST_READONLY") != "1" {
+		t.Skip("set RIG_ALLOW_LIVE_HOST_READONLY=1 for read-only Arch-based host verification")
 	}
 
 	ctx := context.Background()
@@ -85,8 +85,12 @@ func TestLiveHostArchBasedReadOnlyFlow(t *testing.T) {
 	var aurInstalled *backend.Package
 	for i := range inst {
 		if inst[i].Key.Repo == "aur" {
-			aurInstalled = &inst[i]
-			break
+			if aurInstalled == nil || (aurInstalled.InstalledSize == 0 && inst[i].InstalledSize > 0) {
+				aurInstalled = &inst[i]
+			}
+			if aurInstalled.InstalledSize > 0 {
+				break
+			}
 		}
 	}
 	t.Logf("Installed count=%d; sample AUR installed=%v", len(inst), aurInstalled != nil)
@@ -108,8 +112,11 @@ func TestLiveHostArchBasedReadOnlyFlow(t *testing.T) {
 	}
 	if aurInstalled != nil {
 		instAurInfo, err := mp.Inspect(ctx, aurInstalled.Key)
-		if err != nil || !instAurInfo.Installed || instAurInfo.FileCount == 0 {
+		if err != nil || !instAurInfo.Installed || !instAurInfo.DetailLoaded {
 			t.Fatalf("Inspect installed AUR %s failed: %+v err=%v", aurInstalled.Key.Name, instAurInfo, err)
+		}
+		if aurInstalled.InstalledSize > 0 && instAurInfo.FileCount == 0 {
+			t.Fatalf("Inspect installed non-empty AUR %s had FileCount=0: %+v", aurInstalled.Key.Name, instAurInfo)
 		}
 	}
 
@@ -148,8 +155,8 @@ func TestLiveHostArchBasedReadOnlyFlow(t *testing.T) {
 // TestContainerAURFlow exercises AUR metadata decoding, pacman -T dependency probing,
 // -Rns DryRun flag sanitization, and MultiProvider wiring inside an ephemeral Arch container.
 func TestContainerAURFlow(t *testing.T) {
-	if os.Getenv("PKGMGR_ALLOW_LIVE_CONTAINER_TEST") != "1" {
-		t.Skip("set PKGMGR_ALLOW_LIVE_CONTAINER_TEST=1 inside ephemeral Podman container")
+	if os.Getenv("RIG_ALLOW_LIVE_CONTAINER_TEST") != "1" {
+		t.Skip("set RIG_ALLOW_LIVE_CONTAINER_TEST=1 inside ephemeral Podman container")
 	}
 
 	ctx := context.Background()

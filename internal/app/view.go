@@ -7,11 +7,11 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/config"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/components"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/modals"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/views"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/config"
+	"github.com/white-wolf-err/rig/internal/ui/components"
+	"github.com/white-wolf-err/rig/internal/ui/modals"
+	"github.com/white-wolf-err/rig/internal/ui/views"
 )
 
 // View renders the full-screen Bubble Tea v2 view cleanly inside the alternate screen.
@@ -41,7 +41,7 @@ func (m Model) View() tea.View {
 	return v
 }
 
-func (m Model) renderMainLayout(w, h int) (string, int) {
+func (m Model) renderChromeTop(w, h int) (header, filterBar string, headerLines, spacerLines, filterLines, cursorX, cursorY int) {
 	totalShown := 0
 	switch m.activeTab {
 	case components.TabInstall:
@@ -54,7 +54,7 @@ func (m Model) renderMainLayout(w, h int) (string, int) {
 		totalShown = len(m.repos)
 	}
 
-	header := components.RenderHeader(m.theme, w, components.HeaderState{
+	header = components.RenderHeader(m.theme, w, components.HeaderState{
 		DistroLabel: m.caps.OS.PrettyName,
 		Variant:     m.cfg.General.UIVariant,
 		ActiveTab:   m.activeTab,
@@ -71,8 +71,6 @@ func (m Model) renderMainLayout(w, h int) (string, int) {
 	showTopChips := !(m.cfg.General.UIVariant == config.VariantWorkbench && w >= 115)
 	compactChrome := m.cfg.General.UIVariant == config.VariantMinimal || m.cfg.General.UIVariant == config.VariantCompact
 
-	var filterBar string
-	var cursorX, cursorY int
 	switch m.activeTab {
 	case components.TabInstall:
 		filterBar, cursorX, cursorY = views.RenderInstallFilterBar(m.theme, m.installInput, m.installSearch, m.installChips, m.installChipIdx, w, h, showTopChips, compactChrome)
@@ -84,9 +82,14 @@ func (m Model) renderMainLayout(w, h int) (string, int) {
 		filterBar = views.RenderReposBar(m.theme, m.reposDirty, len(m.backups), w, h, compactChrome)
 	}
 
-	headerLines := strings.Count(header, "\n") + 1
-	spacerLines := m.chromeSpacingLines(h)
-	filterLines := strings.Count(filterBar, "\n") + 1
+	headerLines = strings.Count(header, "\n") + 1
+	spacerLines = m.chromeSpacingLines(h)
+	filterLines = strings.Count(filterBar, "\n") + 1
+	return header, filterBar, headerLines, spacerLines, filterLines, cursorX, cursorY
+}
+
+func (m Model) renderMainLayout(w, h int) (string, int) {
+	header, filterBar, headerLines, spacerLines, filterLines, cursorX, cursorY := m.renderChromeTop(w, h)
 	footerLines := 2
 	bodyH := max(6, h-headerLines-spacerLines-filterLines-footerLines)
 
@@ -114,8 +117,10 @@ func (m Model) searchBeamCursor(packedOffset int) *tea.Cursor {
 	}
 	cursorX := packedOffset >> 16
 	cursorY := packedOffset & 0xffff
-	c.Position.X += cursorX
-	c.Position.Y += cursorY
+	w := max(40, m.width)
+	h := max(14, m.height)
+	c.Position.X = min(w-1, max(0, c.Position.X+cursorX))
+	c.Position.Y = min(h-1, max(0, c.Position.Y+cursorY))
 	c.Shape = tea.CursorBar
 	c.Blink = true
 	return c
@@ -225,17 +230,27 @@ func (m Model) renderActiveModal(w, h int) string {
 	var box string
 	switch m.modal {
 	case ModalHelp:
-		box = modals.RenderHelp(m.theme, w)
+		box = modals.RenderHelpView(m.theme, m.helpScroll, w, h)
 	case ModalSettings:
-		box = modals.RenderSettings(m.theme, m.cfg, m.settingsCur, w)
+		box = modals.RenderSettings(m.theme, m.cfg, m.settingsCur, w, h)
 	case ModalCleanup:
-		box = modals.RenderCleanup(m.theme, countOrphans(m.installed), len(nativeInstalledPackages(m.installed, m.provider)), m.cleanupCur, w)
+		scope := m.activeCleanupScope()
+		box = modals.RenderCleanup(m.theme, modals.CleanupState{
+			Scope:       scope,
+			OrphanCount: countOrphansForScope(m.installed, scope),
+			NativeCount: len(nativeInstalledPackages(m.installed, m.provider)),
+			PrimaryID:   primaryProviderID(m.provider),
+			HasAUR:      m.hasCleanupScope("aur"),
+			HasFlatpak:  m.hasCleanupScope("flatpak"),
+			HasSnap:     m.hasCleanupScope("snap"),
+			Cursor:      m.cleanupCur,
+		}, w, h)
 	case ModalBackups:
-		box = modals.RenderBackups(m.theme, m.backups, m.backupCursor, w)
+		box = modals.RenderBackups(m.theme, m.backups, m.backupCursor, w, h)
 	case ModalRepoDiff:
 		box = modals.RenderRepoDiff(m.theme, m.pendingDiff, w, h)
 	case ModalSudoPrompt:
-		box = modals.RenderSudoPrompt(m.theme, m.sudoInput, m.sudoErr, w)
+		box = modals.RenderSudoPrompt(m.theme, m.sudoInput, m.sudoErr, w, h)
 	case ModalConfirm:
 		box = modals.RenderConfirm(m.theme, m.confirm, w, h)
 	case ModalProgress:

@@ -44,6 +44,39 @@ func RunLocaleCmd(ctx context.Context, env []string, name string, args ...string
 	return outBuf.String(), errBuf.String(), exitCode, err
 }
 
+// WithOmarchyBypass returns a copy of specs with OMARCHY_ALLOW_DIRECT_PACMAN=1
+// enabled for Arch/AUR commands when the user explicitly opts to bypass the guard.
+func WithOmarchyBypass(specs []CommandSpec) []CommandSpec {
+	out := make([]CommandSpec, len(specs))
+	for i, s := range specs {
+		out[i] = s
+		if s.Name == "pacman" || s.Name == "yay" || s.Name == "paru" {
+			out[i].BypassOmarchyGuard = true
+		}
+	}
+	return out
+}
+
+// TransactionUsesArchUpgrade reports whether actions or backend upgrades will
+// invoke a pacman/AUR system upgrade (`-Syu`), which triggers Omarchy's hook.
+func TransactionUsesArchUpgrade(primaryID string, actions []TxAction, sysUpgrade bool) bool {
+	if !strings.EqualFold(primaryID, "pacman") {
+		return false
+	}
+	if sysUpgrade {
+		return true
+	}
+	for _, a := range actions {
+		if a.Op == OpSystemUpgrade {
+			return true
+		}
+		if a.Op == OpUpgrade && (strings.EqualFold(a.Pkg.Key.Backend, "pacman") || a.Pkg.Key.Backend == "") {
+			return true
+		}
+	}
+	return false
+}
+
 // ParseHumanBytes converts human-readable sizes like "86.17 MiB", "1.4 MB",
 // "802 KiB", or "512k" (including NBSP separators) into byte counts.
 func ParseHumanBytes(s string) int64 {
@@ -110,7 +143,7 @@ func ParseInstalledFileList(raw string) (int, []string) {
 			continue
 		}
 		count++
-		for _, prefix := range []string{"/usr/bin/", "/usr/local/bin/", "/bin/", "/usr/sbin/"} {
+		for _, prefix := range []string{"/usr/bin/", "/usr/local/bin/", "/bin/", "/usr/sbin/", "/sbin/"} {
 			if strings.HasPrefix(p, prefix) {
 				name := strings.TrimPrefix(p, prefix)
 				if name != "" && !strings.Contains(name, "/") {
@@ -190,7 +223,7 @@ func WriteSystemConfig(ctx context.Context, targetPath string, content []byte, m
 	if !errors.Is(err, os.ErrPermission) {
 		return err
 	}
-	tmp, err := os.CreateTemp("", "pkgmgr-cfg-*.tmp")
+	tmp, err := os.CreateTemp("", "rig-cfg-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -225,9 +258,12 @@ func RunElevatedLocaleCmd(ctx context.Context, env []string, name string, args .
 		if _, err := exec.LookPath("sudo"); err == nil {
 			if askDir, askScript, aErr := createAskpassScript(); aErr == nil {
 				defer os.RemoveAll(askDir)
-				mergedEnv := append(append([]string(nil), env...), "SUDO_ASKPASS="+askScript, "PKGMGR_SUDO_PASS="+pw)
+				mergedEnv := append(append([]string(nil), env...), "SUDO_ASKPASS="+askScript, "RIG_SUDO_PASS="+pw)
 				return RunLocaleCmd(ctx, mergedEnv, "sudo", append([]string{"-A", name}, args...)...)
 			}
+		}
+		if _, err := exec.LookPath("doas"); err == nil {
+			return runDoasWithPTY(ctx, env, pw, name, args...)
 		}
 	}
 	if _, err := exec.LookPath("sudo"); err == nil {
@@ -259,13 +295,13 @@ func sudoPasswordFromCtx(ctx context.Context) string {
 }
 
 func createAskpassScript() (dir, script string, err error) {
-	dir, err = os.MkdirTemp("", "pkgmgr-cfg-askpass-*")
+	dir, err = os.MkdirTemp("", "rig-cfg-askpass-*")
 	if err != nil {
 		return "", "", err
 	}
 	_ = os.Chmod(dir, 0o700)
 	script = filepath.Join(dir, "askpass.sh")
-	body := "#!/bin/sh\nexec printf '%s\\n' \"$PKGMGR_SUDO_PASS\"\n"
+	body := "#!/bin/sh\nexec printf '%s\\n' \"$RIG_SUDO_PASS\"\n"
 	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
 		_ = os.RemoveAll(dir)
 		return "", "", err

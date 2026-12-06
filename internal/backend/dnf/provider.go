@@ -2,14 +2,16 @@ package dnf
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
-	"github.com/white-wolf-err/pkgmgr/internal/appmeta"
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/appmeta"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 // Options configures the Fedora/RHEL DNF provider.
@@ -20,6 +22,7 @@ type Options struct {
 	HistoryStore backend.BackupStore
 	Caps         backend.SystemCapabilities
 	MaxBackups   int
+	RunCmd       func(ctx context.Context, env []string, name string, args ...string) (string, string, int, error)
 }
 
 // Provider implements backend.PackageProvider and backend.RepoManager for DNF systems.
@@ -31,6 +34,9 @@ type Provider struct {
 func NewProvider(opts Options) *Provider {
 	if opts.MaxBackups <= 0 {
 		opts.MaxBackups = 10
+	}
+	if opts.RunCmd == nil {
+		opts.RunCmd = backend.RunLocaleCmd
 	}
 	return &Provider{opts: opts}
 }
@@ -86,10 +92,13 @@ func (p *Provider) Available(_ context.Context) bool {
 }
 
 func (p *Provider) CheckLock(_ context.Context) backend.LockInfo {
-	for _, path := range []string{"/run/dnf.pid", "/var/cache/dnf/metadata_lock.pid", "/var/cache/libdnf5/rpm_lock"} {
-		if info := backend.CheckLockFile(path); info.Locked {
+	for _, path := range []string{"/run/dnf.pid", "/var/cache/dnf/metadata_lock.pid"} {
+		if info := backend.CheckPIDOrAdvisoryLockFile(path); info.Locked {
 			return info
 		}
+	}
+	if info := backend.CheckLockFile("/var/cache/libdnf5/rpm_lock"); info.Locked {
+		return info
 	}
 	return backend.LockInfo{}
 }
@@ -98,7 +107,7 @@ func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error)
 	if !p.Available(ctx) {
 		return nil, nil
 	}
-	out, stderr, code, err := backend.RunLocaleCmd(ctx, nil, p.dnfBin(), "-q", "repoquery", "--available",
+	out, stderr, code, err := p.opts.RunCmd(ctx, nil, p.dnfBin(), "-q", "repoquery", "--available",
 		"--qf", "%{repoid}\t%{name}\t%{evr}\t%{downloadsize}\t%{installsize}\t%{arch}\t%{summary}\n")
 	if err != nil && code != 0 {
 		return nil, fmt.Errorf("%s repoquery failed: %s (%w)", p.dnfBin(), strings.TrimSpace(stderr), err)
@@ -140,15 +149,15 @@ func (p *Provider) ListInstalled(ctx context.Context) ([]backend.Package, error)
 	if !p.Available(ctx) {
 		return nil, nil
 	}
-	out, stderr, code, err := backend.RunLocaleCmd(ctx, nil, "rpm", "-qa",
+	out, stderr, code, err := p.opts.RunCmd(ctx, nil, "rpm", "-qa",
 		"--qf", "%{NAME}\t%{EVR}\t%{SIZE}\t%{ARCH}\t%{SUMMARY}\n")
 	if err != nil && code != 0 {
 		return nil, fmt.Errorf("rpm -qa failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
 
-	userOut, _, _, _ := backend.RunLocaleCmd(ctx, nil, p.dnfBin(), "-q", "repoquery", "--userinstalled", "--qf", "%{name}\n")
+	userOut, _, _, _ := p.opts.RunCmd(ctx, nil, p.dnfBin(), "-q", "repoquery", "--userinstalled", "--qf", "%{name}\n")
 	userSet := backend.ParseNameLines(userOut)
-	orphanOut, _, _, _ := backend.RunLocaleCmd(ctx, nil, p.dnfBin(), "-q", "repoquery", "--unneeded", "--qf", "%{name}\n")
+	orphanOut, _, _, _ := p.opts.RunCmd(ctx, nil, p.dnfBin(), "-q", "repoquery", "--unneeded", "--qf", "%{name}\n")
 	orphanSet := backend.ParseNameLines(orphanOut)
 	prot, _ := p.ProtectedPackages(ctx)
 
@@ -159,7 +168,7 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 	if !p.Available(ctx) {
 		return nil, nil
 	}
-	out, stderr, code, _ := backend.RunLocaleCmd(ctx, nil, p.dnfBin(), "-q", "check-update")
+	out, stderr, code, _ := p.opts.RunCmd(ctx, nil, p.dnfBin(), "-q", "check-update")
 	// dnf check-update returns 100 when updates are available, 0 when up-to-date.
 	if code == 0 {
 		return nil, nil
@@ -171,7 +180,7 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 		return nil, nil
 	}
 
-	rpmOut, _, _, _ := backend.RunLocaleCmd(ctx, nil, "rpm", "-qa", "--qf", "%{NAME}\t%{EVR}\n")
+	rpmOut, _, _, _ := p.opts.RunCmd(ctx, nil, "rpm", "-qa", "--qf", "%{NAME}\t%{EVR}\n")
 	curVer := make(map[string]string)
 	for _, line := range strings.Split(rpmOut, "\n") {
 		if n, v, ok := strings.Cut(strings.TrimSpace(line), "\t"); ok {
@@ -183,14 +192,42 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 
 func (p *Provider) Inspect(ctx context.Context, key backend.PkgKey) (backend.Package, error) {
 	base := backend.Package{Key: key}
-	out, _, code, _ := backend.RunLocaleCmd(ctx, nil, p.dnfBin(), "-q", "info", key.Name)
+	out, _, code, _ := p.opts.RunCmd(ctx, nil, p.dnfBin(), "-q", "info", key.Name)
 	if code == 0 && strings.TrimSpace(out) != "" {
 		base = parseDnfInfo(out, base)
 	}
-	if rOut, _, rCode, _ := backend.RunLocaleCmd(ctx, nil, "rpm", "-q", key.Name); rCode == 0 {
-		base.Installed = true
-		base.InstalledVersion = strings.TrimSpace(rOut)
-		if lOut, _, lCode, _ := backend.RunLocaleCmd(ctx, nil, "rpm", "-ql", key.Name); lCode == 0 {
+	if rOut, _, rCode, _ := p.opts.RunCmd(ctx, nil, "rpm", "-q", "--qf",
+		"%{EVR}\t%{SIZE}\t%{ARCH}\t%{LICENSE}\t%{URL}\t%{PACKAGER}\t%{SUMMARY}\n", key.Name); rCode == 0 {
+		parts := strings.SplitN(strings.TrimSpace(rOut), "\t", 7)
+		if len(parts) >= 1 && strings.TrimSpace(parts[0]) != "" {
+			base.Installed = true
+			base.InstalledVersion = strings.TrimSpace(parts[0])
+			if base.Version == "" {
+				base.Version = base.InstalledVersion
+			}
+			if len(parts) > 1 && base.InstalledSize == 0 {
+				if sz, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64); err == nil {
+					base.InstalledSize = sz
+				}
+			}
+			if len(parts) > 2 && base.Architecture == "" {
+				base.Architecture = strings.TrimSpace(parts[2])
+			}
+			if len(parts) > 3 && len(base.Licenses) == 0 && strings.TrimSpace(parts[3]) != "" {
+				base.Licenses = []string{strings.TrimSpace(parts[3])}
+			}
+			if len(parts) > 4 && base.URL == "" {
+				base.URL = strings.TrimSpace(parts[4])
+			}
+			if len(parts) > 5 && base.Packager == "" {
+				base.Packager = strings.TrimSpace(parts[5])
+			}
+			if len(parts) > 6 && base.Description == "" {
+				base.Description = strings.TrimSpace(parts[6])
+			}
+			base.DetailLoaded = true
+		}
+		if lOut, _, lCode, _ := p.opts.RunCmd(ctx, nil, "rpm", "-ql", key.Name); lCode == 0 {
 			base.FileCount, base.Binaries = backend.ParseInstalledFileList(lOut)
 		}
 	}
@@ -337,12 +374,22 @@ func (p *Provider) BuildCleanupOrphans(_ []string, interactive bool) ([]backend.
 	}}, nil
 }
 
-func (p *Provider) BuildCleanupCache(_ bool) ([]backend.CommandSpec, error) {
+func (p *Provider) BuildCleanupCache(interactive bool) ([]backend.CommandSpec, error) {
+	return p.BuildCleanupCacheMode(backend.CacheCleanSmart, interactive)
+}
+
+func (p *Provider) BuildCleanupCacheMode(mode backend.CacheCleanMode, _ bool) ([]backend.CommandSpec, error) {
+	cleanArg := "packages"
+	desc := "Clean DNF package cache"
+	if mode == backend.CacheCleanFull {
+		cleanArg = "all"
+		desc = "Purge all DNF package & metadata caches (dnf clean all)"
+	}
 	return []backend.CommandSpec{{
 		Name:        p.dnfBin(),
-		Args:        []string{"clean", "packages"},
+		Args:        []string{"clean", cleanArg},
 		NeedsRoot:   os.Geteuid() != 0,
-		Description: "Clean DNF package cache",
+		Description: desc,
 		AllowCancel: true,
 	}}, nil
 }
@@ -375,7 +422,7 @@ func (p *Provider) ProtectedPackages(ctx context.Context) (map[string]string, er
 		"glibc":   "Core C library",
 	}
 	if k := backend.RunningKernelRelease(); k != "" {
-		kOut, _, kCode, _ := backend.RunLocaleCmd(ctx, nil, "rpm", "-qf", "--qf", "%{NAME}\n", filepath.Join("/usr/lib/modules", k))
+		kOut, _, kCode, _ := p.opts.RunCmd(ctx, nil, "rpm", "-qf", "--qf", "%{NAME}\n", filepath.Join("/usr/lib/modules", k))
 		if kCode == 0 {
 			for name := range backend.ParseNameLines(kOut) {
 				out[name] = "Active running kernel (" + k + ")"
@@ -425,6 +472,25 @@ func (p *Provider) computePriorityEdits(orderedIDs []string) []dnfPriorityEdit {
 	for i, id := range orderedIDs {
 		prioByID[id] = (i + 1) * 10
 	}
+
+	// On DNF5 with an active repos.override.d directory, manage all repo priorities
+	// atomically in a single 99-rig.repo override file to avoid multi-file orphan state.
+	if ovDir := p.overrideDir(); ovDir != "" && p.dnfBin() == "dnf5" {
+		ovPath := filepath.Join(ovDir, "99-"+appmeta.Name+".repo")
+		rawBytes, _ := os.ReadFile(ovPath)
+		before := string(rawBytes)
+		after, changed := setRepoPrioritiesInFile(before, prioByID, orderedIDs...)
+		if !changed {
+			return nil
+		}
+		return []dnfPriorityEdit{{
+			path:    ovPath,
+			before:  before,
+			after:   after,
+			changed: true,
+		}}
+	}
+
 	handled := make(map[string]bool)
 	var edits []dnfPriorityEdit
 
@@ -520,10 +586,19 @@ func (p *Provider) PreviewReorder(ctx context.Context, orderedIDs []string) (bac
 
 func (p *Provider) ApplyReorder(ctx context.Context, diff backend.RepoChangeDiff) error {
 	edits := p.computePriorityEdits(diff.NewOrder)
+	overrideName := "99-" + appmeta.Name + ".repo"
 	for _, ed := range edits {
 		if p.opts.HistoryStore != nil {
+			if _, err := os.Stat(ed.path); errors.Is(err, os.ErrNotExist) && filepath.Base(ed.path) == overrideName {
+				baseline := []byte("# Managed by rig — safe DNF repository priority overrides\n")
+				if wErr := backend.WriteSystemConfig(ctx, ed.path, baseline, 0o644); wErr != nil {
+					return fmt.Errorf("baseline override init failed: %w", wErr)
+				}
+			}
 			if _, err := os.Stat(ed.path); err == nil {
-				_, _, _ = p.opts.HistoryStore.SaveBackupSnapshot(ed.path, "DNF priority reorder", p.opts.MaxBackups)
+				if _, _, err := p.opts.HistoryStore.SaveBackupSnapshot(ed.path, "DNF priority reorder", p.opts.MaxBackups); err != nil {
+					return fmt.Errorf("backup failed: %w", err)
+				}
 			}
 		}
 		if err := backend.WriteSystemConfig(ctx, ed.path, []byte(ed.after), 0o644); err != nil {
@@ -548,6 +623,8 @@ func (p *Provider) RollbackBackup(ctx context.Context, backupID string) error {
 	if err != nil {
 		return err
 	}
-	_, _, _ = p.opts.HistoryStore.SaveBackupSnapshot(manifest.TargetPath, "Pre-rollback safety snapshot", p.opts.MaxBackups)
+	if _, err := os.Stat(manifest.TargetPath); err == nil {
+		_, _, _ = p.opts.HistoryStore.SaveBackupSnapshot(manifest.TargetPath, "Pre-rollback safety snapshot", p.opts.MaxBackups)
+	}
 	return backend.WriteSystemConfig(ctx, manifest.TargetPath, content, 0o644)
 }

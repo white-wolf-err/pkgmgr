@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Manual dependency download and static binary builder for pkgmgr.
+# Manual dependency download and static binary builder for rig.
 # Usage:
-#   ./scripts/build.sh              # downloads Go deps, vets, builds ./bin/pkgmgr
-#   ./scripts/build.sh --install    # also installs to ~/.local/bin/pkgmgr
+#   ./scripts/build.sh              # downloads Go deps, vets, builds ./bin/rig
+#   ./scripts/build.sh --install    # also installs to ~/.local/bin/rig
 #   ./scripts/build.sh --test       # runs go test -race ./... before building
 
-APP_NAME="pkgmgr"
+APP_NAME="rig"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 BIN_DIR="$ROOT_DIR/bin"
@@ -47,7 +47,7 @@ done
 if ! command -v go >/dev/null 2>&1; then
     cat >&2 <<'EOF'
 Error: Go toolchain not found in PATH.
-Install Go >= 1.25 for your distribution:
+Install Go >= 1.27 (see go.mod) for your distribution:
   Arch / Omarchy : sudo pacman -S go
   Debian / Ubuntu: sudo apt install golang-go
   Fedora         : sudo dnf install golang
@@ -63,7 +63,7 @@ VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo "
 COMMIT="${COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo "none")}"
 BUILD_DATE="${BUILD_DATE:-$(date -u +"%Y-%m-%dT%H:%M:%SZ")}"
 
-LDFLAGS="-s -w -X github.com/white-wolf-err/pkgmgr/internal/appmeta.Version=${VERSION} -X github.com/white-wolf-err/pkgmgr/internal/appmeta.Commit=${COMMIT} -X github.com/white-wolf-err/pkgmgr/internal/appmeta.BuildDate=${BUILD_DATE}"
+LDFLAGS="-s -w -X github.com/white-wolf-err/rig/internal/appmeta.Version=${VERSION} -X github.com/white-wolf-err/rig/internal/appmeta.Commit=${COMMIT} -X github.com/white-wolf-err/rig/internal/appmeta.BuildDate=${BUILD_DATE}"
 
 echo "==> Downloading Go module dependencies..."
 go mod download
@@ -78,7 +78,7 @@ fi
 
 echo "==> Building static binary (CGO_ENABLED=0)..."
 mkdir -p "$BIN_DIR"
-CGO_ENABLED=0 go build -trimpath -ldflags="$LDFLAGS" -o "$BIN_DIR/$APP_NAME" ./cmd/pkgmgr
+CGO_ENABLED=0 go build -trimpath -ldflags="$LDFLAGS" -o "$BIN_DIR/$APP_NAME" ./cmd/rig
 
 echo "Built: $BIN_DIR/$APP_NAME ($("$BIN_DIR/$APP_NAME" --version))"
 

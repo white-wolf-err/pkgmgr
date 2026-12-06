@@ -7,22 +7,28 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 // Options configures the openSUSE Zypper provider.
 type Options struct {
-	Caps backend.SystemCapabilities
+	Caps   backend.SystemCapabilities
+	RunCmd func(ctx context.Context, env []string, name string, args ...string) (string, string, int, error)
 }
 
 // Provider implements backend.PackageProvider and backend.RepoManager for Zypper.
 type Provider struct {
 	opts Options
+	mu   sync.Mutex // Serializes zypper CLI calls to avoid libzypp /var/run/zypp.pid lock collisions.
 }
 
 // NewProvider initializes a Zypper Provider.
 func NewProvider(opts Options) *Provider {
+	if opts.RunCmd == nil {
+		opts.RunCmd = backend.RunLocaleCmd
+	}
 	return &Provider{opts: opts}
 }
 
@@ -33,11 +39,40 @@ func (p *Provider) Available(_ context.Context) bool {
 	return p.opts.Caps.HasZypper
 }
 
+func (p *Provider) runZypper(ctx context.Context, env []string, args ...string) (string, string, int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.opts.RunCmd(ctx, env, "zypper", args...)
+}
+
+func (p *Provider) runZypperElevated(ctx context.Context, env []string, args ...string) (string, string, int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return backend.RunElevatedLocaleCmd(ctx, env, "zypper", args...)
+}
+
+func zypperErrorDetail(out, stderr string) string {
+	if s := strings.TrimSpace(stderr); s != "" {
+		return s
+	}
+	return parseZypperXMLErrors(out)
+}
+
 func (p *Provider) CheckLock(_ context.Context) backend.LockInfo {
 	return backend.CheckPIDOrAdvisoryLockFile("/var/run/zypp.pid")
 }
 
 func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error) {
+	return p.listAvailableCore(ctx, true)
+}
+
+// ListAvailableFast returns repository packages without blocking on a separate
+// update query, implementing backend.CatalogFastProvider.
+func (p *Provider) ListAvailableFast(ctx context.Context) ([]backend.Package, error) {
+	return p.listAvailableCore(ctx, false)
+}
+
+func (p *Provider) listAvailableCore(ctx context.Context, withUpdates bool) ([]backend.Package, error) {
 	if !p.Available(ctx) {
 		return nil, nil
 	}
@@ -47,23 +82,25 @@ func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error)
 		prioMap[r.ID] = i + 1
 	}
 
-	out, stderr, code, err := backend.RunLocaleCmd(ctx, nil, "zypper", "--non-interactive", "--no-refresh", "--xmlout", "se", "-s", "-t", "package")
+	out, stderr, code, err := p.runZypper(ctx, nil, "--non-interactive", "--no-refresh", "--xmlout", "se", "-s", "-t", "package")
 	if err != nil && code != 0 && !strings.Contains(out, "<search-result") {
-		return nil, fmt.Errorf("zypper search failed: %s (%w)", strings.TrimSpace(stderr), err)
+		return nil, fmt.Errorf("zypper search failed: %s (%w)", zypperErrorDetail(out, stderr), err)
 	}
 	pkgs, parseErr := parseZypperSearch(out, prioMap)
 	if parseErr != nil {
 		return nil, parseErr
 	}
 
-	ups, _ := p.ListUpdates(ctx)
-	updSet := make(map[string]bool, len(ups))
-	for _, u := range ups {
-		updSet[u.Key.Name] = true
-	}
-	for i := range pkgs {
-		if pkgs[i].Installed && updSet[pkgs[i].Key.Name] {
-			pkgs[i].Upgradable = true
+	if withUpdates {
+		ups, _ := p.ListUpdates(ctx)
+		updSet := make(map[string]bool, len(ups))
+		for _, u := range ups {
+			updSet[u.Key.Name] = true
+		}
+		for i := range pkgs {
+			if pkgs[i].Installed && updSet[pkgs[i].Key.Name] {
+				pkgs[i].Upgradable = true
+			}
 		}
 	}
 	return pkgs, nil
@@ -74,18 +111,21 @@ func (p *Provider) ListInstalled(ctx context.Context) ([]backend.Package, error)
 		return nil, nil
 	}
 	if p.opts.Caps.HasRpm {
-		out, stderr, code, err := backend.RunLocaleCmd(ctx, nil, "rpm", "-qa",
+		out, stderr, code, err := p.opts.RunCmd(ctx, nil, "rpm", "-qa",
 			"--qf", "%{NAME}\t%{EVR}\t%{SIZE}\t%{ARCH}\t%{SUMMARY}\n")
 		if err != nil && code != 0 {
 			return nil, fmt.Errorf("rpm -qa failed: %s (%w)", strings.TrimSpace(stderr), err)
 		}
 		prot, _ := p.ProtectedPackages(ctx)
-		unneededOut, _, _, _ := backend.RunLocaleCmd(ctx, nil, "zypper", "--non-interactive", "--no-refresh", "packages", "--unneeded")
+		unneededOut, _, _, _ := p.runZypper(ctx, nil, "--non-interactive", "--no-refresh", "packages", "--unneeded")
 		unneededSet := make(map[string]bool)
 		for _, line := range strings.Split(unneededOut, "\n") {
 			fields := strings.Split(line, "|")
-			if len(fields) >= 3 && strings.TrimSpace(fields[0]) == "i" {
-				unneededSet[strings.TrimSpace(fields[2])] = true
+			if len(fields) >= 3 {
+				st := strings.TrimSpace(fields[0])
+				if st == "i" || st == "i+" {
+					unneededSet[strings.TrimSpace(fields[2])] = true
+				}
 			}
 		}
 
@@ -133,7 +173,7 @@ func (p *Provider) ListInstalled(ctx context.Context) ([]backend.Package, error)
 		return pkgs, nil
 	}
 
-	out, _, _, _ := backend.RunLocaleCmd(ctx, nil, "zypper", "--non-interactive", "--no-refresh", "--xmlout", "se", "-i", "-t", "package")
+	out, _, _, _ := p.runZypper(ctx, nil, "--non-interactive", "--no-refresh", "--xmlout", "se", "-i", "-t", "package")
 	return parseZypperSearch(out, nil)
 }
 
@@ -141,8 +181,13 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 	if !p.Available(ctx) {
 		return nil, nil
 	}
-	out, _, _, _ := backend.RunLocaleCmd(ctx, nil, "zypper", "--non-interactive", "--no-refresh", "--xmlout", "lu")
+	out, stderr, code, err := p.runZypper(ctx, nil, "--non-interactive", "--no-refresh", "--xmlout", "lu")
 	if !strings.Contains(out, "<update-status") {
+		if err != nil && code != 0 {
+			if detail := zypperErrorDetail(out, stderr); detail != "" {
+				return nil, fmt.Errorf("zypper lu failed: %s (%w)", detail, err)
+			}
+		}
 		return nil, nil
 	}
 	return parseZypperUpdates(out)
@@ -150,12 +195,12 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 
 func (p *Provider) Inspect(ctx context.Context, key backend.PkgKey) (backend.Package, error) {
 	base := backend.Package{Key: key}
-	out, _, code, _ := backend.RunLocaleCmd(ctx, nil, "zypper", "--non-interactive", "--no-refresh", "info", key.Name)
+	out, _, code, _ := p.runZypper(ctx, nil, "--non-interactive", "--no-refresh", "info", key.Name)
 	if (code == 0 || code == 106) && strings.TrimSpace(out) != "" {
 		base = parseZypperInfo(out, base)
 	}
 	if p.opts.Caps.HasRpm {
-		if qOut, _, qCode, _ := backend.RunLocaleCmd(ctx, nil, "rpm", "-q", "--qf",
+		if qOut, _, qCode, _ := p.opts.RunCmd(ctx, nil, "rpm", "-q", "--qf",
 			"%{EVR}\t%{SIZE}\t%{ARCH}\t%{LICENSE}\t%{URL}\t%{PACKAGER}\t%{SUMMARY}\n", key.Name); qCode == 0 {
 			parts := strings.SplitN(strings.TrimSpace(qOut), "\t", 7)
 			if len(parts) >= 2 {
@@ -185,7 +230,7 @@ func (p *Provider) Inspect(ctx context.Context, key backend.PkgKey) (backend.Pac
 				base.DetailLoaded = true
 			}
 		}
-		if lOut, _, lCode, _ := backend.RunLocaleCmd(ctx, nil, "rpm", "-ql", key.Name); lCode == 0 {
+		if lOut, _, lCode, _ := p.opts.RunCmd(ctx, nil, "rpm", "-ql", key.Name); lCode == 0 {
 			base.FileCount, base.Binaries = backend.ParseInstalledFileList(lOut)
 		}
 	}
@@ -328,27 +373,59 @@ func (p *Provider) BuildSystemUpgrade(interactive bool) ([]backend.CommandSpec, 
 	}}, nil
 }
 
-func (p *Provider) BuildCleanupOrphans(_ []string, interactive bool) ([]backend.CommandSpec, error) {
+func (p *Provider) BuildCleanupOrphans(pkgs []string, interactive bool) ([]backend.CommandSpec, error) {
+	targets := append([]string(nil), pkgs...)
+	if len(targets) == 0 {
+		out, _, _, _ := p.runZypper(context.Background(), nil, "--non-interactive", "--no-refresh", "packages", "--unneeded")
+		for _, line := range strings.Split(out, "\n") {
+			fields := strings.Split(line, "|")
+			if len(fields) >= 3 {
+				st := strings.TrimSpace(fields[0])
+				if st == "i" || st == "i+" {
+					if name := strings.TrimSpace(fields[2]); name != "" {
+						targets = append(targets, name)
+					}
+				}
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("no unneeded Zypper packages found")
+	}
 	var args []string
 	if !interactive {
 		args = append(args, "--non-interactive")
 	}
-	args = append(args, "packages", "--unneeded")
+	args = append(args, "remove", "--clean-deps")
+	if !interactive {
+		args = append(args, "-y")
+	}
+	args = append(args, targets...)
 	return []backend.CommandSpec{{
 		Name:        "zypper",
 		Args:        args,
-		NeedsRoot:   false,
-		Description: "List unneeded Zypper packages",
+		NeedsRoot:   os.Geteuid() != 0,
+		Description: fmt.Sprintf("Remove %d unneeded Zypper package(s)", len(targets)),
 		AllowCancel: true,
 	}}, nil
 }
 
-func (p *Provider) BuildCleanupCache(_ bool) ([]backend.CommandSpec, error) {
+func (p *Provider) BuildCleanupCache(interactive bool) ([]backend.CommandSpec, error) {
+	return p.BuildCleanupCacheMode(backend.CacheCleanSmart, interactive)
+}
+
+func (p *Provider) BuildCleanupCacheMode(mode backend.CacheCleanMode, _ bool) ([]backend.CommandSpec, error) {
+	args := []string{"--non-interactive", "clean"}
+	desc := "Clean Zypper package cache"
+	if mode == backend.CacheCleanFull {
+		args = append(args, "--all")
+		desc = "Purge all Zypper package & metadata caches (zypper clean --all)"
+	}
 	return []backend.CommandSpec{{
 		Name:        "zypper",
-		Args:        []string{"--non-interactive", "clean"},
+		Args:        args,
 		NeedsRoot:   os.Geteuid() != 0,
-		Description: "Clean Zypper package cache",
+		Description: desc,
 		AllowCancel: true,
 	}}, nil
 }
@@ -385,7 +462,7 @@ func (p *Provider) ProtectedPackages(ctx context.Context) (map[string]string, er
 	}
 	if p.opts.Caps.HasRpm {
 		if k := backend.RunningKernelRelease(); k != "" {
-			kOut, _, kCode, _ := backend.RunLocaleCmd(ctx, nil, "rpm", "-qf", "--qf", "%{NAME}\n", filepath.Join("/usr/lib/modules", k))
+			kOut, _, kCode, _ := p.opts.RunCmd(ctx, nil, "rpm", "-qf", "--qf", "%{NAME}\n", filepath.Join("/usr/lib/modules", k))
 			if kCode == 0 {
 				for name := range backend.ParseNameLines(kOut) {
 					out[name] = "Active running kernel (" + k + ")"
@@ -397,9 +474,9 @@ func (p *Provider) ProtectedPackages(ctx context.Context) (map[string]string, er
 }
 
 func (p *Provider) ListRepos(ctx context.Context) ([]backend.RepoInfo, error) {
-	out, stderr, code, err := backend.RunLocaleCmd(ctx, nil, "zypper", "--non-interactive", "--xmlout", "lr", "-P")
+	out, stderr, code, err := p.runZypper(ctx, nil, "--non-interactive", "--xmlout", "lr", "-P")
 	if err != nil && code != 0 && !strings.Contains(out, "<repo-list") {
-		return nil, fmt.Errorf("zypper lr failed: %s (%w)", strings.TrimSpace(stderr), err)
+		return nil, fmt.Errorf("zypper lr failed: %s (%w)", zypperErrorDetail(out, stderr), err)
 	}
 	return parseZypperRepos(out)
 }
@@ -433,7 +510,7 @@ func (p *Provider) ApplyReorder(ctx context.Context, diff backend.RepoChangeDiff
 	for i, id := range diff.NewOrder {
 		prio := strconv.Itoa((i + 1) * 10)
 		args := []string{"--non-interactive", "mr", "-p", prio, id}
-		_, stderr, code, err := backend.RunElevatedLocaleCmd(ctx, nil, "zypper", args...)
+		_, stderr, code, err := p.runZypperElevated(ctx, nil, args...)
 		if err != nil || code != 0 {
 			return fmt.Errorf("zypper mr %s failed: %s", id, strings.TrimSpace(stderr))
 		}

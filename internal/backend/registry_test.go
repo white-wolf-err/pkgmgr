@@ -2,6 +2,8 @@ package backend
 
 import (
 	"context"
+	"errors"
+	"os"
 	"strings"
 	"testing"
 )
@@ -10,6 +12,9 @@ type stubProvider struct {
 	id             string
 	name           string
 	available      bool
+	availErr       error
+	instErr        error
+	updErr         error
 	avail          []Package
 	installed      []Package
 	updates        []UpdateItem
@@ -18,6 +23,11 @@ type stubProvider struct {
 	buildSpecs     []CommandSpec
 	sysSpecs       []CommandSpec
 	reinstallSpecs []CommandSpec
+	orphanSpecs    []CommandSpec
+	orphanErr      error
+	cacheSmart     []CommandSpec
+	cacheFull      []CommandSpec
+	cacheErr       error
 	hasPkgs        map[string]bool
 	helperPref     string
 }
@@ -28,12 +38,21 @@ func (s *stubProvider) Available(context.Context) bool {
 	return s.available
 }
 func (s *stubProvider) ListAvailable(context.Context) ([]Package, error) {
+	if s.availErr != nil {
+		return nil, s.availErr
+	}
 	return s.avail, nil
 }
 func (s *stubProvider) ListInstalled(context.Context) ([]Package, error) {
+	if s.instErr != nil {
+		return nil, s.instErr
+	}
 	return s.installed, nil
 }
 func (s *stubProvider) ListUpdates(context.Context) ([]UpdateItem, error) {
+	if s.updErr != nil {
+		return nil, s.updErr
+	}
 	return s.updates, nil
 }
 func (s *stubProvider) Inspect(_ context.Context, _ PkgKey) (Package, error) {
@@ -48,11 +67,29 @@ func (s *stubProvider) BuildTx([]TxAction, bool, bool) ([]CommandSpec, error) {
 func (s *stubProvider) BuildSystemUpgrade(bool) ([]CommandSpec, error) {
 	return s.sysSpecs, nil
 }
-func (s *stubProvider) BuildCleanupOrphans([]string, bool) ([]CommandSpec, error) {
-	return nil, nil
+func (s *stubProvider) BuildCleanupOrphans(pkgs []string, _ bool) ([]CommandSpec, error) {
+	if s.orphanErr != nil {
+		return nil, s.orphanErr
+	}
+	if len(s.orphanSpecs) > 0 {
+		return s.orphanSpecs, nil
+	}
+	if len(pkgs) == 0 {
+		return nil, nil
+	}
+	return []CommandSpec{{Name: s.id, Args: append([]string{"orphans"}, pkgs...)}}, nil
 }
-func (s *stubProvider) BuildCleanupCache(bool) ([]CommandSpec, error) {
-	return nil, nil
+func (s *stubProvider) BuildCleanupCache(interactive bool) ([]CommandSpec, error) {
+	return s.BuildCleanupCacheMode(CacheCleanSmart, interactive)
+}
+func (s *stubProvider) BuildCleanupCacheMode(mode CacheCleanMode, _ bool) ([]CommandSpec, error) {
+	if s.cacheErr != nil {
+		return nil, s.cacheErr
+	}
+	if mode == CacheCleanFull && len(s.cacheFull) > 0 {
+		return s.cacheFull, nil
+	}
+	return s.cacheSmart, nil
 }
 func (s *stubProvider) BuildReinstall(pkgs []string, _ bool) ([]CommandSpec, error) {
 	if len(s.reinstallSpecs) > 0 {
@@ -258,5 +295,252 @@ func TestMultiProviderBuildReinstallAllSkipsForeignAndExtras(t *testing.T) {
 	}
 	if len(specs) != 1 || specs[0].CommandLine() != "pacman reinstall bash jq" {
 		t.Fatalf("unexpected reinstall specs: %+v", specs)
+	}
+}
+
+func TestMultiProviderCleanupSourcesModesAndOrphans(t *testing.T) {
+	ctx := context.Background()
+	pac := &stubProvider{
+		id:          "pacman",
+		name:        "Pacman",
+		available:   true,
+		orphanSpecs: []CommandSpec{{Name: "pacman", Args: []string{"-Rns", "--noconfirm", "libunused"}}},
+		cacheSmart:  []CommandSpec{{Name: "paccache", Args: []string{"-rk2"}}},
+		cacheFull:   []CommandSpec{{Name: "pacman", Args: []string{"-Scc"}, AutoConfirmPrompts: true}},
+	}
+	aur := &stubProvider{
+		id:          "aur",
+		name:        "AUR",
+		available:   true,
+		orphanSpecs: []CommandSpec{{Name: "yay", Args: []string{"-Yc", "--noconfirm"}}},
+		cacheSmart:  []CommandSpec{{Name: "yay", Args: []string{"-Sc", "--aur", "--noconfirm"}}},
+		cacheFull:   []CommandSpec{{Name: "yay", Args: []string{"-Scc", "--aur", "--noconfirm"}}},
+	}
+	fp := &stubProvider{
+		id:          "flatpak",
+		name:        "Flatpak",
+		available:   true,
+		orphanSpecs: []CommandSpec{{Name: "flatpak", Args: []string{"uninstall", "--unused", "--user", "--noninteractive", "-y"}}},
+		cacheSmart:  []CommandSpec{{Name: "flatpak", Args: []string{"uninstall", "--unused", "--user", "--noninteractive", "-y"}}},
+		cacheFull:   []CommandSpec{{Name: "flatpak", Args: []string{"uninstall", "--unused", "--user", "--noninteractive", "-y"}}},
+	}
+	sn := &stubProvider{
+		id:         "snap",
+		name:       "Snap",
+		available:  true,
+		orphanErr:  context.DeadlineExceeded,
+		cacheSmart: []CommandSpec{{Name: "snap", Args: []string{"remove", "firefox", "--revision=5134"}}},
+		cacheFull:  []CommandSpec{{Name: "snap", Args: []string{"remove", "firefox", "--revision=5134"}}},
+	}
+
+	mp := NewMultiProvider(pac, aur, fp, sn)
+	sources := mp.CleanupSources(ctx)
+	if len(sources) != 5 || sources[0] != "all" || sources[1] != "pacman" || sources[2] != "aur" || sources[3] != "flatpak" || sources[4] != "snap" {
+		t.Fatalf("unexpected CleanupSources: %v", sources)
+	}
+
+	// 1. All sources cache smart & full aggregate across pacman, aur, flatpak, and snap.
+	smartAll, err := mp.BuildCleanupCacheForSource(ctx, "all", CacheCleanSmart, false)
+	if err != nil || len(smartAll) != 4 {
+		t.Fatalf("expected 4 smart cache commands across backends, got %+v err=%v", smartAll, err)
+	}
+	fullAll, err := mp.BuildCleanupCacheForSource(ctx, "all", CacheCleanFull, false)
+	if err != nil || len(fullAll) != 4 || fullAll[0].Name != "pacman" || !fullAll[0].AutoConfirmPrompts {
+		t.Fatalf("expected 4 full cache commands across backends, got %+v err=%v", fullAll, err)
+	}
+
+	// 2. Single-source cache cleanup targets only AUR or Snap.
+	aurFull, err := mp.BuildCleanupCacheForSource(ctx, "aur", CacheCleanFull, false)
+	if err != nil || len(aurFull) != 1 || aurFull[0].Name != "yay" {
+		t.Fatalf("expected AUR-only cache clean, got %+v err=%v", aurFull, err)
+	}
+
+	// 3. Orphans "all" with empty native orphans runs Flatpak only (skips pacman & yay sudo prompt).
+	orphEmptyNative, err := mp.BuildCleanupOrphansForSource(ctx, "all", nil, false)
+	if err != nil || len(orphEmptyNative) != 1 || orphEmptyNative[0].Name != "flatpak" {
+		t.Fatalf("expected only flatpak unused runtimes when native orphans empty, got %+v err=%v", orphEmptyNative, err)
+	}
+
+	// 4. Orphans "all" with native orphans runs pacman + flatpak (skipping duplicate yay -Yc & snap).
+	orphBoth, err := mp.BuildCleanupOrphansForSource(ctx, "all", []string{"libunused"}, false)
+	if err != nil || len(orphBoth) != 2 || orphBoth[0].Name != "pacman" || orphBoth[1].Name != "flatpak" {
+		t.Fatalf("expected pacman + flatpak orphan specs, got %+v err=%v", orphBoth, err)
+	}
+
+	// 5. Orphans scoped to "aur" explicitly runs yay -Yc.
+	orphAUR, err := mp.BuildCleanupOrphansForSource(ctx, "aur", nil, false)
+	if err != nil || len(orphAUR) != 1 || orphAUR[0].Name != "yay" {
+		t.Fatalf("expected AUR orphan command when scoped to aur, got %+v err=%v", orphAUR, err)
+	}
+}
+
+type stubRepoManager struct {
+	repos      []RepoInfo
+	listErr    error
+	applied    [][]string
+	backups    []BackupEntry
+	rolledBack string
+}
+
+func (s *stubRepoManager) ListRepos(context.Context) ([]RepoInfo, error) {
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
+	return s.repos, nil
+}
+
+func (s *stubRepoManager) PreviewReorder(_ context.Context, orderedIDs []string) (RepoChangeDiff, error) {
+	old := make([]string, len(s.repos))
+	for i, r := range s.repos {
+		old[i] = r.ID
+	}
+	return RepoChangeDiff{
+		TargetPath:  "/etc/" + s.repos[0].Backend + ".conf",
+		UnifiedDiff: "diff " + strings.Join(orderedIDs, ","),
+		Validated:   true,
+		OldOrder:    old,
+		NewOrder:    append([]string(nil), orderedIDs...),
+		NewContent:  []byte(strings.Join(orderedIDs, "\n")),
+	}, nil
+}
+
+func (s *stubRepoManager) ApplyReorder(_ context.Context, diff RepoChangeDiff) error {
+	s.applied = append(s.applied, append([]string(nil), diff.NewOrder...))
+	return nil
+}
+
+func (s *stubRepoManager) ListBackups(context.Context) ([]BackupEntry, error) {
+	return s.backups, nil
+}
+
+func (s *stubRepoManager) RollbackBackup(_ context.Context, id string) error {
+	for _, b := range s.backups {
+		if b.ID == id {
+			s.rolledBack = id
+			return nil
+		}
+	}
+	return os.ErrNotExist
+}
+
+func TestMultiProviderSurfacesPrimaryErrorsAndMergesAURInspect(t *testing.T) {
+	ctx := context.Background()
+	boom := errors.New("primary db locked")
+	pacErr := &stubProvider{id: "pacman", name: "Pacman", available: true, availErr: boom, instErr: boom, updErr: boom}
+	fp := &stubProvider{id: "flatpak", name: "Flatpak", available: true, avail: []Package{{Key: PkgKey{Backend: "flatpak", Name: "app"}}}}
+	mpErr := NewMultiProvider(pacErr, fp)
+
+	if _, err := mpErr.ListAvailable(ctx); !errors.Is(err, boom) {
+		t.Fatalf("expected primary ListAvailable error surfaced even with extras, got %v", err)
+	}
+	if _, err := mpErr.ListInstalled(ctx); !errors.Is(err, boom) {
+		t.Fatalf("expected primary ListInstalled error surfaced even with extras, got %v", err)
+	}
+	if _, err := mpErr.ListUpdates(ctx); !errors.Is(err, boom) {
+		t.Fatalf("expected primary ListUpdates error surfaced even with extras, got %v", err)
+	}
+	if _, _, _, _, _, err := mpErr.SyncAllFast(ctx, nil); !errors.Is(err, boom) {
+		t.Fatalf("expected primary SyncAllFast error surfaced even with extras, got %v", err)
+	}
+
+	pacInspect := &stubProvider{
+		id:        "pacman",
+		name:      "Pacman",
+		available: true,
+		inspectPkg: Package{
+			Key:           PkgKey{Backend: "pacman", Scope: "system", Name: "yay-bin"},
+			Installed:     true,
+			Architecture:  "x86_64",
+			BuildDate:     "2026-12-01",
+			InstalledSize: 123456,
+			Packager:      "Local Builder",
+			SHA256Sum:     "deadbeef",
+			Signatures:    "None",
+			Foreign:       true,
+			FileCount:     8,
+		},
+	}
+	aurInspect := &stubProvider{
+		id:        "aur",
+		name:      "AUR",
+		available: true,
+		inspectPkg: Package{
+			Key:          PkgKey{Backend: "aur", Repo: "aur", Scope: "system", Name: "yay-bin"},
+			Version:      "13.1.0-1",
+			Maintainer:   "jguer",
+			DetailLoaded: true,
+		},
+	}
+	mp := NewMultiProvider(pacInspect, aurInspect)
+	merged, err := mp.Inspect(ctx, PkgKey{Backend: "aur", Repo: "aur", Scope: "system", Name: "yay-bin"})
+	if err != nil {
+		t.Fatalf("Inspect failed: %v", err)
+	}
+	if merged.Architecture != "x86_64" || merged.BuildDate != "2026-12-01" || merged.InstalledSize != 123456 ||
+		merged.Packager != "Local Builder" || merged.SHA256Sum != "deadbeef" || merged.Signatures != "None" || !merged.Foreign {
+		t.Fatalf("Inspect did not preserve all local pacman fields: %+v", merged)
+	}
+}
+
+func TestMultiRepoManagerSkipsUnchangedManagersAndAggregatesBackups(t *testing.T) {
+	ctx := context.Background()
+	rmPrimary := &stubRepoManager{
+		repos: []RepoInfo{
+			{ID: "core", Backend: "pacman"},
+			{ID: "extra", Backend: "pacman"},
+		},
+		backups: []BackupEntry{{ID: "bk-pac-1", TargetPath: "/etc/pacman.conf"}},
+	}
+	rmFlatpak := &stubRepoManager{
+		repos: []RepoInfo{
+			{ID: "flathub (user)", Backend: "flatpak"},
+			{ID: "fedora (system)", Backend: "flatpak"},
+		},
+		backups: []BackupEntry{{ID: "bk-fp-1", TargetPath: "flatpak-remotes"}},
+	}
+
+	mrm := NewMultiRepoManager(rmPrimary, rmFlatpak)
+	// Only reorder pacman repos; flatpak stays [flathub (user), fedora (system)].
+	diff, err := mrm.PreviewReorder(ctx, []string{"extra", "core", "flathub (user)", "fedora (system)"})
+	if err != nil {
+		t.Fatalf("PreviewReorder failed: %v", err)
+	}
+	if diff.TargetPath != "/etc/pacman.conf" || strings.Contains(diff.UnifiedDiff, "flathub") {
+		t.Fatalf("expected only pacman diff when flatpak unchanged, got %+v", diff)
+	}
+	if err := mrm.ApplyReorder(ctx, diff); err != nil {
+		t.Fatalf("ApplyReorder failed: %v", err)
+	}
+	if len(rmPrimary.applied) != 1 || len(rmFlatpak.applied) != 0 {
+		t.Fatalf("expected only pacman applied; got pacman=%v flatpak=%v", rmPrimary.applied, rmFlatpak.applied)
+	}
+
+	// Only reorder flatpak repos; pacman stays [core, extra].
+	diffFP, err := mrm.PreviewReorder(ctx, []string{"core", "extra", "fedora (system)", "flathub (user)"})
+	if err != nil {
+		t.Fatalf("PreviewReorder flatpak failed: %v", err)
+	}
+	if diffFP.TargetPath != "/etc/flatpak.conf" || strings.Contains(diffFP.UnifiedDiff, "extra,core") {
+		t.Fatalf("expected only flatpak TargetPath/diff when pacman unchanged, got %+v", diffFP)
+	}
+	if err := mrm.ApplyReorder(ctx, diffFP); err != nil {
+		t.Fatalf("ApplyReorder flatpak failed: %v", err)
+	}
+	if len(rmPrimary.applied) != 1 || len(rmFlatpak.applied) != 1 {
+		t.Fatalf("expected flatpak applied once; got pacman=%v flatpak=%v", rmPrimary.applied, rmFlatpak.applied)
+	}
+
+	bks, err := mrm.ListBackups(ctx)
+	if err != nil || len(bks) != 2 {
+		t.Fatalf("expected aggregated backups, got %+v err=%v", bks, err)
+	}
+	if err := mrm.RollbackBackup(ctx, "bk-fp-1"); err != nil || rmFlatpak.rolledBack != "bk-fp-1" {
+		t.Fatalf("expected RollbackBackup routed to flatpak manager, err=%v", err)
+	}
+
+	rmErr := &stubRepoManager{listErr: errors.New("repo list failed")}
+	mrmErr := NewMultiRepoManager(rmErr, rmFlatpak)
+	if _, err := mrmErr.ListRepos(ctx); err == nil {
+		t.Fatalf("expected primary RepoManager ListRepos error surfaced even when second manager exists")
 	}
 }

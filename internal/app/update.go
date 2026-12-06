@@ -12,15 +12,15 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/white-wolf-err/pkgmgr/internal/appmeta"
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/cache"
-	"github.com/white-wolf-err/pkgmgr/internal/config"
-	"github.com/white-wolf-err/pkgmgr/internal/runner"
-	"github.com/white-wolf-err/pkgmgr/internal/search"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/components"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/modals"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/views"
+	"github.com/white-wolf-err/rig/internal/appmeta"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/cache"
+	"github.com/white-wolf-err/rig/internal/config"
+	"github.com/white-wolf-err/rig/internal/runner"
+	"github.com/white-wolf-err/rig/internal/search"
+	"github.com/white-wolf-err/rig/internal/ui/components"
+	"github.com/white-wolf-err/rig/internal/ui/modals"
+	"github.com/white-wolf-err/rig/internal/ui/views"
 )
 
 // Async Bubble Tea messages.
@@ -81,6 +81,7 @@ type repoAppliedMsg struct {
 	command  string
 	targets  []string
 	packages []string
+	newOrder []string
 	msg      string
 	err      error
 }
@@ -106,9 +107,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		inW := m.searchInputWidth(m.width)
-		m.installInput.SetWidth(inW)
-		m.removeInput.SetWidth(inW)
+		m.syncInputWidths()
 		m.updateListLengthsAndClamp()
 		if m.interactiveSess != nil {
 			_, _, cols, rows, _, _ := modals.InteractiveModalDims(m.width, m.height)
@@ -363,6 +362,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.sudoRetryCount = 0
 		m.modal = ModalNone
 		m.statusMsg = msg.msg
+		if len(msg.newOrder) > 0 {
+			m.cfg.Priorities.PacmanRepoOrder = append([]string(nil), msg.newOrder...)
+		}
 		m.origRepoOrder = make([]string, len(m.repos))
 		for i, r := range m.repos {
 			m.origRepoOrder[i] = r.ID
@@ -503,6 +505,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m.switchTab(components.TabID((int(m.activeTab) + 1) % 4))
 		case "T":
 			return m.switchTab(components.TabID((int(m.activeTab) + 3) % 4))
+		case "esc":
+			return m, nil
 		}
 	}
 
@@ -516,10 +520,6 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Quit
 	case "esc":
-		if m.pendingG {
-			m.pendingG = false
-			return m, nil
-		}
 		if m.activeTab == components.TabInstall {
 			if m.installInput.Value() != "" {
 				m.installInput.SetValue("")
@@ -542,6 +542,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "?":
+		m.helpScroll = 0
 		m.modal = ModalHelp
 		return m, nil
 	case "s":
@@ -564,6 +565,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "v":
 		m.cycleVariant(1)
 		_ = config.Save(m.configPath, m.cfg)
+		m.syncInputWidths()
 		m.updateListLengthsAndClamp()
 		m.statusMsg = "Layout: " + string(m.cfg.General.UIVariant)
 		return m, nil
@@ -662,10 +664,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "c":
-		if m.activeTab == components.TabRemove || m.activeTab == components.TabUpdates {
-			m.cleanupCur = 0
-			m.modal = ModalCleanup
-		}
+		m.cleanupCur = 0
+		m.cleanupScopes = m.cleanupScopeList()
+		m.cleanupScopeIdx = 0
+		m.modal = ModalCleanup
 		return m, nil
 	case "enter":
 		return m.handlePrimaryEnter()
@@ -742,8 +744,22 @@ func (m Model) handleSearchInputKey(msg tea.KeyPressMsg, key string) (tea.Model,
 func (m Model) handleModalKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.Cmd) {
 	switch m.modal {
 	case ModalHelp:
-		if key == "esc" || key == "?" || key == "q" || key == "enter" {
+		maxS := modals.HelpMaxScroll(max(40, m.width), max(14, m.height))
+		switch key {
+		case "esc", "?", "q", "enter":
 			m.modal = ModalNone
+		case "j", "down":
+			m.helpScroll = min(maxS, m.helpScroll+1)
+		case "k", "up":
+			m.helpScroll = max(0, m.helpScroll-1)
+		case "ctrl+d", "pgdown":
+			m.helpScroll = min(maxS, m.helpScroll+5)
+		case "ctrl+u", "pgup":
+			m.helpScroll = max(0, m.helpScroll-5)
+		case "g":
+			m.helpScroll = 0
+		case "G":
+			m.helpScroll = maxS
 		}
 		return m, nil
 
@@ -773,6 +789,7 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.C
 			m.sudoRetryCount = 0
 			m.sudoErr = ""
 			m.sudoInput.SetValue("")
+			m.clearQuickQueue()
 			return m, nil
 		case "enter":
 			if m.sudoChecking {
@@ -857,19 +874,37 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.C
 	return m, nil
 }
 
+func (m *Model) clearQuickQueue() {
+	if m.quickQueueKey != "" {
+		delete(m.queue, m.quickQueueKey)
+		m.quickQueueKey = ""
+	}
+	if m.quickSysUpgrade {
+		m.sysUpgrade = false
+		m.quickSysUpgrade = false
+	}
+}
+
 func (m Model) handleConfirmKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.Cmd) {
 	switch key {
 	case "esc":
 		m.modal = ModalNone
-		if m.quickQueueKey != "" {
-			delete(m.queue, m.quickQueueKey)
-			m.quickQueueKey = ""
-		}
-		if m.quickSysUpgrade {
-			m.sysUpgrade = false
-			m.quickSysUpgrade = false
-		}
+		m.clearQuickQueue()
 		return m, nil
+	case "tab":
+		if m.confirm.HasProtected {
+			if m.confirm.ProtectedInput.Focused() {
+				m.confirm.ProtectedInput.Blur()
+				return m, nil
+			}
+			return m, m.confirm.ProtectedInput.Focus()
+		}
+	case "b":
+		if m.confirm.OmarchyGuard {
+			m.confirm.BypassOmarchyGuard = !m.confirm.BypassOmarchyGuard
+			m.rebuildConfirmCommands()
+			return m, nil
+		}
 	case "i":
 		if !m.confirm.HasProtected || !m.confirm.ProtectedInput.Focused() {
 			m.confirm.Interactive = !m.confirm.Interactive
@@ -877,6 +912,12 @@ func (m Model) handleConfirmKey(msg tea.KeyPressMsg, key string) (tea.Model, tea
 			return m, nil
 		}
 	case "enter":
+		if m.confirm.OmarchyGuard && !m.confirm.BypassOmarchyGuard {
+			m.modal = ModalNone
+			m.clearQuickQueue()
+			m.statusMsg = "Update stopped by Omarchy hook — run 'omarchy update' (or press [b] in Confirm to bypass)"
+			return m, nil
+		}
 		if m.confirm.HasProtected && strings.TrimSpace(m.confirm.ProtectedInput.Value()) != "CONFIRM" {
 			m.confirm.ProtectedErr = "Type CONFIRM in uppercase to unlock protected package removal."
 			return m, nil
@@ -885,16 +926,18 @@ func (m Model) handleConfirmKey(msg tea.KeyPressMsg, key string) (tea.Model, tea
 		targets := stringsJoinTargets(m.confirm.Actions, m.confirm.SysUpgrade)
 		if len(m.confirm.Actions) == 0 && m.confirm.SysUpgrade {
 			m.pendingRetry = txRetryOrigin{
-				kind:           txSourceSystemUpgrade,
-				sysUpgrade:     true,
-				explicitPrefix: m.cfg.Priorities.ExplicitRepoPrefix,
+				kind:               txSourceSystemUpgrade,
+				sysUpgrade:         true,
+				explicitPrefix:     m.cfg.Priorities.ExplicitRepoPrefix,
+				bypassOmarchyGuard: m.confirm.BypassOmarchyGuard,
 			}
 		} else {
 			m.pendingRetry = txRetryOrigin{
-				kind:           txSourceConfirm,
-				actions:        append([]backend.TxAction(nil), m.confirm.Actions...),
-				sysUpgrade:     m.confirm.SysUpgrade,
-				explicitPrefix: m.cfg.Priorities.ExplicitRepoPrefix,
+				kind:               txSourceConfirm,
+				actions:            append([]backend.TxAction(nil), m.confirm.Actions...),
+				sysUpgrade:         m.confirm.SysUpgrade,
+				explicitPrefix:     m.cfg.Priorities.ExplicitRepoPrefix,
+				bypassOmarchyGuard: m.confirm.BypassOmarchyGuard,
 			}
 		}
 		if m.confirm.Interactive && !m.opts.DryRun {
@@ -994,6 +1037,7 @@ func (m *Model) cycleSetting(row, delta int) (needResort bool, needResync bool) 
 		return false, true
 	case 3:
 		m.cycleVariant(delta)
+		m.syncInputWidths()
 		m.updateListLengthsAndClamp()
 	case 4:
 		modes := []config.ThemeMode{config.ThemeTerminal, config.ThemeHighContrast, config.ThemeMono}
@@ -1035,7 +1079,7 @@ func (m *Model) cycleSetting(row, delta int) (needResort bool, needResync bool) 
 }
 
 func (m Model) handleCleanupKey(key string) (tea.Model, tea.Cmd) {
-	const numCleanupOpts = 3
+	const numCleanupOpts = 4
 	switch key {
 	case "esc", "q":
 		m.modal = ModalNone
@@ -1043,38 +1087,86 @@ func (m Model) handleCleanupKey(key string) (tea.Model, tea.Cmd) {
 		m.cleanupCur = (m.cleanupCur + 1) % numCleanupOpts
 	case "k", "up":
 		m.cleanupCur = (m.cleanupCur + numCleanupOpts - 1) % numCleanupOpts
+	case "h", "left":
+		if len(m.cleanupScopes) > 1 {
+			m.cleanupScopeIdx = (m.cleanupScopeIdx + len(m.cleanupScopes) - 1) % len(m.cleanupScopes)
+		}
+	case "l", "right":
+		if len(m.cleanupScopes) > 1 {
+			m.cleanupScopeIdx = (m.cleanupScopeIdx + 1) % len(m.cleanupScopes)
+		}
 	case "enter":
 		m.modal = ModalNone
 		interactive := m.isInteractiveDefault()
 		m.confirm.DryRun = backend.DryRunResult{}
+		scope := m.activeCleanupScope()
 		switch m.cleanupCur {
 		case 0:
-			orphans := hasPendingOrphans(m.installed)
-			specs, err := m.provider.BuildCleanupOrphans(orphans, interactive)
+			orphans := orphansForScope(m.installed, scope)
+			var (
+				specs []backend.CommandSpec
+				err   error
+			)
+			if mp, ok := m.provider.(*backend.MultiProvider); ok {
+				specs, err = mp.BuildCleanupOrphansForSource(context.Background(), scope, orphans, interactive)
+			} else {
+				specs, err = m.provider.BuildCleanupOrphans(orphans, interactive)
+			}
+			if err != nil {
+				m.statusMsg = err.Error()
+				return m, nil
+			}
+			targets := append([]string(nil), orphans...)
+			if len(targets) == 0 {
+				targets = []string{"clean-orphans"}
+			}
+			m.pendingRetry = txRetryOrigin{
+				kind:         txSourceCleanupOrphans,
+				cleanupPkgs:  append([]string(nil), orphans...),
+				cleanupScope: scope,
+			}
+			if interactive && !m.opts.DryRun {
+				return m.launchInteractive(specs, targets)
+			}
+			return m.beginNonInteractiveOrSudo(specs, targets, "tx")
+		case 1, 2:
+			mode := backend.CacheCleanSmart
+			if m.cleanupCur == 2 {
+				mode = backend.CacheCleanFull
+			}
+			var (
+				specs []backend.CommandSpec
+				err   error
+			)
+			if mp, ok := m.provider.(*backend.MultiProvider); ok {
+				specs, err = mp.BuildCleanupCacheForSource(context.Background(), scope, mode, interactive)
+			} else if dc, ok := m.provider.(backend.DeepCacheCleaner); ok {
+				specs, err = dc.BuildCleanupCacheMode(mode, interactive)
+			} else {
+				specs, err = m.provider.BuildCleanupCache(interactive)
+			}
 			if err != nil {
 				m.statusMsg = err.Error()
 				return m, nil
 			}
 			m.pendingRetry = txRetryOrigin{
-				kind:        txSourceCleanupOrphans,
-				cleanupPkgs: append([]string(nil), orphans...),
+				kind:         txSourceCleanupCache,
+				cleanupScope: scope,
+				cleanupMode:  mode,
 			}
-			if interactive && !m.opts.DryRun {
-				return m.launchInteractive(specs, orphans)
-			}
-			return m.beginNonInteractiveOrSudo(specs, orphans, "tx")
-		case 1:
-			specs, err := m.provider.BuildCleanupCache(interactive)
-			if err != nil {
-				m.statusMsg = err.Error()
-				return m, nil
-			}
-			m.pendingRetry = txRetryOrigin{kind: txSourceCleanupCache}
 			if interactive && !m.opts.DryRun {
 				return m.launchInteractive(specs, []string{"clean-cache"})
 			}
 			return m.beginNonInteractiveOrSudo(specs, []string{"clean-cache"}, "tx")
-		case 2:
+		case 3:
+			if scope == "aur" || scope == "flatpak" || scope == "snap" {
+				primaryID := primaryProviderID(m.provider)
+				if primaryID == "" {
+					primaryID = "All Sources"
+				}
+				m.statusMsg = fmt.Sprintf("Reinstall only applies to native OS packages — switch Scope to All Sources or %s.", primaryID)
+				return m, nil
+			}
 			rp, ok := m.provider.(backend.ReinstallProvider)
 			if !ok {
 				m.statusMsg = "Native package reinstallation is not supported on this backend."
@@ -1387,6 +1479,8 @@ func (m Model) openConfirmFromQueue() (tea.Model, tea.Cmd) {
 	}
 	m.confirm.Actions = actions
 	m.confirm.SysUpgrade = m.sysUpgrade
+	m.confirm.OmarchyGuard = m.caps.HasOmarchyGuard && backend.TransactionUsesArchUpgrade(primaryProviderID(m.provider), actions, m.sysUpgrade)
+	m.confirm.BypassOmarchyGuard = false
 	m.confirm.DryRun = backend.DryRunResult{}
 	m.confirm.SizeEstimate = modals.SizeEstimate{}
 	m.confirm.DryRunLoading = true
@@ -1569,17 +1663,22 @@ func findEstimatePackage(packages []backend.Package, key backend.PkgKey, version
 }
 
 func (m *Model) rebuildConfirmCommands() {
+	var cmds []backend.CommandSpec
 	if len(m.confirm.Actions) == 0 && m.confirm.SysUpgrade {
-		if cmds, err := m.provider.BuildSystemUpgrade(m.confirm.Interactive); err == nil && len(cmds) > 0 {
-			m.confirm.Commands = cmds
-			return
+		if c, err := m.provider.BuildSystemUpgrade(m.confirm.Interactive); err == nil && len(c) > 0 {
+			cmds = c
 		}
 	}
-	actions := append([]backend.TxAction(nil), m.confirm.Actions...)
-	if m.confirm.SysUpgrade {
-		actions = append(actions, backend.TxAction{Op: backend.OpSystemUpgrade})
+	if len(cmds) == 0 {
+		actions := append([]backend.TxAction(nil), m.confirm.Actions...)
+		if m.confirm.SysUpgrade {
+			actions = append(actions, backend.TxAction{Op: backend.OpSystemUpgrade})
+		}
+		cmds, _ = m.provider.BuildTx(actions, m.confirm.Interactive, m.cfg.Priorities.ExplicitRepoPrefix)
 	}
-	cmds, _ := m.provider.BuildTx(actions, m.confirm.Interactive, m.cfg.Priorities.ExplicitRepoPrefix)
+	if m.confirm.OmarchyGuard && m.confirm.BypassOmarchyGuard {
+		cmds = backend.WithOmarchyBypass(cmds)
+	}
 	m.confirm.Commands = cmds
 }
 
@@ -1598,9 +1697,19 @@ func (m Model) buildInteractiveRetrySpecs() ([]backend.CommandSpec, error) {
 			specs, err = m.provider.BuildTx(actions, true, m.pendingRetry.explicitPrefix)
 		}
 	case txSourceCleanupOrphans:
-		specs, err = m.provider.BuildCleanupOrphans(m.pendingRetry.cleanupPkgs, true)
+		if mp, ok := m.provider.(*backend.MultiProvider); ok {
+			specs, err = mp.BuildCleanupOrphansForSource(context.Background(), m.pendingRetry.cleanupScope, m.pendingRetry.cleanupPkgs, true)
+		} else {
+			specs, err = m.provider.BuildCleanupOrphans(m.pendingRetry.cleanupPkgs, true)
+		}
 	case txSourceCleanupCache:
-		specs, err = m.provider.BuildCleanupCache(true)
+		if mp, ok := m.provider.(*backend.MultiProvider); ok {
+			specs, err = mp.BuildCleanupCacheForSource(context.Background(), m.pendingRetry.cleanupScope, m.pendingRetry.cleanupMode, true)
+		} else if dc, ok := m.provider.(backend.DeepCacheCleaner); ok {
+			specs, err = dc.BuildCleanupCacheMode(m.pendingRetry.cleanupMode, true)
+		} else {
+			specs, err = m.provider.BuildCleanupCache(true)
+		}
 	case txSourceReinstallAll:
 		if rp, ok := m.provider.(backend.ReinstallProvider); ok {
 			specs, err = rp.BuildReinstall(m.pendingRetry.cleanupPkgs, true)
@@ -1616,6 +1725,9 @@ func (m Model) buildInteractiveRetrySpecs() ([]backend.CommandSpec, error) {
 	}
 	if len(specs) == 0 {
 		return nil, fmt.Errorf("no commands available to retry")
+	}
+	if m.pendingRetry.bypassOmarchyGuard {
+		specs = backend.WithOmarchyBypass(specs)
 	}
 	return specs, nil
 }
@@ -1716,19 +1828,22 @@ func (m Model) executeRepoApply() (tea.Model, tea.Cmd) {
 func (m Model) applyRepoDiffCmd() tea.Cmd {
 	diff := m.pendingDiff
 	sudoPass := m.sudoPass
+	cfgCopy := m.cfg
 	cmdDesc := fmt.Sprintf("reorder %s -> %s", strings.Join(diff.OldOrder, ","), strings.Join(diff.NewOrder, ","))
 	return func() tea.Msg {
 		ctx := backend.WithSudoPassword(context.Background(), sudoPass)
 		if err := m.repoManager.ApplyReorder(ctx, diff); err != nil {
 			return repoAppliedMsg{op: "repo_reorder", command: cmdDesc, targets: diff.NewOrder, err: err}
 		}
-		m.cfg.Priorities.PacmanRepoOrder = append([]string(nil), diff.NewOrder...)
-		_ = config.Save(m.configPath, m.cfg)
+		newOrder := append([]string(nil), diff.NewOrder...)
+		cfgCopy.Priorities.PacmanRepoOrder = newOrder
+		_ = config.Save(m.configPath, cfgCopy)
 		return repoAppliedMsg{
 			op:       "repo_reorder",
 			command:  cmdDesc,
 			targets:  diff.NewOrder,
 			packages: diff.NewOrder,
+			newOrder: newOrder,
 			msg:      "Updated repository priority order (backup saved)",
 		}
 	}
@@ -1762,6 +1877,8 @@ func inferOperationName(targets []string) string {
 			return "system_upgrade"
 		case t == "clean-cache":
 			return "cleanup_cache"
+		case t == "clean-orphans":
+			return "cleanup_orphans"
 		case strings.HasPrefix(t, "install:"):
 			hasInst = true
 		case strings.HasPrefix(t, "remove:"):
@@ -1782,6 +1899,19 @@ func inferOperationName(targets []string) string {
 	default:
 		return "transaction"
 	}
+}
+
+func countPackageTargets(targets []string) int {
+	n := 0
+	for _, t := range targets {
+		switch t {
+		case "", "system-upgrade", "clean-cache", "clean-orphans", "reinstall-all":
+			continue
+		default:
+			n++
+		}
+	}
+	return n
 }
 
 func plannedFromDryRun(dry backend.DryRunResult, targets []string) []string {
@@ -1825,11 +1955,16 @@ func (m Model) beginNonInteractiveOrSudo(specs []backend.CommandSpec, targets []
 			planned := plannedFromDryRun(m.confirm.DryRun, targets)
 			m.tracker.RecordInstant("dry_run", inferOperationName(targets), "dry_run", "dry_run", joinSpecsCmd(specs), targets, planned, true, "")
 		}
+		dryCount := len(m.confirm.DryRun.Items)
+		if dryCount == 0 {
+			dryCount = countPackageTargets(targets)
+		}
 		m.progress = modals.ProgressState{
 			Running:             false,
+			Operation:           inferOperationName(targets),
 			Phase:               "Simulated dry-run",
-			TotalPackages:       len(specs),
-			Processed:           len(specs),
+			TotalPackages:       dryCount,
+			Processed:           dryCount,
 			RawLines:            lines,
 			DryRunPreview:       true,
 			DryRunDownloadBytes: m.confirm.DryRun.NetDownloadBytes,
@@ -1849,6 +1984,7 @@ func (m Model) beginNonInteractiveOrSudo(specs []backend.CommandSpec, targets []
 		CheckLock(context.Context) backend.LockInfo
 	}); ok {
 		if lock := archP.CheckLock(context.Background()); lock.Locked {
+			m.clearQuickQueue()
 			m.statusMsg = lock.Summary()
 			return m, nil
 		}
@@ -1870,7 +2006,7 @@ func (m Model) launchNonInteractive(specs []backend.CommandSpec, targets []strin
 	planned := plannedFromDryRun(m.confirm.DryRun, targets)
 	totalPkgs := len(m.confirm.DryRun.Items)
 	if totalPkgs == 0 {
-		totalPkgs = len(targets)
+		totalPkgs = countPackageTargets(targets)
 	}
 
 	forceCh := make(chan struct{})
@@ -1891,6 +2027,7 @@ func (m Model) launchNonInteractive(specs []backend.CommandSpec, targets []strin
 	m.progressCh = ch
 	m.progress = modals.ProgressState{
 		Running:             true,
+		Operation:           opName,
 		Phase:               "Preparing transaction",
 		TotalPackages:       totalPkgs,
 		Spinner:             m.progress.Spinner,
@@ -1923,6 +2060,7 @@ func (m Model) launchInteractive(specs []backend.CommandSpec, targets []string) 
 		CheckLock(context.Context) backend.LockInfo
 	}); ok {
 		if lock := archP.CheckLock(context.Background()); lock.Locked {
+			m.clearQuickQueue()
 			m.statusMsg = lock.Summary()
 			return m, nil
 		}
@@ -2037,34 +2175,29 @@ func (m Model) handleInteractiveModalKey(msg tea.KeyPressMsg, key string) (tea.M
 		}
 	}
 
+	maxScroll := modals.InteractiveModalMaxScroll(m.theme, modals.InteractiveModalState{
+		Viewport:            m.interactiveSess.Viewport(0),
+		Running:             false,
+		Result:              m.ptyResult,
+		DryRunDownloadBytes: m.confirm.DryRun.NetDownloadBytes,
+		DryRunDeltaBytes:    m.confirm.DryRun.NetInstalledDeltaBytes,
+		DryRunItems:         m.confirm.DryRun.Items,
+	}, max(40, m.width), max(14, m.height))
+
 	switch key {
 	case "j", "down":
 		m.ptyScroll = max(0, m.ptyScroll-1)
 	case "k", "up":
-		vp := m.interactiveSess.Viewport(m.ptyScroll)
-		m.ptyScroll = min(vp.MaxScroll, m.ptyScroll+1)
+		m.ptyScroll = min(maxScroll, m.ptyScroll+1)
 	case "pgup", "ctrl+u":
-		vp := m.interactiveSess.Viewport(m.ptyScroll)
-		m.ptyScroll = min(vp.MaxScroll, m.ptyScroll+halfPage)
+		m.ptyScroll = min(maxScroll, m.ptyScroll+halfPage)
 	case "pgdown", "ctrl+d":
 		m.ptyScroll = max(0, m.ptyScroll-halfPage)
 	case "g":
-		vp := m.interactiveSess.Viewport(m.ptyScroll)
-		m.ptyScroll = vp.MaxScroll
+		m.ptyScroll = maxScroll
 	case "G":
 		m.ptyScroll = 0
-	case "enter", "esc", "q":
-		m.interactiveSess.Close()
-		m.interactiveSess = nil
-		m.ptyResult = nil
-		m.ptyScroll = 0
-		m.ptySummary = ""
-		m.modal = ModalNone
-		m.quickQueueKey = ""
-		m.quickSysUpgrade = false
-		m.pruneStaleQueue()
-		return m, m.inspectSelectedCmd()
-	case "ctrl+c":
+	case "enter", "esc", "q", "ctrl+c":
 		m.interactiveSess.Close()
 		m.interactiveSess = nil
 		m.ptyResult = nil
@@ -2106,7 +2239,14 @@ func (m *Model) applyProgressEvent(ev runner.ProgressEvent) {
 			m.progress.TotalPackages = ev.Total
 		}
 	case runner.EventDownload:
-		m.progress.Downloaded++
+		if ev.Total > 0 && m.progress.TotalPackages == 0 {
+			m.progress.TotalPackages = ev.Total
+		}
+		if ev.Current > 0 {
+			m.progress.Downloaded = ev.Current
+		} else {
+			m.progress.Downloaded++
+		}
 		if m.progress.TotalPackages > 0 && m.progress.Downloaded > m.progress.TotalPackages {
 			m.progress.Downloaded = m.progress.TotalPackages
 		}

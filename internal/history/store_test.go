@@ -106,4 +106,42 @@ func TestTrackerLogsOperationsInterruptsAndCrashRecovery(t *testing.T) {
 	if !strings.Contains(human, "[TERMINATED]") || !strings.Contains(human, "installing:jq") || !strings.Contains(human, "SIGHUP") {
 		t.Fatalf("unexpected operations.log content:\n%s", human)
 	}
+
+	// 3. Verify SetSkipActiveRun(true) preserves an existing live session's active_run.json
+	// while still logging dry-run session_start/session_end records.
+	liveMarker := ActiveRunState{
+		PID:       os.Getpid(),
+		SessionID: "sess-live",
+		Event:     "session_start",
+		Operation: "session",
+		Mode:      "non_interactive",
+	}
+	if err := store.WriteActiveRun(liveMarker); err != nil {
+		t.Fatal(err)
+	}
+	dryTracker := NewTracker(store)
+	dryTracker.SetSkipActiveRun(true)
+	dryTracker.BeginSession("non_interactive+dry-run", "--dry-run")
+	dryTracker.EndSession("closed", "", "")
+	if _, err := os.Stat(store.ActiveRunPath()); err != nil {
+		t.Fatalf("dry-run session must not remove live active_run.json: %v", err)
+	}
+	_ = store.ClearActiveRun()
+
+	// 4. Verify concurrent FinishOperation + EndSession never leaves a stale active_run.json.
+	for i := 0; i < 20; i++ {
+		ct := NewTracker(store)
+		ct.BeginSession("non_interactive", "race-test")
+		rid := ct.BeginOperation("install", "non_interactive", "pacman -S jq", nil, nil, nil)
+		done := make(chan struct{})
+		go func() {
+			ct.FinishOperation(rid, "success", true, 0, "", "", nil)
+			close(done)
+		}()
+		ct.EndSession("terminated", "SIGHUP", "closed")
+		<-done
+		if _, err := os.Stat(store.ActiveRunPath()); !os.IsNotExist(err) {
+			t.Fatalf("expected active_run.json cleared after EndSession, stat err=%v", err)
+		}
+	}
 }

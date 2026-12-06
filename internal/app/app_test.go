@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -15,16 +16,18 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/exp/teatest/v2"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/cache"
-	"github.com/white-wolf-err/pkgmgr/internal/config"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
-	"github.com/white-wolf-err/pkgmgr/internal/runner"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/components"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/theme"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/cache"
+	"github.com/white-wolf-err/rig/internal/config"
+	"github.com/white-wolf-err/rig/internal/history"
+	"github.com/white-wolf-err/rig/internal/runner"
+	"github.com/white-wolf-err/rig/internal/ui/components"
+	"github.com/white-wolf-err/rig/internal/ui/theme"
 )
 
 type fakeBackend struct {
+	id        string
+	name      string
 	available []backend.Package
 	installed []backend.Package
 	updates   []backend.UpdateItem
@@ -32,8 +35,18 @@ type fakeBackend struct {
 	backups   []backend.BackupEntry
 }
 
-func (f *fakeBackend) ID() string                     { return "pacman" }
-func (f *fakeBackend) DisplayName() string            { return "Pacman" }
+func (f *fakeBackend) ID() string {
+	if f.id != "" {
+		return f.id
+	}
+	return "pacman"
+}
+func (f *fakeBackend) DisplayName() string {
+	if f.name != "" {
+		return f.name
+	}
+	return "Pacman"
+}
 func (f *fakeBackend) Available(context.Context) bool { return true }
 
 func (f *fakeBackend) ListAvailable(context.Context) ([]backend.Package, error) {
@@ -111,6 +124,13 @@ func (f *fakeBackend) BuildCleanupOrphans(pkgs []string, interactive bool) ([]ba
 }
 
 func (f *fakeBackend) BuildCleanupCache(interactive bool) ([]backend.CommandSpec, error) {
+	return f.BuildCleanupCacheMode(backend.CacheCleanSmart, interactive)
+}
+
+func (f *fakeBackend) BuildCleanupCacheMode(mode backend.CacheCleanMode, interactive bool) ([]backend.CommandSpec, error) {
+	if mode == backend.CacheCleanFull {
+		return []backend.CommandSpec{{Name: "pacman", Args: []string{"-Scc"}, AutoConfirmPrompts: !interactive}}, nil
+	}
 	if !interactive {
 		return []backend.CommandSpec{{Name: "paccache", Args: []string{"-rk2", "-y"}}}, nil
 	}
@@ -357,7 +377,7 @@ func TestLayoutDimensionsInvariant(t *testing.T) {
 		},
 	}
 
-	dumpDir := os.Getenv("PKGMGR_DUMP_DIR")
+	dumpDir := os.Getenv("RIG_DUMP_DIR")
 	for _, variant := range config.UIVariants {
 		for _, sz := range [][2]int{{160, 44}, {130, 30}, {100, 40}, {96, 26}, {48, 48}, {48, 18}} {
 			cfg := config.Default()
@@ -904,8 +924,8 @@ func TestCleanupModalIncludesReinstallAll(t *testing.T) {
 	tm.Type("c")
 	waitOutputContainsAll(t, tm, "System Cleanup", "Reinstall All Native Packages")
 
-	// Move down twice to option 2 and press Enter (in DryRun mode).
-	tm.Type("jj")
+	// Move down three times to option 3 (Reinstall All Native Packages) and press Enter (in DryRun mode).
+	tm.Type("jjj")
 	tm.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	waitOutputContainsAll(t, tm, "[DRY-RUN]", "pacman -S")
 	tm.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
@@ -1092,6 +1112,87 @@ func TestInteractiveRetryRebuildsSpecsWithoutNoConfirm(t *testing.T) {
 		t.Fatalf("buildInteractiveRetrySpecs ReinstallAll failed: %v", err)
 	}
 	assertNoNonInteractiveFlags(t, reinstallSpecs)
+
+	m.pendingRetry = txRetryOrigin{
+		kind:         txSourceCleanupCache,
+		cleanupScope: "all",
+		cleanupMode:  backend.CacheCleanFull,
+	}
+	fullCacheRetry, err := m.buildInteractiveRetrySpecs()
+	if err != nil || len(fullCacheRetry) != 1 || !strings.Contains(fullCacheRetry[0].CommandLine(), "pacman -Scc") {
+		t.Fatalf("expected buildInteractiveRetrySpecs CleanupCache to preserve CacheCleanFull, got %+v err=%v", fullCacheRetry, err)
+	}
+}
+
+func TestCleanupModalScopeSwitchingAndFullClean(t *testing.T) {
+	pac := &fakeBackend{
+		id:   "pacman",
+		name: "Pacman",
+		installed: []backend.Package{
+			{Key: backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "unused-lib"}, Installed: true, Orphan: true},
+		},
+	}
+	aur := &fakeBackend{
+		id:   "aur",
+		name: "AUR",
+		installed: []backend.Package{
+			{Key: backend.PkgKey{Backend: "aur", Repo: "aur", Scope: "system", Name: "unused-aur"}, Installed: true, Orphan: true, Foreign: true},
+		},
+	}
+	fp := &fakeBackend{id: "flatpak", name: "Flatpak"}
+	mp := backend.NewMultiProvider(pac, aur, fp)
+
+	cacheStore, _ := cache.NewStore(t.TempDir())
+	histStore, _ := history.NewStore(t.TempDir())
+	m := NewModel(Options{
+		Provider:   mp,
+		Caps:       backend.SystemCapabilities{OS: backend.OSRelease{ID: "arch", PrettyName: "Arch Linux"}, HasPacman: true, HasYay: true, HasFlatpak: true},
+		Config:     config.Default(),
+		ConfigPath: filepath.Join(t.TempDir(), "config.toml"),
+		CacheStore: cacheStore,
+		History:    histStore,
+		DryRun:     true,
+	})
+	m.width, m.height = 120, 34
+	m.applySnapshot(nil, append(append([]backend.Package(nil), pac.installed...), aur.installed...), nil)
+
+	// Open Cleanup modal with 'c' on Install tab -> defaults to Scope: All Sources.
+	next, _ := m.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
+	m = next.(Model)
+	if m.modal != ModalCleanup || m.activeCleanupScope() != "all" {
+		t.Fatalf("expected ModalCleanup with scope all, got modal=%v scope=%q", m.modal, m.activeCleanupScope())
+	}
+	vAll := ansi.Strip(m.View().Content)
+	if !strings.Contains(vAll, "All Sources") || !strings.Contains(vAll, "Purge All Caches (Full Clean)") {
+		t.Fatalf("expected scope and full clean option in ModalCleanup:\n%s", vAll)
+	}
+
+	// Press 'l' twice -> cycles "all" -> "pacman" -> "aur".
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'l', Text: "l"})
+	m = next.(Model)
+	if m.activeCleanupScope() != "pacman" {
+		t.Fatalf("expected scope pacman after 1st 'l', got %q", m.activeCleanupScope())
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'l', Text: "l"})
+	m = next.(Model)
+	if m.activeCleanupScope() != "aur" {
+		t.Fatalf("expected scope aur after 2nd 'l', got %q", m.activeCleanupScope())
+	}
+	vAUR := ansi.Strip(m.View().Content)
+	if !strings.Contains(vAUR, "< aur >") || !strings.Contains(vAUR, "Clean AUR Build Cache") {
+		t.Fatalf("expected AUR-scoped labels in ModalCleanup:\n%s", vAUR)
+	}
+
+	// Move down to Full Clean (cursor 2) and press Enter in DryRun mode.
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if m.modal != ModalProgress || m.pendingRetry.cleanupScope != "aur" || m.pendingRetry.cleanupMode != backend.CacheCleanFull {
+		t.Fatalf("expected ModalProgress with aur + CacheCleanFull retry origin, got modal=%v retry=%+v", m.modal, m.pendingRetry)
+	}
 }
 
 func TestAutoOpenSudoPromptOnAuthFailureAndCtrlCEscalation(t *testing.T) {
@@ -1506,5 +1607,252 @@ func TestSettingsPreferredRepoScopedMatchAndRePromptAuthFailure(t *testing.T) {
 	m = next.(Model)
 	if m.sudoPass != "" || m.modal != ModalNone {
 		t.Fatalf("expected stale sudoAuthMsg ignored after Esc, modal=%v hasPass=%v", m.modal, m.sudoPass != "")
+	}
+}
+
+func TestOmarchyGuardConfirmDefaultBlockAndBypassAndProgressCounters(t *testing.T) {
+	m := newTestModel(t, false)
+	m.caps.HasOmarchyGuard = true
+	if m.progress.HistoryPath != m.history.HumanLogPath() {
+		t.Fatalf("expected progress HistoryPath to point to HumanLogPath %q, got %q", m.history.HumanLogPath(), m.progress.HistoryPath)
+	}
+	fb := m.provider.(*fakeBackend)
+	m.applySnapshot(fb.available, fb.installed, fb.updates)
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
+	m = updated.(Model)
+
+	// Pressing U opens ModalConfirm with OmarchyGuard active and BypassOmarchyGuard disabled by default.
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'U', Text: "U"})
+	m = updated.(Model)
+	if m.modal != ModalConfirm || !m.confirm.OmarchyGuard || m.confirm.BypassOmarchyGuard {
+		t.Fatalf("expected ModalConfirm with OmarchyGuard=true and BypassOmarchyGuard=false, got modal=%v guard=%v bypass=%v",
+			m.modal, m.confirm.OmarchyGuard, m.confirm.BypassOmarchyGuard)
+	}
+	vBlocked := ansi.Strip(m.View().Content)
+	if !strings.Contains(vBlocked, "omarchy update") || !strings.Contains(vBlocked, "bypass") {
+		t.Fatalf("expected Omarchy guard explanation in Confirm modal:\n%s", vBlocked)
+	}
+
+	// Default Enter cancels cleanly WITHOUT launching execution or bypassing guard.
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = updated.(Model)
+	if m.modal != ModalNone || !strings.Contains(m.statusMsg, "omarchy update") {
+		t.Fatalf("expected default Enter on guarded update to cancel cleanly without running, got modal=%v status=%q", m.modal, m.statusMsg)
+	}
+
+	// Open U again, press 'b' to explicitly opt into bypassing Omarchy guard, verify dry-run preview shows env bypass.
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'U', Text: "U"})
+	m = updated.(Model)
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'b', Text: "b"})
+	m = updated.(Model)
+	if !m.confirm.BypassOmarchyGuard || len(m.confirm.Commands) == 0 || !m.confirm.Commands[0].BypassOmarchyGuard {
+		t.Fatalf("expected [b] to opt into BypassOmarchyGuard on Confirm commands, got %+v", m.confirm.Commands)
+	}
+
+	// Non-package cleanup launch must NOT show synthetic Processed: 0/1; system-upgrade must show Updating: 398 & Downloaded: 17/398.
+	cln, _ := m.launchNonInteractive([]backend.CommandSpec{{Name: "paccache", Args: []string{"-rk2"}}}, []string{"clean-cache"})
+	clnM := cln.(Model)
+	if clnM.progress.TotalPackages != 0 {
+		t.Fatalf("expected TotalPackages=0 for synthetic clean-cache target, got %d", clnM.progress.TotalPackages)
+	}
+	clnM.applyProgressEvent(runner.ProgressEvent{Kind: runner.EventPackageTotal, Total: 398})
+	clnM.applyProgressEvent(runner.ProgressEvent{Kind: runner.EventDownload, Current: 17, Total: 398})
+	if clnM.progress.TotalPackages != 398 || clnM.progress.Downloaded != 17 || clnM.progress.Processed != 0 {
+		t.Fatalf("unexpected download tracking: total=%d dl=%d proc=%d", clnM.progress.TotalPackages, clnM.progress.Downloaded, clnM.progress.Processed)
+	}
+}
+
+func TestThemeANSI16InputsContrastAndIconWidths(t *testing.T) {
+	re256orTC := regexp.MustCompile(`\x1b\[[0-9;]*(38|48);(5|2);`)
+	for _, tc := range []struct {
+		name  string
+		mode  config.ThemeMode
+		dark  bool
+		noCol string
+	}{
+		{"terminal-dark", config.ThemeTerminal, true, ""},
+		{"terminal-light", config.ThemeTerminal, false, ""},
+		{"hc-dark", config.ThemeHighContrast, true, ""},
+		{"hc-light", config.ThemeHighContrast, false, ""},
+		{"mono-dark", config.ThemeMono, true, ""},
+		{"no-color", config.ThemeTerminal, true, "1"},
+	} {
+		t.Setenv("NO_COLOR", tc.noCol)
+		cfg := config.Default()
+		cfg.General.ThemeMode = tc.mode
+		m := NewModel(Options{Config: cfg})
+		m.isDark = tc.dark
+		m.rebuildTheme()
+
+		if tc.mode == config.ThemeHighContrast && !tc.dark && m.theme.AccentColor == lipgloss.BrightCyan {
+			t.Fatalf("ThemeHighContrast on light bg must not use BrightCyan with BrightWhite pillFg")
+		}
+		if !tc.dark && tc.mode == config.ThemeTerminal && tc.noCol == "" {
+			if m.theme.Muted.GetForeground() == m.theme.Subtitle.GetForeground() {
+				t.Fatalf("expected Muted and Subtitle to remain distinct on light terminal")
+			}
+		}
+
+		m.installInput.SetValue("firefox")
+		m.confirm.ProtectedInput.SetValue("CONF")
+		m.sudoInput.SetValue("pw")
+		for _, v := range []string{
+			m.installInput.View(),
+			m.removeInput.View(),
+			m.confirm.ProtectedInput.View(),
+			m.sudoInput.View(),
+		} {
+			if re256orTC.MatchString(v) {
+				t.Fatalf("%s input emitted non-ANSI-16 escape: %q", tc.name, v)
+			}
+			if (tc.mode == config.ThemeMono || tc.noCol != "") && strings.Contains(v, "\x1b[38;") {
+				t.Fatalf("%s input emitted foreground color under mono/NO_COLOR: %q", tc.name, v)
+			}
+		}
+		m.installInput.Focus()
+		if v := m.installInput.View(); re256orTC.MatchString(v) {
+			t.Fatalf("%s focused input emitted non-ANSI-16 escape: %q", tc.name, v)
+		}
+	}
+}
+
+func TestResponsiveViewportsVariantsSearchCursorAndStateEdges(t *testing.T) {
+	viewports := [][2]int{{40, 14}, {50, 22}, {80, 24}, {100, 26}, {120, 34}, {80, 14}, {120, 14}}
+	tabs := []components.TabID{components.TabInstall, components.TabRemove, components.TabUpdates, components.TabRepos}
+
+	for _, variant := range config.UIVariants {
+		for _, tab := range tabs {
+			for _, sz := range viewports {
+				w, h := sz[0], sz[1]
+				m := newTestModel(t, true)
+				m.cfg.General.UIVariant = variant
+				m.activeTab = tab
+				updated, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+				m = updated.(Model)
+				fb := m.provider.(*fakeBackend)
+				m.repos = fb.repos
+				m.rebuildInstallChips(fb.repos)
+				m.applySnapshot(fb.available, fb.installed, fb.updates)
+				m.statusMsg = "Layout: " + string(variant)
+
+				view := m.View().Content
+				lines := strings.Split(view, "\n")
+				if len(lines) > h {
+					t.Fatalf("variant=%s tab=%d size=%dx%d overflowed height: %d > %d", variant, tab, w, h, len(lines), h)
+				}
+				for i, ln := range lines {
+					if lw := lipgloss.Width(ln); lw > w {
+						t.Fatalf("variant=%s tab=%d size=%dx%d line=%d overflowed width: %d > %d: %q", variant, tab, w, h, i, lw, w, ansi.Strip(ln))
+					}
+				}
+			}
+		}
+
+		// Search cursor stays inside viewport bounds across all variants/viewports even with long queries.
+		for _, sz := range viewports {
+			w, h := sz[0], sz[1]
+			m := newTestModel(t, true)
+			m.cfg.General.UIVariant = variant
+			updated, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+			m = updated.(Model)
+			fb := m.provider.(*fakeBackend)
+			m.repos = fb.repos
+			m.rebuildInstallChips(fb.repos)
+			m.applySnapshot(fb.available, fb.installed, fb.updates)
+			updated, _ = m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+			m = updated.(Model)
+			for _, ch := range "chromium-very-long-query-text-bounds-check" {
+				updated, _ = m.Update(tea.KeyPressMsg{Code: ch, Text: string(ch)})
+				m = updated.(Model)
+			}
+			v := m.View()
+			if v.Cursor == nil || v.Cursor.Position.X < 0 || v.Cursor.Position.X >= w || v.Cursor.Position.Y < 0 || v.Cursor.Position.Y >= h {
+				t.Fatalf("variant=%s size=%dx%d invalid search beam cursor: %+v", variant, w, h, v.Cursor)
+			}
+		}
+	}
+
+	// 1. ModalSudoPrompt Esc and CheckLock abort clear quickQueueKey / quickSysUpgrade.
+	m := newTestModel(t, false)
+	fb := m.provider.(*fakeBackend)
+	m.applySnapshot(fb.available, fb.installed, fb.updates)
+	m.quickQueueKey = fb.available[0].Key.String()
+	m.queue[m.quickQueueKey] = backend.TxAction{Op: backend.OpInstall, Pkg: fb.available[0]}
+	m.modal = ModalSudoPrompt
+	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(Model)
+	if len(m.queue) != 0 || m.quickQueueKey != "" {
+		t.Fatalf("expected ModalSudoPrompt Esc to clear quick-queue item, got queue=%+v quick=%q", m.queue, m.quickQueueKey)
+	}
+
+	// 2. applyRepoDiffCmd -> repoAppliedMsg updates m.cfg.Priorities.PacmanRepoOrder so subsequent 'v' save preserves it.
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	m2 := newTestModel(t, false)
+	m2.configPath = cfgPath
+	m2.pendingDiff = backend.RepoChangeDiff{OldOrder: []string{"omarchy", "core", "extra"}, NewOrder: []string{"extra", "core", "omarchy"}}
+	next, _ = m2.Update(m2.applyRepoDiffCmd()())
+	m2 = next.(Model)
+	next, _ = m2.Update(tea.KeyPressMsg{Code: 'v', Text: "v"})
+	m2 = next.(Model)
+	loaded, _, err := config.Load(cfgPath)
+	if err != nil || len(loaded.Priorities.PacmanRepoOrder) != 3 || loaded.Priorities.PacmanRepoOrder[0] != "extra" {
+		t.Fatalf("expected PacmanRepoOrder preserved across repoAppliedMsg + v save, got %+v err=%v", loaded.Priorities.PacmanRepoOrder, err)
+	}
+
+	// 3. 'g' followed by Esc cancels pendingG without clearing active search filter.
+	m3 := newTestModel(t, true)
+	m3.applySnapshot(fb.available, nil, nil)
+	m3.installInput.SetValue("firefox")
+	next, _ = m3.Update(tea.KeyPressMsg{Code: 'g', Text: "g"})
+	m3 = next.(Model)
+	next, _ = m3.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m3 = next.(Model)
+	if m3.installInput.Value() != "firefox" || m3.pendingG {
+		t.Fatalf("expected g+Esc to cancel pendingG without clearing query, got q=%q pendingG=%v", m3.installInput.Value(), m3.pendingG)
+	}
+
+	// 4. countOrphansForScope excludes Protected orphans just like orphansForScope.
+	if got := countOrphansForScope([]backend.Package{{Key: backend.PkgKey{Backend: "pacman", Name: "prot"}, Orphan: true, Protected: true}}, "all"); got != 0 {
+		t.Fatalf("expected protected orphan excluded from countOrphansForScope, got %d", got)
+	}
+
+	// 5. HasProtected + OmarchyGuard simultaneously allows 'b' bypass and Tab focus toggle for 'i'.
+	m4 := newTestModel(t, false)
+	m4.caps.HasOmarchyGuard = true
+	m4.applySnapshot(fb.available, fb.installed, fb.updates)
+	m4.queue[fb.installed[0].Key.String()] = backend.TxAction{Op: backend.OpRemove, Pkg: fb.installed[0], RemoveFlags: "-Rs"}
+	m4.sysUpgrade = true
+	next, _ = m4.openConfirmFromQueue()
+	m4 = next.(Model)
+	if !m4.confirm.HasProtected || !m4.confirm.OmarchyGuard {
+		t.Fatalf("expected both HasProtected and OmarchyGuard active")
+	}
+	next, _ = m4.Update(tea.KeyPressMsg{Code: 'b', Text: "b"})
+	m4 = next.(Model)
+	if !m4.confirm.BypassOmarchyGuard {
+		t.Fatalf("expected [b] to toggle BypassOmarchyGuard even when HasProtected input is focused")
+	}
+	next, _ = m4.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	m4 = next.(Model)
+	next, _ = m4.Update(tea.KeyPressMsg{Code: 'i', Text: "i"})
+	m4 = next.(Model)
+	if !m4.confirm.Interactive {
+		t.Fatalf("expected Tab + [i] to toggle Interactive PTY mode when HasProtected is active")
+	}
+
+	// 6. ModalHelp scrolling on 40x14 stays inside bounds and scrolls via j/k.
+	m5 := newTestModel(t, true)
+	next, _ = m5.Update(tea.WindowSizeMsg{Width: 40, Height: 14})
+	m5 = next.(Model)
+	next, _ = m5.Update(tea.KeyPressMsg{Code: '?', Text: "?"})
+	m5 = next.(Model)
+	next, _ = m5.Update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+	m5 = next.(Model)
+	if m5.helpScroll != 1 {
+		t.Fatalf("expected helpScroll=1 after j in ModalHelp, got %d", m5.helpScroll)
+	}
+	helpLines := strings.Split(m5.View().Content, "\n")
+	if len(helpLines) > 14 {
+		t.Fatalf("expected ModalHelp to fit inside 40x14, got %d lines", len(helpLines))
 	}
 }

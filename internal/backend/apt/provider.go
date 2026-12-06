@@ -2,11 +2,13 @@ package apt
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 // Options configures the Debian/Ubuntu APT provider.
@@ -15,6 +17,7 @@ type Options struct {
 	HistoryStore backend.BackupStore
 	Caps         backend.SystemCapabilities
 	MaxBackups   int
+	RunCmd       func(ctx context.Context, env []string, name string, args ...string) (string, string, int, error)
 }
 
 // Provider implements backend.PackageProvider and backend.RepoManager for APT systems.
@@ -25,10 +28,13 @@ type Provider struct {
 // NewProvider initializes an APT Provider with safe defaults.
 func NewProvider(opts Options) *Provider {
 	if opts.PrefPath == "" {
-		opts.PrefPath = "/etc/apt/preferences.d/99-pkgmgr.pref"
+		opts.PrefPath = "/etc/apt/preferences.d/99-rig.pref"
 	}
 	if opts.MaxBackups <= 0 {
 		opts.MaxBackups = 10
+	}
+	if opts.RunCmd == nil {
+		opts.RunCmd = backend.RunLocaleCmd
 	}
 	return &Provider{opts: opts}
 }
@@ -54,14 +60,22 @@ func (p *Provider) ListAvailable(ctx context.Context) ([]backend.Package, error)
 	if !p.Available(ctx) {
 		return nil, nil
 	}
-	out, stderr, code, err := backend.RunLocaleCmd(ctx, nil, "apt-cache", "dumpavail")
+	out, stderr, code, err := p.opts.RunCmd(ctx, nil, "apt-cache", "dumpavail")
 	if err != nil && code != 0 {
 		return nil, fmt.Errorf("apt-cache dumpavail failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
 	repos, _ := p.ListRepos(ctx)
-	prioMap := make(map[string]int, len(repos))
+	prioMap := map[string]int{
+		"main":              1,
+		"universe":          2,
+		"contrib":           3,
+		"restricted":        4,
+		"non-free":          5,
+		"non-free-firmware": 6,
+		"multiverse":        7,
+	}
 	for i, r := range repos {
-		prioMap[r.ID] = i + 1
+		prioMap[strings.ToLower(r.ID)] = i + 1
 	}
 	pkgs := parseDumpAvail(out, prioMap)
 
@@ -97,7 +111,7 @@ func (p *Provider) ListInstalled(ctx context.Context) ([]backend.Package, error)
 	if !p.Available(ctx) {
 		return nil, nil
 	}
-	out, stderr, code, err := backend.RunLocaleCmd(ctx, nil, "dpkg-query", "-W",
+	out, stderr, code, err := p.opts.RunCmd(ctx, nil, "dpkg-query", "-W",
 		"-f=${Package}\t${Version}\t${Installed-Size}\t${Architecture}\t${Essential}\t${Status}\t${binary:Summary}\n")
 	if err != nil && code != 0 {
 		return nil, fmt.Errorf("dpkg-query failed: %s (%w)", strings.TrimSpace(stderr), err)
@@ -105,17 +119,33 @@ func (p *Provider) ListInstalled(ctx context.Context) ([]backend.Package, error)
 
 	var manualSet, autoSet, holdSet map[string]struct{}
 	if p.opts.Caps.HasAptMark {
-		mOut, _, _, _ := backend.RunLocaleCmd(ctx, nil, "apt-mark", "showmanual")
+		mOut, _, _, _ := p.opts.RunCmd(ctx, nil, "apt-mark", "showmanual")
 		manualSet = backend.ParseNameLines(mOut)
-		aOut, _, _, _ := backend.RunLocaleCmd(ctx, nil, "apt-mark", "showauto")
+		aOut, _, _, _ := p.opts.RunCmd(ctx, nil, "apt-mark", "showauto")
 		autoSet = backend.ParseNameLines(aOut)
-		hOut, _, _, _ := backend.RunLocaleCmd(ctx, nil, "apt-mark", "showhold")
+		hOut, _, _, _ := p.opts.RunCmd(ctx, nil, "apt-mark", "showhold")
 		holdSet = backend.ParseNameLines(hOut)
 	}
 
 	pkgs := parseDpkgInstalled(out, manualSet, autoSet, holdSet)
+	// Discover auto-installed unused dependencies via read-only simulation so UI/CLI
+	// show accurate APT orphan counts and filterable orphan rows.
+	autoSimOut, _, _, _ := p.opts.RunCmd(ctx, nil, "apt-get", "-s", "-q", "-o", "Debug::NoLocking=true", "autoremove")
+	_, simItems := parseAptSimulate(autoSimOut)
+	orphanSet := make(map[string]bool)
+	for _, it := range simItems {
+		if it.Action == "remove" && it.Key.Name != "" {
+			orphanSet[it.Key.Name] = true
+			if base, _, hasArch := strings.Cut(it.Key.Name, ":"); hasArch && base != "" {
+				orphanSet[base] = true
+			}
+		}
+	}
 	prot, _ := p.ProtectedPackages(ctx)
 	for i := range pkgs {
+		if orphanSet[pkgs[i].Key.Name] {
+			pkgs[i].Orphan = true
+		}
 		if rsn, ok := prot[pkgs[i].Key.Name]; ok {
 			pkgs[i].Protected = true
 			pkgs[i].ProtectReason = rsn
@@ -128,7 +158,7 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 	if !p.Available(ctx) {
 		return nil, nil
 	}
-	out, _, code, _ := backend.RunLocaleCmd(ctx, nil, "apt-get", "-s", "-o", "Debug::NoLocking=true", "upgrade")
+	out, _, code, _ := p.opts.RunCmd(ctx, nil, "apt-get", "-s", "-o", "Debug::NoLocking=true", "upgrade")
 	if code != 0 && strings.TrimSpace(out) == "" {
 		return nil, nil
 	}
@@ -138,26 +168,42 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 
 func (p *Provider) Inspect(ctx context.Context, key backend.PkgKey) (backend.Package, error) {
 	base := backend.Package{Key: key}
-	out, _, code, _ := backend.RunLocaleCmd(ctx, nil, "apt-cache", "show", key.Name)
+	out, _, code, _ := p.opts.RunCmd(ctx, nil, "apt-cache", "show", key.Name)
 	if code == 0 && strings.TrimSpace(out) != "" {
 		if parsed := parseDumpAvail(out, nil); len(parsed) > 0 {
 			base = parsed[0]
 			base.DetailLoaded = true
 		}
 	}
-	if qOut, _, qCode, _ := backend.RunLocaleCmd(ctx, nil, "dpkg-query", "-s", key.Name); qCode == 0 && strings.TrimSpace(qOut) != "" {
+	if qOut, _, qCode, _ := p.opts.RunCmd(ctx, nil, "dpkg-query", "-s", key.Name); qCode == 0 && strings.TrimSpace(qOut) != "" {
 		base.Installed = true
 		if parsed := parseDumpAvail(qOut, nil); len(parsed) > 0 {
-			base.InstalledVersion = parsed[0].Version
+			dp := parsed[0]
+			base.InstalledVersion = dp.Version
 			if base.Version == "" {
-				base.Version = parsed[0].Version
+				base.Version = dp.Version
 			}
 			if base.Description == "" {
-				base.Description = parsed[0].Description
+				base.Description = dp.Description
+			}
+			if base.Architecture == "" {
+				base.Architecture = dp.Architecture
+			}
+			if base.InstalledSize == 0 {
+				base.InstalledSize = dp.InstalledSize
+			}
+			if len(base.DependsOn) == 0 {
+				base.DependsOn = dp.DependsOn
+			}
+			if dp.Protected {
+				base.Protected = true
+				if base.ProtectReason == "" {
+					base.ProtectReason = dp.ProtectReason
+				}
 			}
 			base.DetailLoaded = true
 		}
-		if lOut, _, lCode, _ := backend.RunLocaleCmd(ctx, nil, "dpkg-query", "-L", key.Name); lCode == 0 {
+		if lOut, _, lCode, _ := p.opts.RunCmd(ctx, nil, "dpkg-query", "-L", key.Name); lCode == 0 {
 			base.FileCount, base.Binaries = backend.ParseInstalledFileList(lOut)
 		}
 	}
@@ -170,23 +216,23 @@ func (p *Provider) Inspect(ctx context.Context, key backend.PkgKey) (backend.Pac
 func (p *Provider) DryRun(ctx context.Context, actions []backend.TxAction, _ bool) (backend.DryRunResult, error) {
 	var res backend.DryRunResult
 	var installTargets, removeTargets []string
+	removeFlags := "-Rs"
 	hasSys := false
-	purge := false
 	for _, a := range actions {
 		switch a.Op {
 		case backend.OpInstall, backend.OpUpgrade:
 			installTargets = append(installTargets, a.Pkg.Key.Name)
 		case backend.OpRemove:
 			removeTargets = append(removeTargets, a.Pkg.Key.Name)
-			if strings.Contains(a.RemoveFlags, "n") {
-				purge = true
+			if a.RemoveFlags != "" {
+				removeFlags = a.RemoveFlags
 			}
 		case backend.OpSystemUpgrade:
 			hasSys = true
 		}
 	}
 	if hasSys {
-		out, stderr, code, _ := backend.RunLocaleCmd(ctx, nil, "apt-get", "-s", "-o", "Debug::NoLocking=true", "upgrade")
+		out, stderr, code, _ := p.opts.RunCmd(ctx, nil, "apt-get", "-s", "-o", "Debug::NoLocking=true", "upgrade")
 		if code != 0 {
 			res.Warnings = append(res.Warnings, strings.TrimSpace(stderr))
 		} else {
@@ -196,7 +242,7 @@ func (p *Provider) DryRun(ctx context.Context, actions []backend.TxAction, _ boo
 	}
 	if len(installTargets) > 0 {
 		args := append([]string{"-s", "-o", "Debug::NoLocking=true", "install"}, installTargets...)
-		out, stderr, code, _ := backend.RunLocaleCmd(ctx, nil, "apt-get", args...)
+		out, stderr, code, _ := p.opts.RunCmd(ctx, nil, "apt-get", args...)
 		if code != 0 {
 			res.BlockingErrors = append(res.BlockingErrors, strings.TrimSpace(stderr))
 		} else {
@@ -206,11 +252,15 @@ func (p *Provider) DryRun(ctx context.Context, actions []backend.TxAction, _ boo
 	}
 	if len(removeTargets) > 0 {
 		sub := "remove"
-		if purge {
+		if strings.Contains(removeFlags, "n") {
 			sub = "purge"
 		}
-		args := append([]string{"-s", "-o", "Debug::NoLocking=true", sub}, removeTargets...)
-		out, stderr, code, _ := backend.RunLocaleCmd(ctx, nil, "apt-get", args...)
+		args := []string{"-s", "-o", "Debug::NoLocking=true", sub}
+		if strings.Contains(removeFlags, "s") {
+			args = append(args, "--auto-remove")
+		}
+		args = append(args, removeTargets...)
+		out, stderr, code, _ := p.opts.RunCmd(ctx, nil, "apt-get", args...)
 		if code != 0 {
 			res.BlockingErrors = append(res.BlockingErrors, strings.TrimSpace(stderr))
 		} else {
@@ -218,7 +268,100 @@ func (p *Provider) DryRun(ctx context.Context, actions []backend.TxAction, _ boo
 			res.Items = append(res.Items, items...)
 		}
 	}
+	p.populateDryRunSizes(ctx, &res)
 	return res, nil
+}
+
+func (p *Provider) populateDryRunSizes(ctx context.Context, res *backend.DryRunResult) {
+	if len(res.Items) == 0 {
+		return
+	}
+	var availNames, instNames []string
+	availSeen := make(map[string]bool)
+	instSeen := make(map[string]bool)
+	for _, it := range res.Items {
+		name := it.Key.Name
+		if name == "" {
+			continue
+		}
+		switch it.Action {
+		case "install":
+			if !availSeen[name] {
+				availSeen[name] = true
+				availNames = append(availNames, name)
+			}
+		case "upgrade":
+			if !availSeen[name] {
+				availSeen[name] = true
+				availNames = append(availNames, name)
+			}
+			if !instSeen[name] {
+				instSeen[name] = true
+				instNames = append(instNames, name)
+			}
+		case "remove":
+			if !instSeen[name] {
+				instSeen[name] = true
+				instNames = append(instNames, name)
+			}
+		}
+	}
+
+	availMap := make(map[string]backend.Package, len(availNames))
+	if len(availNames) > 0 {
+		args := append([]string{"show"}, availNames...)
+		if out, _, _, _ := p.opts.RunCmd(ctx, nil, "apt-cache", args...); strings.TrimSpace(out) != "" {
+			for _, pk := range parseDumpAvail(out, nil) {
+				availMap[pk.Key.Name] = pk
+			}
+		}
+	}
+
+	instSizeMap := make(map[string]int64, len(instNames))
+	if len(instNames) > 0 {
+		args := append([]string{"-W", "-f=${Package}\t${Installed-Size}\n"}, instNames...)
+		if out, _, _, _ := p.opts.RunCmd(ctx, nil, "dpkg-query", args...); strings.TrimSpace(out) != "" {
+			for _, line := range strings.Split(out, "\n") {
+				n, szStr, ok := strings.Cut(strings.TrimSpace(line), "\t")
+				if !ok {
+					continue
+				}
+				if kib, err := strconv.ParseInt(strings.TrimSpace(szStr), 10, 64); err == nil {
+					instSizeMap[strings.TrimSpace(n)] = kib * 1024
+				}
+			}
+		}
+	}
+
+	for i := range res.Items {
+		it := &res.Items[i]
+		baseName, _, _ := strings.Cut(it.Key.Name, ":")
+		switch it.Action {
+		case "install":
+			if pk, ok := availMap[it.Key.Name]; ok {
+				it.SizeBytes = pk.DownloadSize
+				res.NetDownloadBytes += pk.DownloadSize
+				res.NetInstalledDeltaBytes += pk.InstalledSize
+			}
+		case "upgrade":
+			oldSz := instSizeMap[it.Key.Name]
+			if oldSz == 0 && baseName != "" {
+				oldSz = instSizeMap[baseName]
+			}
+			if pk, ok := availMap[it.Key.Name]; ok {
+				it.SizeBytes = pk.DownloadSize
+				res.NetDownloadBytes += pk.DownloadSize
+				res.NetInstalledDeltaBytes += pk.InstalledSize - oldSz
+			}
+		case "remove":
+			sz := instSizeMap[it.Key.Name]
+			if sz == 0 && baseName != "" {
+				sz = instSizeMap[baseName]
+			}
+			it.SizeBytes = sz
+			res.NetInstalledDeltaBytes -= sz
+		}
+	}
 }
 
 func (p *Provider) BuildTx(actions []backend.TxAction, interactive bool, _ bool) ([]backend.CommandSpec, error) {
@@ -339,12 +482,34 @@ func (p *Provider) BuildCleanupOrphans(_ []string, interactive bool) ([]backend.
 	}}, nil
 }
 
-func (p *Provider) BuildCleanupCache(_ bool) ([]backend.CommandSpec, error) {
+func (p *Provider) BuildCleanupCache(interactive bool) ([]backend.CommandSpec, error) {
+	return p.BuildCleanupCacheMode(backend.CacheCleanSmart, interactive)
+}
+
+// BuildCleanupCacheMode removes obsolete archives (CacheCleanSmart: apt-get autoclean)
+// or purges all downloaded .deb archives (CacheCleanFull: apt-get clean).
+func (p *Provider) BuildCleanupCacheMode(mode backend.CacheCleanMode, interactive bool) ([]backend.CommandSpec, error) {
+	if mode == backend.CacheCleanFull {
+		return []backend.CommandSpec{{
+			Name:        "apt-get",
+			Args:        []string{"clean"},
+			NeedsRoot:   os.Geteuid() != 0,
+			Description: "Purge all downloaded APT package archives (apt-get clean)",
+			AllowCancel: true,
+		}}, nil
+	}
+	args := []string{"autoclean"}
+	var env []string
+	if !interactive {
+		args = append(args, "-y")
+		env = []string{"DEBIAN_FRONTEND=noninteractive"}
+	}
 	return []backend.CommandSpec{{
 		Name:        "apt-get",
-		Args:        []string{"clean"},
+		Args:        args,
 		NeedsRoot:   os.Geteuid() != 0,
-		Description: "Clean downloaded APT archive cache",
+		Env:         env,
+		Description: "Clean obsolete APT package archives (apt-get autoclean)",
 		AllowCancel: true,
 	}}, nil
 }
@@ -380,7 +545,7 @@ func (p *Provider) ProtectedPackages(ctx context.Context) (map[string]string, er
 		out["linux-image-"+k] = "Active running kernel (" + k + ")"
 	}
 	if p.opts.Caps.HasAptMark {
-		hOut, _, _, _ := backend.RunLocaleCmd(ctx, nil, "apt-mark", "showhold")
+		hOut, _, _, _ := p.opts.RunCmd(ctx, nil, "apt-mark", "showhold")
 		for name := range backend.ParseNameLines(hOut) {
 			out[name] = "Held package (apt-mark)"
 		}
@@ -389,7 +554,7 @@ func (p *Provider) ProtectedPackages(ctx context.Context) (map[string]string, er
 }
 
 func (p *Provider) ListRepos(ctx context.Context) ([]backend.RepoInfo, error) {
-	out, stderr, code, err := backend.RunLocaleCmd(ctx, nil, "apt-cache", "policy")
+	out, stderr, code, err := p.opts.RunCmd(ctx, nil, "apt-cache", "policy")
 	if err != nil && code != 0 {
 		return nil, fmt.Errorf("apt-cache policy failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
@@ -397,16 +562,19 @@ func (p *Provider) ListRepos(ctx context.Context) ([]backend.RepoInfo, error) {
 }
 
 func (p *Provider) PreviewReorder(ctx context.Context, orderedIDs []string) (backend.RepoChangeDiff, error) {
-	repos, err := p.ListRepos(ctx)
-	if err != nil {
-		return backend.RepoChangeDiff{}, err
+	out, stderr, code, err := p.opts.RunCmd(ctx, nil, "apt-cache", "policy")
+	if err != nil && code != 0 {
+		return backend.RepoChangeDiff{}, fmt.Errorf("apt-cache policy failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
-	oldOrder := make([]string, len(repos))
-	for i, r := range repos {
-		oldOrder[i] = r.ID
+	entries := parseAptPolicyEntries(out)
+	oldOrder := make([]string, len(entries))
+	pinByID := make(map[string]string, len(entries))
+	for i, e := range entries {
+		oldOrder[i] = e.Info.ID
+		pinByID[e.Info.ID] = e.PinExpr
 	}
 	beforeRaw, _ := os.ReadFile(p.opts.PrefPath)
-	after := buildAptPreferences(orderedIDs)
+	after := buildAptPreferencesWithPins(orderedIDs, pinByID)
 	diff := backend.RepoChangeDiff{
 		TargetPath:  p.opts.PrefPath,
 		UnifiedDiff: backend.BuildUnifiedDiff(p.opts.PrefPath, string(beforeRaw), after),
@@ -426,11 +594,15 @@ func (p *Provider) ApplyReorder(ctx context.Context, diff backend.RepoChangeDiff
 		return fmt.Errorf("empty APT preferences diff")
 	}
 	if p.opts.HistoryStore != nil {
-		if _, err := os.Stat(p.opts.PrefPath); err == nil {
-			summary := fmt.Sprintf("APT Pin-Priority reorder: %s", strings.Join(diff.NewOrder, " > "))
-			if _, _, err := p.opts.HistoryStore.SaveBackupSnapshot(p.opts.PrefPath, summary, p.opts.MaxBackups); err != nil {
-				return fmt.Errorf("backup failed: %w", err)
+		if _, err := os.Stat(p.opts.PrefPath); errors.Is(err, os.ErrNotExist) {
+			baseline := []byte("# Managed by rig — safe APT repository pin priorities\n")
+			if wErr := backend.WriteSystemConfig(ctx, p.opts.PrefPath, baseline, 0o644); wErr != nil {
+				return fmt.Errorf("baseline preferences init failed: %w", wErr)
 			}
+		}
+		summary := fmt.Sprintf("APT Pin-Priority reorder: %s", strings.Join(diff.NewOrder, " > "))
+		if _, _, err := p.opts.HistoryStore.SaveBackupSnapshot(p.opts.PrefPath, summary, p.opts.MaxBackups); err != nil {
+			return fmt.Errorf("backup failed: %w", err)
 		}
 	}
 	return backend.WriteSystemConfig(ctx, p.opts.PrefPath, diff.NewContent, 0o644)

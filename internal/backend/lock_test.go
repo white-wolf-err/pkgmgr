@@ -63,3 +63,25 @@ func TestCheckAdvisoryLockFileDetectsHeldLock(t *testing.T) {
 		t.Fatalf("holder PID = %d, want %d", info.HolderPID, os.Getpid())
 	}
 }
+
+func TestHelpersOmarchyAndFileList(t *testing.T) {
+	count, bins := ParseInstalledFileList("/usr/bin/rg\n/sbin/ldconfig\n/usr/sbin/useradd\n/usr/share/doc/\n")
+	if count != 3 || len(bins) != 3 || bins[1] != "ldconfig" {
+		t.Fatalf("expected 3 files and 3 bins incl /sbin/ldconfig, got count=%d bins=%v", count, bins)
+	}
+
+	if !TransactionUsesArchUpgrade("pacman", nil, true) {
+		t.Fatal("expected sysUpgrade=true on pacman to trigger Omarchy guard")
+	}
+	if TransactionUsesArchUpgrade("pacman", []TxAction{{Op: OpUpgrade, Pkg: Package{Key: PkgKey{Backend: "aur", Name: "yay-bin"}}}}, false) {
+		t.Fatal("AUR-only OpUpgrade uses yay -S (not -Syu) and should not trigger pacman -Syu guard")
+	}
+	if !TransactionUsesArchUpgrade("pacman", []TxAction{{Op: OpUpgrade, Pkg: Package{Key: PkgKey{Backend: "pacman", Name: "bash"}}}}, false) {
+		t.Fatal("pacman OpUpgrade uses -Syu and must trigger Omarchy guard")
+	}
+
+	bypassed := WithOmarchyBypass([]CommandSpec{{Name: "pacman"}, {Name: "flatpak"}, {Name: "yay"}})
+	if !bypassed[0].BypassOmarchyGuard || bypassed[1].BypassOmarchyGuard || !bypassed[2].BypassOmarchyGuard {
+		t.Fatalf("unexpected WithOmarchyBypass flags: %+v", bypassed)
+	}
+}

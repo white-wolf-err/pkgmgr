@@ -19,9 +19,9 @@ import (
 
 	"github.com/charmbracelet/x/term"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
-	"github.com/white-wolf-err/pkgmgr/internal/runner"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/history"
+	"github.com/white-wolf-err/rig/internal/runner"
 )
 
 // ExitError wraps a command error while preserving its subprocess exit code.
@@ -81,8 +81,19 @@ func defaultRunnerHooks() RunnerHooks {
 			return runner.RunNonInteractiveWithAuth(ctx, specs, store, tracker, "", operation, targets, planned, nil, sudoPass, emit)
 		},
 		RunInteractive: func(ctx context.Context, specs []backend.CommandSpec, in io.Reader, out, errW io.Writer) error {
+			var bypassDir, bypassWrap string
+			for _, sp := range specs {
+				if sp.BypassOmarchyGuard && sp.NeedsSudoAuth && os.Geteuid() != 0 {
+					if d, wp, err := runner.CreateOmarchyBypassWrapper(); err == nil {
+						bypassDir = d
+						bypassWrap = wp
+						defer os.RemoveAll(bypassDir)
+					}
+					break
+				}
+			}
 			for _, spec := range specs {
-				cmd := runner.BuildExecCmd(ctx, spec, false)
+				cmd := runner.BuildExecCmdWithWrapper(ctx, spec, false, bypassWrap)
 				cmd.Stdin = in
 				cmd.Stdout = out
 				cmd.Stderr = errW
@@ -251,33 +262,9 @@ func executeSpecs(
 		return nil
 	}
 
-	sudoPass := ""
-	if hooks.NeedsSudo != nil && hooks.NeedsSudo(specs) {
-		who := "root"
-		if u, uErr := user.Current(); uErr == nil && u.Username != "" {
-			who = u.Username
-		}
-		prompt := fmt.Sprintf("[sudo] password for %s: ", who)
-		var authErr error
-		for attempt := 0; attempt < 3; attempt++ {
-			pw, err := hooks.ReadPassword(prompt)
-			if err != nil {
-				return err
-			}
-			if hooks.ValidateSudo != nil {
-				if vErr := hooks.ValidateSudo(ctx, pw); vErr != nil {
-					authErr = vErr
-					fmt.Fprintln(env.Err, st.render(st.err, "Incorrect sudo password, please try again."))
-					continue
-				}
-			}
-			sudoPass = pw
-			authErr = nil
-			break
-		}
-		if authErr != nil {
-			return fmt.Errorf("sudo authentication failed: %w", authErr)
-		}
+	sudoPass, err := promptSudoPasswordIfNeeded(ctx, hooks, specs, env.Err, st)
+	if err != nil {
+		return err
 	}
 
 	start := time.Now()
@@ -327,6 +314,35 @@ func executeSpecs(
 		return &ExitError{Code: res.ExitCode, Err: fmt.Errorf("command exited with code %d", res.ExitCode)}
 	}
 	return nil
+}
+
+func promptSudoPasswordIfNeeded(ctx context.Context, hooks RunnerHooks, specs []backend.CommandSpec, errW io.Writer, st styler) (string, error) {
+	if hooks.NeedsSudo == nil || !hooks.NeedsSudo(specs) {
+		return "", nil
+	}
+	who := "root"
+	if u, uErr := user.Current(); uErr == nil && u.Username != "" {
+		who = u.Username
+	}
+	prompt := fmt.Sprintf("[sudo] password for %s: ", who)
+	var authErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		pw, err := hooks.ReadPassword(prompt)
+		if err != nil {
+			return "", err
+		}
+		if hooks.ValidateSudo != nil {
+			if vErr := hooks.ValidateSudo(ctx, pw); vErr != nil {
+				authErr = vErr
+				if errW != nil {
+					fmt.Fprintln(errW, st.render(st.err, "Incorrect sudo password, please try again."))
+				}
+				continue
+			}
+		}
+		return pw, nil
+	}
+	return "", fmt.Errorf("sudo authentication failed: %w", authErr)
 }
 
 func resolveAuditLogPath(env Env) string {
@@ -379,53 +395,18 @@ type parsedTxMetrics struct {
 }
 
 var (
-	rePacDownload = regexp.MustCompile(`(?i)Total Download Size:\s+([0-9.]+)\s+([KMGTP]?i?B)`)
-	rePacInstSize = regexp.MustCompile(`(?i)Total Installed Size:\s+([0-9.]+)\s+([KMGTP]?i?B)`)
-	rePacNetSize  = regexp.MustCompile(`(?i)Net Upgrade Size:\s+(-?[0-9.]+)\s+([KMGTP]?i?B)`)
-	rePacRemSize  = regexp.MustCompile(`(?i)Total Removed Size:\s+([0-9.]+)\s+([KMGTP]?i?B)`)
-
-	reAptNeedGet   = regexp.MustCompile(`(?i)Need to get\s+(?:[0-9.]+\s*[kKMGT]?B/)?([0-9.]+)\s*([kKMGT]?B)\s+of archives`)
-	reAptDiskUsed  = regexp.MustCompile(`(?i)After this operation,\s+([0-9.]+)\s*([kKMGT]?B)\s+of additional disk space will be used`)
-	reAptDiskFreed = regexp.MustCompile(`(?i)After this operation,\s+([0-9.]+)\s*([kKMGT]?B)\s+(?:of )?disk space will be freed`)
-	reAptCounts    = regexp.MustCompile(`(?i)(\d+)\s+upgraded,\s+(\d+)\s+newly installed,\s+(\d+)\s+to remove`)
-
-	reDnfDownload = regexp.MustCompile(`(?i)Total download size:\s+([0-9.]+)\s*([KMGTP]?i?B?)`)
-	reDnfInst     = regexp.MustCompile(`(?i)Installed size:\s+([0-9.]+)\s*([KMGTP]?i?B?)`)
-	reDnfFreed    = regexp.MustCompile(`(?i)Freed space:\s+([0-9.]+)\s*([KMGTP]?i?B?)`)
-
-	reZypDownload = regexp.MustCompile(`(?i)Overall download size:\s+([0-9.]+)\s*([KMGTP]?i?B)`)
-	reZypUsed     = regexp.MustCompile(`(?i)additional\s+([0-9.]+)\s*([KMGTP]?i?B)\s+will be used`)
-	reZypFreed    = regexp.MustCompile(`(?i)([0-9.]+)\s*([KMGTP]?i?B)\s+will be freed`)
-
+	reAptCounts = regexp.MustCompile(`(?i)(\d+)\s+upgraded,\s+(\d+)\s+newly installed,\s+(\d+)\s+to remove`)
 	reDnfAction = regexp.MustCompile(`(?i)^\s*(Installing|Upgrading|Reinstalling|Erasing|Removing|Downgrading)\s*:\s*([^\s(]+)`)
 )
 
-func parseByteUnit(numStr, unitStr string) (int64, bool) {
-	val, err := strconv.ParseFloat(strings.TrimSpace(numStr), 64)
-	if err != nil {
-		return 0, false
-	}
-	u := strings.ToLower(strings.TrimSpace(unitStr))
-	mult := 1.0
-	switch u {
-	case "", "b":
-		mult = 1
-	case "k", "kb", "kib":
-		mult = 1024
-	case "m", "mb", "mib":
-		mult = 1024 * 1024
-	case "g", "gb", "gib":
-		mult = 1024 * 1024 * 1024
-	case "t", "tb", "tib":
-		mult = 1024 * 1024 * 1024 * 1024
-	default:
-		return 0, false
-	}
-	return int64(val * mult), true
-}
-
 func parseTxOutputMetrics(applied []string, lines []string) parsedTxMetrics {
 	var m parsedTxMetrics
+
+	stats, _ := runner.ParseTransactionStats(lines)
+	m.DownloadBytes = stats.DownloadBytes
+	m.HasDownload = stats.HasDownloadBytes
+	m.NetDeltaBytes = stats.InstalledDeltaBytes
+	m.HasNetDelta = stats.HasSizeDelta
 
 	seenPkg := make(map[string]struct{})
 	countAction := func(act, pkg string) {
@@ -456,8 +437,6 @@ func parseTxOutputMetrics(applied []string, lines []string) parsedTxMetrics {
 		}
 	}
 
-	var pacInst, pacNet, pacRem int64
-	var hasPacInst, hasPacNet, hasPacRem bool
 	var aptUp, aptInst, aptRem int
 	var hasAptCounts bool
 
@@ -472,49 +451,6 @@ func parseTxOutputMetrics(applied []string, lines []string) parsedTxMetrics {
 			m.NothingToDo = true
 		}
 
-		if sub := rePacDownload.FindStringSubmatch(line); len(sub) == 3 {
-			if b, ok := parseByteUnit(sub[1], sub[2]); ok {
-				m.DownloadBytes = b
-				m.HasDownload = true
-			}
-		}
-		if sub := rePacNetSize.FindStringSubmatch(line); len(sub) == 3 {
-			if b, ok := parseByteUnit(sub[1], sub[2]); ok {
-				pacNet = b
-				hasPacNet = true
-			}
-		}
-		if sub := rePacInstSize.FindStringSubmatch(line); len(sub) == 3 {
-			if b, ok := parseByteUnit(sub[1], sub[2]); ok {
-				pacInst = b
-				hasPacInst = true
-			}
-		}
-		if sub := rePacRemSize.FindStringSubmatch(line); len(sub) == 3 {
-			if b, ok := parseByteUnit(sub[1], sub[2]); ok {
-				pacRem = b
-				hasPacRem = true
-			}
-		}
-
-		if sub := reAptNeedGet.FindStringSubmatch(line); len(sub) == 3 {
-			if b, ok := parseByteUnit(sub[1], sub[2]); ok {
-				m.DownloadBytes = b
-				m.HasDownload = true
-			}
-		}
-		if sub := reAptDiskUsed.FindStringSubmatch(line); len(sub) == 3 {
-			if b, ok := parseByteUnit(sub[1], sub[2]); ok {
-				m.NetDeltaBytes = b
-				m.HasNetDelta = true
-			}
-		}
-		if sub := reAptDiskFreed.FindStringSubmatch(line); len(sub) == 3 {
-			if b, ok := parseByteUnit(sub[1], sub[2]); ok {
-				m.NetDeltaBytes = -b
-				m.HasNetDelta = true
-			}
-		}
 		if sub := reAptCounts.FindStringSubmatch(line); len(sub) == 4 {
 			aptUp, _ = strconv.Atoi(sub[1])
 			aptInst, _ = strconv.Atoi(sub[2])
@@ -522,44 +458,6 @@ func parseTxOutputMetrics(applied []string, lines []string) parsedTxMetrics {
 			hasAptCounts = true
 			if aptUp == 0 && aptInst == 0 && aptRem == 0 {
 				m.NothingToDo = true
-			}
-		}
-
-		if sub := reDnfDownload.FindStringSubmatch(line); len(sub) == 3 {
-			if b, ok := parseByteUnit(sub[1], sub[2]); ok {
-				m.DownloadBytes = b
-				m.HasDownload = true
-			}
-		}
-		if sub := reDnfInst.FindStringSubmatch(line); len(sub) == 3 && !m.HasNetDelta {
-			if b, ok := parseByteUnit(sub[1], sub[2]); ok {
-				m.NetDeltaBytes = b
-				m.HasNetDelta = true
-			}
-		}
-		if sub := reDnfFreed.FindStringSubmatch(line); len(sub) == 3 {
-			if b, ok := parseByteUnit(sub[1], sub[2]); ok {
-				m.NetDeltaBytes = -b
-				m.HasNetDelta = true
-			}
-		}
-
-		if sub := reZypDownload.FindStringSubmatch(line); len(sub) == 3 {
-			if b, ok := parseByteUnit(sub[1], sub[2]); ok {
-				m.DownloadBytes = b
-				m.HasDownload = true
-			}
-		}
-		if sub := reZypUsed.FindStringSubmatch(line); len(sub) == 3 {
-			if b, ok := parseByteUnit(sub[1], sub[2]); ok {
-				m.NetDeltaBytes = b
-				m.HasNetDelta = true
-			}
-		}
-		if sub := reZypFreed.FindStringSubmatch(line); len(sub) == 3 {
-			if b, ok := parseByteUnit(sub[1], sub[2]); ok {
-				m.NetDeltaBytes = -b
-				m.HasNetDelta = true
 			}
 		}
 
@@ -571,17 +469,6 @@ func parseTxOutputMetrics(applied []string, lines []string) parsedTxMetrics {
 				countAction(strings.ToLower(sub[1]), sub[2])
 			}
 		}
-	}
-
-	if hasPacNet {
-		m.NetDeltaBytes = pacNet
-		m.HasNetDelta = true
-	} else if hasPacRem && !hasPacInst {
-		m.NetDeltaBytes = -pacRem
-		m.HasNetDelta = true
-	} else if hasPacInst && !m.HasNetDelta {
-		m.NetDeltaBytes = pacInst
-		m.HasNetDelta = true
 	}
 
 	if hasAptCounts && (m.InstalledCount+m.UpgradedCount+m.RemovedCount+m.ReinstalledCount == 0) {

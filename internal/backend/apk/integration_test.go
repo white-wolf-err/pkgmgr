@@ -8,13 +8,13 @@ import (
 	"os/exec"
 	"testing"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/history"
 )
 
 func TestLiveAlpineContainerFlow(t *testing.T) {
-	if os.Getenv("PKGMGR_ALLOW_LIVE_CONTAINER_TEST") != "1" {
-		t.Skip("set PKGMGR_ALLOW_LIVE_CONTAINER_TEST=1 inside an ephemeral Alpine container")
+	if os.Getenv("RIG_ALLOW_LIVE_CONTAINER_TEST") != "1" {
+		t.Skip("set RIG_ALLOW_LIVE_CONTAINER_TEST=1 inside an ephemeral Alpine container")
 	}
 	caps := backend.DetectSystem()
 	if !caps.HasApk {

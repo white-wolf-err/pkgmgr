@@ -1,7 +1,7 @@
-#compdef pkgmgr
+#compdef rig
 
-# Dynamic Zsh completion for pkgmgr with fzf-tab compatibility and fzf widget support.
-_pkgmgr() {
+# Dynamic Zsh completion for rig with fzf-tab compatibility and fzf widget support.
+_rig() {
   local -a args raw_lines entries
   local line val desc escaped_val
 
@@ -11,12 +11,12 @@ _pkgmgr() {
     args=("")
   fi
 
-  local bin="pkgmgr"
+  local bin="rig"
   if (( $+words[1] )) && [[ -n "${words[1]}" ]]; then
     bin="${words[1]}"
   fi
 
-  raw_lines=("${(@f)$(PKGMGR_COMPLETE_SHELL=zsh command "$bin" __complete "${args[@]}" 2>/dev/null)}")
+  raw_lines=("${(@f)$(RIG_COMPLETE_SHELL=zsh command "$bin" __complete "${args[@]}" 2>/dev/null)}")
   if (( ${#raw_lines} == 0 )); then
     return 1
   fi
@@ -40,11 +40,11 @@ _pkgmgr() {
 
   # _describe produces fzf-tab compatible candidate + description metadata
   # and falls back cleanly when fzf-tab or a TTY is unavailable.
-  _describe -t pkgmgr-candidates 'pkgmgr' entries
+  _describe -t rig-candidates 'rig' entries
 }
 
 # Interactive fzf package selection widget (Ctrl-X Ctrl-P when fzf is installed).
-_pkgmgr_fzf_complete() {
+_rig_fzf_complete() {
   emulate -L zsh
   setopt localoptions no_aliases
 
@@ -58,7 +58,7 @@ _pkgmgr_fzf_complete() {
   [[ "$LBUFFER" == *[[:space:]] ]] && trailing_space=1
   buf_words=(${(z)LBUFFER})
 
-  if (( ${#buf_words} == 0 )) || [[ "${buf_words[1]:t}" != "pkgmgr" ]]; then
+  if (( ${#buf_words} == 0 )) || [[ "${buf_words[1]:t}" != "rig" ]]; then
     zle complete-word
     return
   fi
@@ -91,7 +91,7 @@ _pkgmgr_fzf_complete() {
   [[ -n "${NO_COLOR:-}" ]] && fzf_opts+=(--color=bw)
   [[ -n "$query" ]] && fzf_opts+=(--query="$query")
 
-  selected=("${(@f)$(PKGMGR_COMPLETE_SHELL=fzf command "$bin" __complete "${args[@]}" 2>/dev/null | fzf "${fzf_opts[@]}")}")
+  selected=("${(@f)$(RIG_COMPLETE_SHELL=fzf command "$bin" __complete "${args[@]}" 2>/dev/null | fzf "${fzf_opts[@]}")}")
   zle reset-prompt
 
   if (( ${#selected} == 0 )); then
@@ -116,12 +116,12 @@ _pkgmgr_fzf_complete() {
 }
 
 if [[ -o interactive ]] && (( $+functions[zle] )) && (( $+commands[fzf] )); then
-  zle -N _pkgmgr_fzf_complete
-  bindkey '^X^P' _pkgmgr_fzf_complete
+  zle -N _rig_fzf_complete
+  bindkey '^X^P' _rig_fzf_complete
 fi
 
-if [[ "${funcstack[1]:-}" == "_pkgmgr" ]]; then
-  _pkgmgr "$@"
+if [[ "${funcstack[1]:-}" == "_rig" ]]; then
+  _rig "$@"
 elif (( $+functions[compdef] )); then
-  compdef _pkgmgr pkgmgr
+  compdef _rig rig
 fi

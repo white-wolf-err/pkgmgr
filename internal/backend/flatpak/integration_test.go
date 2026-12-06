@@ -7,12 +7,12 @@ import (
 	"os"
 	"testing"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 func TestLiveHostFlatpakReadOnlyFlow(t *testing.T) {
-	if os.Getenv("PKGMGR_ALLOW_LIVE_HOST_READONLY") != "1" {
-		t.Skip("set PKGMGR_ALLOW_LIVE_HOST_READONLY=1 to verify read-only Flatpak queries on host")
+	if os.Getenv("RIG_ALLOW_LIVE_HOST_READONLY") != "1" {
+		t.Skip("set RIG_ALLOW_LIVE_HOST_READONLY=1 to verify read-only Flatpak queries on host")
 	}
 	caps := backend.DetectSystem()
 	if !caps.HasFlatpak {

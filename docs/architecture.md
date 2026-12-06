@@ -1,10 +1,10 @@
 # Architecture
 
-`pkgmgr` follows a strict layered architecture with hard boundaries between OS/package-manager execution and the Bubble Tea v2 terminal UI.
+`rig` follows a strict layered architecture with hard boundaries between OS/package-manager execution and the Bubble Tea v2 terminal UI.
 
 ## Package Boundaries
 
-- `cmd/pkgmgr/` — CLI flag parsing (`--tab`, `--variant`, `--update`, `--interactive`, `--dry-run`, `--sync`, `--config`, `--allow-root`, `--version`), single-instance lockfile, signal handling (`SIGHUP`, `SIGTERM`, `SIGQUIT`), and multi-backend wiring.
+- `cmd/rig/` — CLI flag parsing (`--tab`, `--variant`, `--update`, `--interactive`, `--dry-run`, `--sync`, `--config`, `--allow-root`, `--version`), single-instance lockfile, signal handling (`SIGHUP`, `SIGTERM`, `SIGQUIT`), and multi-backend wiring.
 - `internal/appmeta/` — Single source of truth for app name (`Name`), repository name, and `-ldflags` build metadata.
 - `internal/backend/` — Core domain types (`PkgKey`, `Package`, `UpdateItem`, `RepoInfo`, `TxAction`, `CommandSpec`), `/etc/os-release` + binary detection (`detect.go`), `MultiProvider` / `MultiRepoManager` multiplexing (`registry.go`), and shared locale-safe command/atomic-write helpers (`helpers.go`).
 - `internal/backend/<name>/` — Self-contained distro/source backends: `arch`, `aur`, `flatpak`, `apt`, `dnf`, `zypper`, `snap`, `apk`.
@@ -40,4 +40,4 @@ Every session and transaction appends structured records to:
 - `$XDG_STATE_HOME/<app>/history.log` (JSONL)
 - `$XDG_STATE_HOME/<app>/operations.log` (plain text)
 
-Before executing a transaction, `Tracker` writes `$XDG_STATE_HOME/<app>/active_run.json` containing the target PID, start time, command, and target packages. If `pkgmgr` receives `SIGHUP`, `SIGTERM`, `SIGQUIT`, or `SIGINT`, it records an explicit termination event; if the process suffers `SIGKILL` or power loss, the next startup calls `ReconcileStaleRuns()` to inspect `/proc/<pid>` and close out stale runs as `crashed`.
+Before executing a transaction, `Tracker` writes `$XDG_STATE_HOME/<app>/active_run.json` containing the target PID, start time, command, and target packages. If `rig` receives `SIGHUP`, `SIGTERM`, `SIGQUIT`, or `SIGINT`, it records an explicit termination event; if the process suffers `SIGKILL` or power loss, the next startup calls `ReconcileStaleRuns()` to inspect `/proc/<pid>` and close out stale runs as `crashed`.

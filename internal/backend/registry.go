@@ -2,7 +2,9 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -144,8 +146,24 @@ func (m *MultiProvider) ListAvailable(ctx context.Context) ([]Package, error) {
 	}
 	wg.Wait()
 
-	if primaryRes.err != nil && len(extras) == 0 {
+	if primaryRes.err != nil {
 		return nil, primaryRes.err
+	}
+	if (m.primary == nil || !m.primary.Available(ctx)) && len(extras) > 0 {
+		var firstErr error
+		anyOK := false
+		for _, r := range extraRes {
+			if r.err == nil {
+				anyOK = true
+				break
+			}
+			if firstErr == nil {
+				firstErr = r.err
+			}
+		}
+		if !anyOK && firstErr != nil {
+			return nil, firstErr
+		}
 	}
 
 	total := len(primaryRes.pkgs)
@@ -205,8 +223,24 @@ func (m *MultiProvider) ListInstalled(ctx context.Context) ([]Package, error) {
 	}
 	wg.Wait()
 
-	if primaryRes.err != nil && len(ownExtras) == 0 {
+	if primaryRes.err != nil {
 		return nil, primaryRes.err
+	}
+	if (m.primary == nil || !m.primary.Available(ctx)) && len(ownExtras) > 0 {
+		var firstErr error
+		anyOK := false
+		for _, r := range extraRes {
+			if r.err == nil {
+				anyOK = true
+				break
+			}
+			if firstErr == nil {
+				firstErr = r.err
+			}
+		}
+		if !anyOK && firstErr != nil {
+			return nil, firstErr
+		}
 	}
 
 	pkgs := make([]Package, 0, len(primaryRes.pkgs)+16)
@@ -259,8 +293,24 @@ func (m *MultiProvider) ListUpdates(ctx context.Context) ([]UpdateItem, error) {
 	}
 	wg.Wait()
 
-	if primaryRes.err != nil && len(extras) == 0 {
+	if primaryRes.err != nil {
 		return nil, primaryRes.err
+	}
+	if (m.primary == nil || !m.primary.Available(ctx)) && len(extras) > 0 {
+		var firstErr error
+		anyOK := false
+		for _, r := range extraRes {
+			if r.err == nil {
+				anyOK = true
+				break
+			}
+			if firstErr == nil {
+				firstErr = r.err
+			}
+		}
+		if !anyOK && firstErr != nil {
+			return nil, firstErr
+		}
 	}
 
 	primaryNames := make(map[string]struct{}, len(primaryRes.items))
@@ -309,6 +359,34 @@ func (m *MultiProvider) Inspect(ctx context.Context, key PkgKey) (Package, error
 			if localPkg.Reason != ReasonUnknown {
 				pkg.Reason = localPkg.Reason
 			}
+			if pkg.Architecture == "" {
+				pkg.Architecture = localPkg.Architecture
+			}
+			if pkg.BuildDate == "" {
+				pkg.BuildDate = localPkg.BuildDate
+			}
+			if pkg.InstalledSize <= 0 {
+				pkg.InstalledSize = localPkg.InstalledSize
+			}
+			if pkg.Packager == "" {
+				pkg.Packager = localPkg.Packager
+			}
+			if pkg.SHA256Sum == "" {
+				pkg.SHA256Sum = localPkg.SHA256Sum
+			}
+			if pkg.Signatures == "" {
+				pkg.Signatures = localPkg.Signatures
+			}
+			if pkg.Description == "" {
+				pkg.Description = localPkg.Description
+			}
+			if pkg.URL == "" {
+				pkg.URL = localPkg.URL
+			}
+			if len(pkg.Licenses) == 0 {
+				pkg.Licenses = localPkg.Licenses
+			}
+			pkg.Foreign = pkg.Foreign || localPkg.Foreign
 			pkg.InstallDate = localPkg.InstallDate
 			pkg.InstallScript = localPkg.InstallScript
 			pkg.BackupFiles = localPkg.BackupFiles
@@ -321,6 +399,26 @@ func (m *MultiProvider) Inspect(ctx context.Context, key PkgKey) (Package, error
 		}
 	}
 	return pkg, err
+}
+
+func aurUpgradeProvider(extras []PackageProvider) PackageProvider {
+	if os.Geteuid() == 0 {
+		// AUR helpers (yay/paru) refuse to run -Syu as root; fall back to primary pacman -Syu.
+		return nil
+	}
+	for _, ex := range extras {
+		if ex.ID() == "aur" {
+			hasHelper := true
+			if hc, ok := ex.(interface{ HelperBinary() string }); ok {
+				hasHelper = hc.HelperBinary() != ""
+			}
+			if hasHelper {
+				return ex
+			}
+			break
+		}
+	}
+	return nil
 }
 
 func (m *MultiProvider) routeActions(actions []TxAction) (primaryActs []TxAction, byExtra map[string][]TxAction, hasSysUpgrade bool) {
@@ -367,11 +465,15 @@ func (m *MultiProvider) DryRun(ctx context.Context, actions []TxAction, explicit
 		mergeRes(r)
 	}
 
-	for _, ex := range m.activeExtras(ctx) {
+	extras := m.activeExtras(ctx)
+	useAURUpgrade := aurUpgradeProvider(extras) != nil
+	for _, ex := range extras {
 		acts := append([]TxAction(nil), byExtra[ex.ID()]...)
 		if hasSysUpgrade {
 			if ex.ID() == "aur" {
-				acts = append(acts, TxAction{Op: OpSystemUpgrade})
+				if useAURUpgrade {
+					acts = append(acts, TxAction{Op: OpSystemUpgrade})
+				}
 			} else if ups, uErr := ex.ListUpdates(ctx); uErr == nil && len(ups) > 0 {
 				acts = append(acts, TxAction{Op: OpSystemUpgrade})
 			}
@@ -413,19 +515,7 @@ func (m *MultiProvider) BuildTx(actions []TxAction, interactive bool, explicitPr
 
 	ctx := context.Background()
 	extras := m.activeExtras(ctx)
-	var aurProv PackageProvider
-	for _, ex := range extras {
-		if ex.ID() == "aur" {
-			hasHelper := true
-			if hc, ok := ex.(interface{ HelperBinary() string }); ok {
-				hasHelper = hc.HelperBinary() != ""
-			}
-			if hasHelper {
-				aurProv = ex
-			}
-			break
-		}
-	}
+	aurProv := aurUpgradeProvider(extras)
 
 	var cmds []CommandSpec
 	// 1. Removals first on primary OS provider.
@@ -511,23 +601,13 @@ func (m *MultiProvider) BuildSystemUpgrade(interactive bool) ([]CommandSpec, err
 	extras := m.activeExtras(ctx)
 	var cmds []CommandSpec
 	usedAUR := false
-	for _, ex := range extras {
-		if ex.ID() == "aur" {
-			hasHelper := true
-			if hc, ok := ex.(interface{ HelperBinary() string }); ok {
-				hasHelper = hc.HelperBinary() != ""
-			}
-			if !hasHelper {
-				break
-			}
-			specs, err := ex.BuildSystemUpgrade(interactive)
-			if err != nil {
-				return nil, err
-			}
-			cmds = append(cmds, specs...)
-			usedAUR = true
-			break
+	if aurProv := aurUpgradeProvider(extras); aurProv != nil {
+		specs, err := aurProv.BuildSystemUpgrade(interactive)
+		if err != nil {
+			return nil, err
 		}
+		cmds = append(cmds, specs...)
+		usedAUR = true
 	}
 	if !usedAUR && m.primary != nil {
 		specs, err := m.primary.BuildSystemUpgrade(interactive)
@@ -641,12 +721,136 @@ func NativeInstalledNames(primaryID string, pkgs []Package) []string {
 	return out
 }
 
+// CleanupSources returns ["all", primaryID, ...] for all active cleanup sources.
+func (m *MultiProvider) CleanupSources(ctx context.Context) []string {
+	out := []string{"all"}
+	if m.primary != nil && m.primary.Available(ctx) {
+		out = append(out, m.primary.ID())
+	}
+	for _, ex := range m.activeExtras(ctx) {
+		out = append(out, ex.ID())
+	}
+	return out
+}
+
 func (m *MultiProvider) BuildCleanupOrphans(pkgs []string, interactive bool) ([]CommandSpec, error) {
-	return m.primary.BuildCleanupOrphans(pkgs, interactive)
+	return m.BuildCleanupOrphansForSource(context.Background(), "all", pkgs, interactive)
+}
+
+// BuildCleanupOrphansForSource builds orphan removal commands for a single backend
+// ("pacman", "aur", "flatpak", "apt", "dnf", "zypper", "apk") or all active layers.
+func (m *MultiProvider) BuildCleanupOrphansForSource(ctx context.Context, source string, pkgs []string, interactive bool) ([]CommandSpec, error) {
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src != "" && src != "all" {
+		p := m.providerBySource(ctx, src)
+		if p == nil {
+			return nil, fmt.Errorf("source %q is not active on this system", source)
+		}
+		return p.BuildCleanupOrphans(pkgs, interactive)
+	}
+
+	var specs []CommandSpec
+	var notes []string
+	if m.primary != nil && m.primary.Available(ctx) && len(pkgs) > 0 {
+		pSpecs, err := m.primary.BuildCleanupOrphans(pkgs, interactive)
+		if err == nil {
+			specs = append(specs, pSpecs...)
+		} else {
+			notes = append(notes, err.Error())
+		}
+	}
+	for _, ex := range m.activeExtras(ctx) {
+		if ex.ID() == "snap" {
+			continue
+		}
+		if ex.ID() == "aur" && m.primary != nil && m.primary.ID() == "pacman" {
+			// On Arch, pacman -Rns already removes Qdtq orphans (including AUR ones) when pkgs
+			// is non-empty; when pkgs is empty, avoid prompting sudo for a no-op yay -Yc/paru -c.
+			continue
+		}
+		eSpecs, err := ex.BuildCleanupOrphans(nil, interactive)
+		if err == nil {
+			specs = append(specs, eSpecs...)
+		} else {
+			notes = append(notes, ex.ID()+": "+err.Error())
+		}
+	}
+	if len(specs) == 0 {
+		if m.primary != nil && m.primary.ID() == "apk" {
+			return nil, fmt.Errorf("alpine apk removes unused dependencies automatically on apk del")
+		}
+		if len(notes) > 0 && len(pkgs) > 0 {
+			return nil, fmt.Errorf("%s", strings.Join(notes, "; "))
+		}
+		return nil, fmt.Errorf("no unused orphan packages or runtimes to remove")
+	}
+	return specs, nil
 }
 
 func (m *MultiProvider) BuildCleanupCache(interactive bool) ([]CommandSpec, error) {
-	return m.primary.BuildCleanupCache(interactive)
+	return m.BuildCleanupCacheForSource(context.Background(), "all", CacheCleanSmart, interactive)
+}
+
+func (m *MultiProvider) BuildCleanupCacheMode(mode CacheCleanMode, interactive bool) ([]CommandSpec, error) {
+	return m.BuildCleanupCacheForSource(context.Background(), "all", mode, interactive)
+}
+
+// BuildCleanupCacheForSource builds cache/revision cleanup commands across all
+// active layers or a specific backend, in smart-retention or full-purge mode.
+func (m *MultiProvider) BuildCleanupCacheForSource(ctx context.Context, source string, mode CacheCleanMode, interactive bool) ([]CommandSpec, error) {
+	buildOne := func(p PackageProvider) ([]CommandSpec, error) {
+		if dc, ok := p.(DeepCacheCleaner); ok {
+			return dc.BuildCleanupCacheMode(mode, interactive)
+		}
+		return p.BuildCleanupCache(interactive)
+	}
+
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src != "" && src != "all" {
+		p := m.providerBySource(ctx, src)
+		if p == nil {
+			return nil, fmt.Errorf("source %q is not active on this system", source)
+		}
+		return buildOne(p)
+	}
+
+	var specs []CommandSpec
+	var notes []string
+	if m.primary != nil && m.primary.Available(ctx) {
+		pSpecs, err := buildOne(m.primary)
+		if err == nil {
+			specs = append(specs, pSpecs...)
+		} else {
+			notes = append(notes, err.Error())
+		}
+	}
+	for _, ex := range m.activeExtras(ctx) {
+		eSpecs, err := buildOne(ex)
+		if err == nil {
+			specs = append(specs, eSpecs...)
+		} else {
+			notes = append(notes, ex.ID()+": "+err.Error())
+		}
+	}
+	if len(specs) == 0 {
+		if len(notes) > 0 {
+			return nil, fmt.Errorf("%s", strings.Join(notes, "; "))
+		}
+		return nil, fmt.Errorf("no package caches available to clean")
+	}
+	return specs, nil
+}
+
+func (m *MultiProvider) providerBySource(ctx context.Context, id string) PackageProvider {
+	if m.primary != nil && m.primary.Available(ctx) && strings.EqualFold(m.primary.ID(), id) {
+		return m.primary
+	}
+	for _, ex := range m.activeExtras(ctx) {
+		if strings.EqualFold(ex.ID(), id) {
+			return ex
+		}
+	}
+	return nil
 }
 
 func (m *MultiProvider) ProtectedPackages(ctx context.Context) (map[string]string, error) {
@@ -686,9 +890,9 @@ func NewMultiRepoManager(rms ...RepoManager) *MultiRepoManager {
 
 func (m *MultiRepoManager) ListRepos(ctx context.Context) ([]RepoInfo, error) {
 	var all []RepoInfo
-	for _, rm := range m.managers {
+	for i, rm := range m.managers {
 		repos, err := rm.ListRepos(ctx)
-		if err != nil && len(m.managers) == 1 {
+		if err != nil && i == 0 {
 			return nil, err
 		}
 		all = append(all, repos...)
@@ -699,23 +903,42 @@ func (m *MultiRepoManager) ListRepos(ctx context.Context) ([]RepoInfo, error) {
 	return all, nil
 }
 
-func (m *MultiRepoManager) primaryForOrder(ctx context.Context, orderedIDs []string) (RepoManager, error) {
-	if len(m.managers) == 0 {
-		return nil, fmt.Errorf("no repo manager configured")
+func sameStringSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	if len(m.managers) == 1 {
-		return m.managers[0], nil
-	}
-	for _, rm := range m.managers {
-		repos, err := rm.ListRepos(ctx)
-		if err != nil {
-			continue
-		}
-		if len(repos) == len(orderedIDs) {
-			return rm, nil
+	for i := range a {
+		if a[i] != b[i] {
+			return false
 		}
 	}
-	return m.managers[0], nil
+	return true
+}
+
+func (m *MultiRepoManager) partitionOrders(ctx context.Context, orderedIDs, oldIDs []string) (newByIdx, oldByIdx, curByIdx [][]string, fullCur []string) {
+	newByIdx = make([][]string, len(m.managers))
+	oldByIdx = make([][]string, len(m.managers))
+	curByIdx = make([][]string, len(m.managers))
+	ownerOf := make(map[string]int)
+	for i, rm := range m.managers {
+		repos, _ := rm.ListRepos(ctx)
+		for _, r := range repos {
+			ownerOf[r.ID] = i
+			curByIdx[i] = append(curByIdx[i], r.ID)
+			fullCur = append(fullCur, r.ID)
+		}
+	}
+	for _, id := range orderedIDs {
+		if idx, ok := ownerOf[id]; ok {
+			newByIdx[idx] = append(newByIdx[idx], id)
+		}
+	}
+	for _, id := range oldIDs {
+		if idx, ok := ownerOf[id]; ok {
+			oldByIdx[idx] = append(oldByIdx[idx], id)
+		}
+	}
+	return newByIdx, oldByIdx, curByIdx, fullCur
 }
 
 func (m *MultiRepoManager) PreviewReorder(ctx context.Context, orderedIDs []string) (RepoChangeDiff, error) {
@@ -725,69 +948,60 @@ func (m *MultiRepoManager) PreviewReorder(ctx context.Context, orderedIDs []stri
 	if len(m.managers) == 1 {
 		return m.managers[0].PreviewReorder(ctx, orderedIDs)
 	}
-	// Partition orderedIDs per RepoManager while maintaining exact per-manager slice.
-	byIdx := make([][]string, len(m.managers))
-	ownerOf := make(map[string]int)
-	for i, rm := range m.managers {
-		repos, _ := rm.ListRepos(ctx)
-		for _, r := range repos {
-			ownerOf[r.ID] = i
-		}
-	}
-	for _, id := range orderedIDs {
-		if idx, ok := ownerOf[id]; ok {
-			byIdx[idx] = append(byIdx[idx], id)
-		}
-	}
+	newByIdx, _, curByIdx, fullCur := m.partitionOrders(ctx, orderedIDs, nil)
 	var diffs []string
-	var activeTarget string
+	var targets []string
 	var backupDir string
 	for i, rm := range m.managers {
-		if len(byIdx[i]) == 0 {
+		if len(newByIdx[i]) == 0 || sameStringSlice(newByIdx[i], curByIdx[i]) {
 			continue
 		}
-		d, err := rm.PreviewReorder(ctx, byIdx[i])
+		d, err := rm.PreviewReorder(ctx, newByIdx[i])
 		if err != nil {
 			return RepoChangeDiff{}, err
 		}
-		if activeTarget == "" {
-			activeTarget = d.TargetPath
+		if d.UnifiedDiff == "" {
+			continue
+		}
+		if d.TargetPath != "" {
+			targets = append(targets, d.TargetPath)
+		}
+		if backupDir == "" {
 			backupDir = d.BackupDir
 		}
 		diffs = append(diffs, d.UnifiedDiff)
 	}
 	return RepoChangeDiff{
-		TargetPath:  activeTarget,
+		TargetPath:  strings.Join(targets, ", "),
 		UnifiedDiff: strings.Join(diffs, "\n"),
 		BackupDir:   backupDir,
 		Validated:   true,
+		OldOrder:    fullCur,
 		NewOrder:    append([]string(nil), orderedIDs...),
 		NewContent:  []byte(strings.Join(orderedIDs, "\n")),
 	}, nil
 }
 
 func (m *MultiRepoManager) ApplyReorder(ctx context.Context, diff RepoChangeDiff) error {
+	if len(m.managers) == 0 {
+		return fmt.Errorf("no repo manager configured")
+	}
 	if len(m.managers) == 1 {
 		return m.managers[0].ApplyReorder(ctx, diff)
 	}
-	byIdx := make([][]string, len(m.managers))
-	ownerOf := make(map[string]int)
+	newByIdx, oldByIdx, curByIdx, _ := m.partitionOrders(ctx, diff.NewOrder, diff.OldOrder)
 	for i, rm := range m.managers {
-		repos, _ := rm.ListRepos(ctx)
-		for _, r := range repos {
-			ownerOf[r.ID] = i
-		}
-	}
-	for _, id := range diff.NewOrder {
-		if idx, ok := ownerOf[id]; ok {
-			byIdx[idx] = append(byIdx[idx], id)
-		}
-	}
-	for i, rm := range m.managers {
-		if len(byIdx[i]) == 0 {
+		if len(newByIdx[i]) == 0 {
 			continue
 		}
-		d, err := rm.PreviewReorder(ctx, byIdx[i])
+		baseline := curByIdx[i]
+		if len(diff.OldOrder) > 0 {
+			baseline = oldByIdx[i]
+		}
+		if sameStringSlice(newByIdx[i], baseline) {
+			continue
+		}
+		d, err := rm.PreviewReorder(ctx, newByIdx[i])
 		if err != nil {
 			return err
 		}
@@ -804,14 +1018,61 @@ func (m *MultiRepoManager) ListBackups(ctx context.Context) ([]BackupEntry, erro
 	if len(m.managers) == 0 {
 		return nil, nil
 	}
-	return m.managers[0].ListBackups(ctx)
+	if len(m.managers) == 1 {
+		return m.managers[0].ListBackups(ctx)
+	}
+	var all []BackupEntry
+	seen := make(map[string]bool)
+	for i, rm := range m.managers {
+		entries, err := rm.ListBackups(ctx)
+		if err != nil && i == 0 {
+			return nil, err
+		}
+		for _, e := range entries {
+			if !seen[e.ID] {
+				seen[e.ID] = true
+				all = append(all, e)
+			}
+		}
+	}
+	sort.Slice(all, func(i, j int) bool {
+		return all[i].ID > all[j].ID
+	})
+	return all, nil
 }
 
 func (m *MultiRepoManager) RollbackBackup(ctx context.Context, backupID string) error {
 	if len(m.managers) == 0 {
 		return fmt.Errorf("no repo manager configured")
 	}
-	return m.managers[0].RollbackBackup(ctx, backupID)
+	if len(m.managers) == 1 {
+		return m.managers[0].RollbackBackup(ctx, backupID)
+	}
+	var firstErr error
+	for _, rm := range m.managers {
+		entries, err := rm.ListBackups(ctx)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.ID == backupID {
+				return rm.RollbackBackup(ctx, backupID)
+			}
+		}
+	}
+	for _, rm := range m.managers {
+		err := rm.RollbackBackup(ctx, backupID)
+		if err == nil {
+			return nil
+		}
+		if firstErr == nil && !errors.Is(err, os.ErrNotExist) {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	return fmt.Errorf("backup %q not found", backupID)
 }
 
 // ListPrimaryCatalog loads only the primary OS backend's available catalog,
@@ -926,10 +1187,10 @@ func (m *MultiProvider) SyncAllFast(
 	}
 	wg.Wait()
 
-	if primaryAvailErr != nil && len(extras) == 0 {
+	if primaryAvailErr != nil {
 		return nil, nil, nil, nil, nil, primaryAvailErr
 	}
-	if primaryInstErr != nil && len(extras) == 0 {
+	if primaryInstErr != nil {
 		return nil, nil, nil, nil, nil, primaryInstErr
 	}
 

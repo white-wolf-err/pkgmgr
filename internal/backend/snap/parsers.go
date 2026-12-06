@@ -4,9 +4,10 @@ package snap
 import (
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 type snapStoreResult struct {
@@ -125,15 +126,56 @@ func parseSnapList(raw string) []backend.Package {
 	return pkgs
 }
 
+type snapRevision struct {
+	Name string
+	Rev  string
+}
+
+// parseSnapDisabledRevisions extracts disabled old revisions from `snap list --all --unicode=never`.
+func parseSnapDisabledRevisions(raw string) []snapRevision {
+	var revs []snapRevision
+	for i, line := range strings.Split(raw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 6 {
+			continue
+		}
+		if i == 0 && strings.EqualFold(fields[0], "Name") {
+			continue
+		}
+		for _, tok := range strings.Split(strings.ToLower(strings.Join(fields[5:], ",")), ",") {
+			if strings.TrimSpace(tok) == "disabled" {
+				revs = append(revs, snapRevision{
+					Name: fields[0],
+					Rev:  fields[2],
+				})
+				break
+			}
+		}
+	}
+	return revs
+}
+
 // parseSnapRefreshList parses `snap refresh --list`.
 func parseSnapRefreshList(raw string, curVerByName map[string]string) []backend.UpdateItem {
 	var ups []backend.UpdateItem
 	for i, line := range strings.Split(raw, "\n") {
-		fields := strings.Fields(line)
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		lo := strings.ToLower(trimmed)
+		if strings.HasPrefix(lo, "all snaps") || strings.HasPrefix(lo, "no snaps") {
+			continue
+		}
+		fields := strings.Fields(trimmed)
 		if len(fields) < 4 {
 			continue
 		}
 		if i == 0 && strings.EqualFold(fields[0], "Name") {
+			continue
+		}
+		// Column 3 (Rev) is always an integer revision in `snap refresh --list`.
+		if _, err := strconv.Atoi(fields[2]); err != nil {
 			continue
 		}
 		name := fields[0]
@@ -161,11 +203,51 @@ func parseSnapRefreshList(raw string, curVerByName map[string]string) []backend.
 // parseSnapInfo parses `snap info <name>` output.
 func parseSnapInfo(raw string, base backend.Package) backend.Package {
 	pkg := base
+	inBlock := ""
+	channelVersionSet := false
 	for _, line := range strings.Split(raw, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
+		if strings.TrimSpace(line) == "" {
 			continue
 		}
+		indented := strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")
+		trimmed := strings.TrimSpace(line)
+		if indented {
+			if inBlock == "description" {
+				continue
+			}
+			if inBlock == "channels" {
+				chName, chVal, ok := strings.Cut(trimmed, ":")
+				if !ok {
+					continue
+				}
+				chFields := strings.Fields(strings.TrimSpace(chVal))
+				if len(chFields) == 0 || chFields[0] == "↑" || chFields[0] == "--" || chFields[0] == "–" {
+					continue
+				}
+				isStable := strings.EqualFold(strings.TrimSpace(chName), "latest/stable")
+				if !channelVersionSet || isStable {
+					if !pkg.Installed || pkg.Version == "" || isStable {
+						pkg.Version = chFields[0]
+					}
+					for _, tok := range chFields[1:] {
+						switch strings.ToLower(tok) {
+						case "classic":
+							pkg.ExtendedData = "classic"
+						default:
+							if pkg.DownloadSize == 0 && strings.HasSuffix(strings.ToLower(tok), "b") {
+								if sz := backend.ParseHumanBytes(tok); sz > 0 {
+									pkg.DownloadSize = sz
+								}
+							}
+						}
+					}
+					channelVersionSet = true
+				}
+			}
+			continue
+		}
+
+		inBlock = ""
 		k, v, ok := strings.Cut(trimmed, ":")
 		if !ok {
 			continue
@@ -181,6 +263,10 @@ func parseSnapInfo(raw string, base backend.Package) backend.Package {
 			if pkg.Description == "" {
 				pkg.Description = val
 			}
+		case "description":
+			inBlock = "description"
+		case "channels":
+			inBlock = "channels"
 		case "publisher":
 			pkg.Maintainer = val
 		case "store-url":
@@ -199,8 +285,8 @@ func parseSnapInfo(raw string, base backend.Package) backend.Package {
 				}
 			}
 			for _, f := range fields {
-				if strings.HasPrefix(f, "(") {
-					continue
+				if strings.EqualFold(f, "classic") {
+					pkg.ExtendedData = "classic"
 				}
 			}
 		case "snap-id":

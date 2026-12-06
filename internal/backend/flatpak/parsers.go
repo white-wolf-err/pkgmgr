@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 // parseRemoteLs parses tab-delimited `flatpak remote-ls --app --columns=origin:full,application:full,name:full,version:full,branch:full,description:full,download-size:full,installed-size:full`.
@@ -195,6 +195,9 @@ func parseUpdateList(raw string, scope string, instVerByKey map[string]string) [
 		}
 		curVer := instVerByKey[key.String()]
 		if curVer == "" {
+			curVer = instVerByKey[scope+":"+appID]
+		}
+		if curVer == "" {
 			curVer = instVerByKey[appID]
 		}
 		if curVer == "" {
@@ -245,9 +248,13 @@ func parseInfo(raw string, base backend.Package) backend.Package {
 			pkg.Architecture = val
 		case "version":
 			if val != "" {
-				pkg.Version = val
 				if pkg.Installed {
 					pkg.InstalledVersion = val
+					if pkg.Version == "" {
+						pkg.Version = val
+					}
+				} else {
+					pkg.Version = val
 				}
 			}
 		case "branch":
@@ -264,11 +271,11 @@ func parseInfo(raw string, base backend.Package) backend.Package {
 			pkg.InstalledSize = backend.ParseHumanBytes(val)
 		case "runtime":
 			if val != "" {
-				pkg.DependsOn = append(pkg.DependsOn, val)
+				pkg.DependsOn = appendUnique(pkg.DependsOn, val)
 			}
 		case "sdk":
 			if val != "" {
-				pkg.MakeDepends = append(pkg.MakeDepends, val)
+				pkg.MakeDepends = appendUnique(pkg.MakeDepends, val)
 			}
 		case "subject":
 			if pkg.ExtendedData == "" {
@@ -291,6 +298,15 @@ func parseInfo(raw string, base backend.Package) backend.Package {
 		pkg.DetailLoaded = true
 	}
 	return pkg
+}
+
+func appendUnique(items []string, val string) []string {
+	for _, existing := range items {
+		if existing == val {
+			return items
+		}
+	}
+	return append(items, val)
 }
 
 type remoteEntry struct {
@@ -336,15 +352,21 @@ func parseRemotes(raw string) []remoteEntry {
 			}
 		}
 		scope := "system"
-		if strings.Contains(opts, "user") {
-			scope = "user"
+		disabled := false
+		for _, tok := range strings.Split(opts, ",") {
+			switch strings.ToLower(strings.TrimSpace(tok)) {
+			case "user":
+				scope = "user"
+			case "disabled":
+				disabled = true
+			}
 		}
 		out = append(out, remoteEntry{
 			Name:     name,
 			Title:    title,
 			URL:      url,
 			Scope:    scope,
-			Disabled: strings.Contains(opts, "disabled"),
+			Disabled: disabled,
 			Priority: prio,
 		})
 	}

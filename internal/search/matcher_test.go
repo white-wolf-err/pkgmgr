@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 func TestIndexSearchAlphabeticalAndPreferredRepo(t *testing.T) {

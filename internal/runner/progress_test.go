@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/history"
 )
 
 func TestParsePacmanLine(t *testing.T) {
@@ -181,5 +181,93 @@ func TestParseTransactionStatsAcrossDistros(t *testing.T) {
 	})
 	if !dnfStats.HasDownloadBytes || dnfStats.DownloadBytes != 4*1024*1024 || dnfStats.InstalledDeltaBytes != 16*1024*1024 {
 		t.Fatalf("unexpected DNF stats: %+v", dnfStats)
+	}
+
+	// Cache cleanup prose lines must emit EventPhase, not fake package removals.
+	for _, line := range []string{
+		"removing all files from cache...",
+		"removing unused sync repositories...",
+		"removing uninstalled packages from cache...",
+		"removing old packages from cache...",
+		"removing AUR packages from cache...",
+		"removing untracked AUR files from cache...",
+	} {
+		ev := ParsePacmanLine(line)
+		if ev.Kind != EventPhase || ev.PkgName != "" {
+			t.Fatalf("expected EventPhase without fake PkgName for %q, got %+v", line, ev)
+		}
+	}
+
+	// Pacman download totals update EventDownload progress cleanly, while pre-commit
+	// verification lines become EventPhase instead of fake hook counters.
+	dlEv := ParsePacmanLine("Total ( 17/398)   3.2 GiB  11.9 MiB/s 02:47 [-----co] 61%")
+	if dlEv.Kind != EventDownload || dlEv.Current != 17 || dlEv.Total != 398 {
+		t.Fatalf("expected EventDownload 17/398, got %+v", dlEv)
+	}
+	chkEv := ParsePacmanLine("(398/398) checking available disk space   [----c] 99%")
+	if chkEv.Kind != EventPhase || !strings.Contains(chkEv.Phase, "checking available disk space") {
+		t.Fatalf("expected EventPhase for pre-commit check line, got %+v", chkEv)
+	}
+	if SuggestInteractiveRetry([]string{"This looks like a direct pacman system upgrade. Run omarchy update or sudo env OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman -Syu"}) {
+		t.Fatalf("expected SuggestInteractiveRetry false for Omarchy update guard block")
+	}
+
+	// Dotted package names must not be truncated before '.'.
+	dotCases := []struct {
+		line    string
+		wantAct string
+		wantPkg string
+	}{
+		{"(1/3) installing python-jaraco.context...", "installing", "python-jaraco.context"},
+		{"(2/3) upgrading db5.3...", "upgrading", "db5.3"},
+		{"(3/3) removing webkit2gtk-4.1...", "removing", "webkit2gtk-4.1"},
+		{"installing pipes.sh...", "installing", "pipes.sh"},
+		{"Setting up python3-zope.interface (6.0-1) ...", "installing", "python3-zope.interface"},
+		{"Purging configuration files for linux-image-6.1.0-18-amd64 (6.1.76-1) ...", "removing", "linux-image-6.1.0-18-amd64"},
+	}
+	for _, tc := range dotCases {
+		ev := ParsePacmanLine(tc.line)
+		if ev.Kind != EventPkgProgress || ev.PkgAction != tc.wantAct || ev.PkgName != tc.wantPkg {
+			t.Fatalf("dotted pkg %q: want %s:%s, got %+v", tc.line, tc.wantAct, tc.wantPkg, ev)
+		}
+	}
+
+	// DNF headers / prose lines must emit EventPhase, not fake EventPkgProgress.
+	for _, hdr := range []string{
+		"Installing dependencies:",
+		"Installing weak dependencies:",
+		"Removing unused dependencies:",
+		"Removing dependent packages:",
+		"Upgrading:",
+	} {
+		ev := ParsePacmanLine(hdr)
+		if ev.Kind == EventPkgProgress || ev.PkgName != "" {
+			t.Fatalf("DNF header %q must not emit EventPkgProgress, got %+v", hdr, ev)
+		}
+	}
+
+	// Multi-step remove + install transactions sum download & delta bytes cleanly.
+	multiStats, _ := ParseTransactionStats([]string{
+		"Total Removed Size:    50.00 MiB",
+		"Total Download Size:   10.00 MiB",
+		"Total Installed Size:  20.00 MiB",
+		"Total Download Size:   5.00 MiB",
+		"Total Installed Size:  4.00 MiB",
+	})
+	if !multiStats.HasDownloadBytes || multiStats.DownloadBytes != 15*1024*1024 {
+		t.Fatalf("expected summed multi-step DownloadBytes 15 MiB, got %+v", multiStats)
+	}
+	if !multiStats.HasSizeDelta || multiStats.InstalledDeltaBytes != -26*1024*1024 {
+		t.Fatalf("expected multi-step InstalledDeltaBytes -26 MiB, got %+v", multiStats)
+	}
+
+	// Single APT step with Need to get (cached prefix) + Fetched must not double DownloadBytes.
+	aptNoDouble, _ := ParseTransactionStats([]string{
+		"Need to get 500 kB/12.50 MiB of archives.",
+		"Fetched 12.50 MiB in 1s (12.50 MiB/s)",
+		"After this operation, 42.00 MiB of additional disk space will be used.",
+	})
+	if aptNoDouble.DownloadBytes != 12*1024*1024+512*1024 {
+		t.Fatalf("expected non-doubled APT DownloadBytes 12.5 MiB, got %+v", aptNoDouble)
 	}
 }

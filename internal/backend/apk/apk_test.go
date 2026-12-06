@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 func TestAPKParsersAndReorder(t *testing.T) {
@@ -78,5 +78,48 @@ etc/securetty
 	reOne, err := p.BuildReinstall([]string{"busybox"}, true)
 	if err != nil || len(reOne) != 1 || !strings.Contains(reOne[0].CommandLine(), "apk fix --reinstall busybox") {
 		t.Fatalf("unexpected APK BuildReinstall interactive: %+v err=%v", reOne, err)
+	}
+	smartSpecs, err := p.BuildCleanupCacheMode(backend.CacheCleanSmart, false)
+	if err != nil || len(smartSpecs) != 1 || !strings.Contains(smartSpecs[0].CommandLine(), "apk cache clean") {
+		t.Fatalf("unexpected APK smart cache clean: %+v err=%v", smartSpecs, err)
+	}
+	fullSpecs, err := p.BuildCleanupCacheMode(backend.CacheCleanFull, false)
+	if err != nil || len(fullSpecs) != 1 || !strings.Contains(fullSpecs[0].CommandLine(), "apk cache purge") {
+		t.Fatalf("unexpected APK full cache clean: %+v err=%v", fullSpecs, err)
+	}
+
+	// Verify multi-word SPDX licenses in parseApkList and Inspect on uninstalled pkgs (rc=1 with stdout).
+	spdxRaw := "ca-certificates-bundle-20261020-r0 x86_64 {ca-certificates} (MPL-2.0 AND MIT) [installed]\n" +
+		"musl-utils-1.2.6-r7 x86_64 {musl} (MIT AND BSD-2-Clause AND GPL-2.0-or-later) [installed]\n"
+	spdxPkgs := parseApkList(spdxRaw)
+	if len(spdxPkgs) != 2 || len(spdxPkgs[0].Licenses) != 1 || spdxPkgs[0].Licenses[0] != "MPL-2.0 AND MIT" ||
+		len(spdxPkgs[1].Licenses) != 1 || spdxPkgs[1].Licenses[0] != "MIT AND BSD-2-Clause AND GPL-2.0-or-later" {
+		t.Fatalf("expected multi-word SPDX licenses preserved in parseApkList, got %+v", spdxPkgs)
+	}
+
+	pInspect := NewProvider(Options{
+		Caps: backend.SystemCapabilities{HasApk: true},
+		RunCmd: func(_ context.Context, _ []string, _ string, args ...string) (string, string, int, error) {
+			joined := strings.Join(args, " ")
+			switch joined {
+			case "info -a jq":
+				return "jq-1.8.2-r0 description:\nJSON processor\n\njq-1.8.2-r0 webpage:\nhttps://jqlang.github.io/jq/\n\njq-1.8.2-r0 installed size:\n343 KiB\n\njq-1.8.2-r0 license:\nMIT\n", "", 1, nil
+			case "list jq":
+				return "jq-1.8.2-r0 x86_64 {jq} (MIT)\n", "", 0, nil
+			case "info -e jq":
+				return "", "", 1, nil
+			case "info -a nonexistent":
+				return "", "ERROR: nonexistent: Could not find package", 1, nil
+			default:
+				return "", "", 0, nil
+			}
+		},
+	})
+	jqInfo, err := pInspect.Inspect(context.Background(), backend.PkgKey{Backend: "apk", Repo: "alpine", Scope: "system", Name: "jq"})
+	if err != nil || !jqInfo.DetailLoaded || jqInfo.Installed || jqInfo.Version != "1.8.2-r0" || jqInfo.Architecture != "x86_64" || len(jqInfo.Licenses) != 1 || jqInfo.Licenses[0] != "MIT" {
+		t.Fatalf("expected uninstalled apk Inspect (rc=1 with stanza) to populate Version/Arch/Licenses, got %+v err=%v", jqInfo, err)
+	}
+	if _, err := pInspect.Inspect(context.Background(), backend.PkgKey{Backend: "apk", Name: "nonexistent"}); err == nil {
+		t.Fatal("expected error for nonexistent apk package")
 	}
 }

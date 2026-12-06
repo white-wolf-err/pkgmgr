@@ -16,24 +16,21 @@ This file documents the architecture, invariants, testing workflow, and extensio
 
 ---
 
-## 2. Placeholder Naming & Rename Guide
+## 2. Project Identity & Naming
 
-The project currently uses the working placeholder **`pkgmgr`**. When renaming to the final chosen name `<newname>`:
+The project is named **`rig`** (`github.com/white-wolf-err/rig`):
 
-1. Update `Name` and `RepoName` in `internal/appmeta/meta.go`.
-2. Update `module github.com/white-wolf-err/<newname>` in `go.mod` and imports across `cmd/` + `internal/`.
-3. Rename `cmd/pkgmgr` -> `cmd/<newname>`.
-4. Update `APP_NAME` / `PKG_CMD` in `Makefile`, `scripts/build.sh`, `scripts/test-podman.sh`, and `.github/workflows/*.yml`.
-5. Update `README.md` / `AGENTS.md` and run `gh repo rename <newname>` if already pushed.
-
-All XDG directories (`$XDG_CONFIG_HOME/<Name>`, `$XDG_CACHE_HOME/<Name>`, `$XDG_STATE_HOME/<Name>`), lockfile paths, and UI titles derive dynamically from `appmeta.Name`.
+1. `Name` and `RepoName` are defined in `internal/appmeta/meta.go` (`"rig"`).
+2. Module path in `go.mod` is `module github.com/white-wolf-err/rig`.
+3. Entrypoint lives at `cmd/rig/` and builds to `rig` (`APP_NAME` / `PKG_CMD` in `Makefile`, `scripts/build.sh`, `scripts/test-podman.sh`, `.github/workflows/release.yml`).
+4. All XDG directories (`$XDG_CONFIG_HOME/rig`, `$XDG_CACHE_HOME/rig`, `$XDG_STATE_HOME/rig`), lockfiles, config pin/override filenames (`99-rig.pref`, `99-rig.repo`), env vars (`RIG_*`), shell completions (`completions/_rig`, `rig.bash`, `rig.fish`, `rig.nu`), and UI titles derive from `rig`.
 
 ---
 
 ## 3. Repository Layout & Strict Boundaries
 
 ```text
-cmd/pkgmgr/           CLI flag parsing, root/lock checks, Bubble Tea program startup
+cmd/rig/              CLI flag parsing, root/lock checks, Bubble Tea program startup
 internal/
   appmeta/            Single source of truth for app name, version, and ldflags vars
   config/             XDG TOML config loader/writer and defaults
@@ -105,7 +102,7 @@ To add a new distro/source backend (e.g. `internal/backend/apt`):
 go test -race ./...
 
 # Verify static binary linkage (must report "not a dynamic executable" or static)
-ldd ./bin/pkgmgr
+ldd ./bin/rig
 
 # Run isolated rootless Podman multi-distro integration tests (Arch/AUR, Alpine, Debian, Fedora, openSUSE)
 ./scripts/test-podman.sh
@@ -114,6 +111,6 @@ ldd ./bin/pkgmgr
 ./scripts/test-distrobox.sh
 
 # Safe host read-only verification (never modifies host state)
-./bin/pkgmgr --dry-run
-PKGMGR_ALLOW_LIVE_HOST_READONLY=1 go test -count=1 -tags integration -v ./internal/backend/aur ./internal/backend/flatpak
+./bin/rig --dry-run
+RIG_ALLOW_LIVE_HOST_READONLY=1 go test -count=1 -tags integration -v ./internal/backend/aur ./internal/backend/flatpak
 ```

@@ -3,7 +3,6 @@ package arch
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/aymanbagabas/go-udiff"
@@ -218,38 +217,4 @@ func WriteTempConfig(content []byte) (string, error) {
 		return "", err
 	}
 	return name, nil
-}
-
-// atomicWriteLocal writes content to targetPath directly when the process already
-// has write permissions (e.g. root in Podman containers or unit tests).
-func atomicWriteLocal(targetPath string, content []byte, mode os.FileMode) error {
-	dir := filepath.Dir(targetPath)
-	tmp, err := os.CreateTemp(dir, ".pacman.conf-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if _, err := tmp.Write(content); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(mode); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, targetPath); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
 }

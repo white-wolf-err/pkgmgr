@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/history"
 )
 
 const samplePacmanConf = `# Header comment
@@ -107,5 +107,18 @@ func TestPreviewApplyAndRollbackLocalConf(t *testing.T) {
 	restoredOrder, _ := RepoSections(string(restoredBytes))
 	if restoredOrder[0] != "omarchy" || restoredOrder[1] != "core" {
 		t.Fatalf("rollback did not restore original order: %v", restoredOrder)
+	}
+
+	// Backup targeting a different path must be rejected before overwriting confPath.
+	otherFile := filepath.Join(dir, "other.conf")
+	if err := os.WriteFile(otherFile, []byte(samplePacmanConf), 0o644); err != nil {
+		t.Fatalf("write other conf: %v", err)
+	}
+	m, _, err := store.SaveBackup(otherFile, "wrong target", 10)
+	if err != nil {
+		t.Fatalf("save other backup: %v", err)
+	}
+	if err := p.RollbackBackup(context.Background(), m.ID); err == nil || !strings.Contains(err.Error(), "targets") {
+		t.Fatalf("expected RollbackBackup target path mismatch error, got err=%v", err)
 	}
 }

@@ -7,9 +7,9 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/runner"
-	"github.com/white-wolf-err/pkgmgr/internal/ui/theme"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/runner"
+	"github.com/white-wolf-err/rig/internal/ui/theme"
 )
 
 // ProgressState stores live non-interactive execution counters and streaming stdout/stderr.
@@ -17,6 +17,7 @@ type ProgressState struct {
 	Running             bool
 	Aborting            bool
 	ForceStopping       bool
+	Operation           string
 	Phase               string
 	TotalPackages       int
 	Downloaded          int
@@ -77,12 +78,16 @@ func RenderProgress(th theme.Theme, st ProgressState, width, height int) string 
 
 	var counts []string
 	if st.TotalPackages > 0 {
-		counts = append(counts, fmt.Sprintf("Processed: %d/%d", st.Processed, st.TotalPackages))
+		if st.Processed > 0 {
+			counts = append(counts, fmt.Sprintf("%s: %d/%d", formatProcessedVerb(st.Operation), st.Processed, st.TotalPackages))
+		} else {
+			counts = append(counts, formatPlannedPackageCount(st.Operation, st.TotalPackages))
+		}
 		if st.Downloaded > 0 {
 			counts = append(counts, fmt.Sprintf("Downloaded: %d/%d", st.Downloaded, st.TotalPackages))
 		}
 	} else if st.Processed > 0 {
-		counts = append(counts, fmt.Sprintf("Processed: %d", st.Processed))
+		counts = append(counts, fmt.Sprintf("%s: %d", formatProcessedVerb(st.Operation), st.Processed))
 	}
 	if st.HookTotal > 0 {
 		counts = append(counts, fmt.Sprintf("Hooks: %d/%d", st.HookCurrent, st.HookTotal))
@@ -140,10 +145,10 @@ func RenderProgress(th theme.Theme, st ProgressState, width, height int) string 
 		lines = append(lines, "")
 	}
 	// On very short screens with finished results, trim metaLines if needed so Summary+Footer fit.
-	if st.Result != nil && availLines <= 12 && len(metaLines) > 1 {
-		metaLines = metaLines[:1]
-	} else if st.Result != nil && availLines <= 10 {
+	if st.Result != nil && availLines <= 10 {
 		metaLines = nil
+	} else if st.Result != nil && availLines <= 12 && len(metaLines) > 1 {
+		metaLines = metaLines[:1]
 	}
 	lines = append(lines, metaLines...)
 
@@ -301,5 +306,39 @@ func styleOutputLine(th theme.Theme, line string) string {
 		return th.BadgeRemove.Render(line)
 	default:
 		return th.RowNormal.Render(line)
+	}
+}
+
+func formatProcessedVerb(op string) string {
+	switch op {
+	case "system_upgrade", "system-upgrade", "upgrade":
+		return "Updated"
+	case "install":
+		return "Installed"
+	case "remove":
+		return "Removed"
+	case "reinstall", "reinstall-all":
+		return "Reinstalled"
+	default:
+		return "Processed"
+	}
+}
+
+func formatPlannedPackageCount(op string, total int) string {
+	pkgWord := "packages"
+	if total == 1 {
+		pkgWord = "package"
+	}
+	switch op {
+	case "system_upgrade", "system-upgrade", "upgrade":
+		return fmt.Sprintf("Updating: %d %s", total, pkgWord)
+	case "install":
+		return fmt.Sprintf("Installing: %d %s", total, pkgWord)
+	case "remove":
+		return fmt.Sprintf("Removing: %d %s", total, pkgWord)
+	case "reinstall", "reinstall-all":
+		return fmt.Sprintf("Reinstalling: %d %s", total, pkgWord)
+	default:
+		return fmt.Sprintf("Packages: %d", total)
 	}
 }

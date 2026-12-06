@@ -1,4 +1,4 @@
-// Command pkgmgr launches the unified cross-distro package manager TUI.
+// Command rig launches the unified cross-distro package manager TUI.
 package main
 
 import (
@@ -14,21 +14,21 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/white-wolf-err/pkgmgr/internal/app"
-	"github.com/white-wolf-err/pkgmgr/internal/appmeta"
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/apk"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/apt"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/arch"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/aur"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/dnf"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/flatpak"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/snap"
-	"github.com/white-wolf-err/pkgmgr/internal/backend/zypper"
-	"github.com/white-wolf-err/pkgmgr/internal/cache"
-	"github.com/white-wolf-err/pkgmgr/internal/cli"
-	"github.com/white-wolf-err/pkgmgr/internal/config"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
+	"github.com/white-wolf-err/rig/internal/app"
+	"github.com/white-wolf-err/rig/internal/appmeta"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend/apk"
+	"github.com/white-wolf-err/rig/internal/backend/apt"
+	"github.com/white-wolf-err/rig/internal/backend/arch"
+	"github.com/white-wolf-err/rig/internal/backend/aur"
+	"github.com/white-wolf-err/rig/internal/backend/dnf"
+	"github.com/white-wolf-err/rig/internal/backend/flatpak"
+	"github.com/white-wolf-err/rig/internal/backend/snap"
+	"github.com/white-wolf-err/rig/internal/backend/zypper"
+	"github.com/white-wolf-err/rig/internal/cache"
+	"github.com/white-wolf-err/rig/internal/cli"
+	"github.com/white-wolf-err/rig/internal/config"
+	"github.com/white-wolf-err/rig/internal/history"
 )
 
 func main() {
@@ -119,8 +119,10 @@ func main() {
 
 	if opts.Command != cli.CmdTUI {
 		mutating := !opts.DryRun && isMutatingCommand(opts)
+		releaseLock := func() {}
 		if mutating {
-			releaseLock, lockErr := acquireAppLock()
+			var lockErr error
+			releaseLock, lockErr = acquireAppLock()
 			if lockErr != nil {
 				fmt.Fprintf(os.Stderr, "%s: %v\n", appmeta.Name, lockErr)
 				os.Exit(1)
@@ -151,6 +153,7 @@ func main() {
 			if errors.As(runErr, &coded) && coded.ExitCode() > 0 {
 				exitCode = coded.ExitCode()
 			}
+			releaseLock()
 			os.Exit(exitCode)
 		}
 		return
@@ -187,6 +190,7 @@ func main() {
 	}
 	if opts.DryRun {
 		execMode += "+dry-run"
+		tracker.SetSkipActiveRun(true)
 	}
 	tracker.BeginSession(execMode, strings.Join(os.Args[1:], " "))
 

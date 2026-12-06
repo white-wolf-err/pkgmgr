@@ -17,8 +17,8 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/history"
 )
 
 // TxStats captures structured counts and byte deltas observed across a transaction.
@@ -77,6 +77,10 @@ func hasDoasBin() bool {
 	return err == nil
 }
 
+func preferDoas() bool {
+	return !hasSudoBin() && hasDoasBin()
+}
+
 // NeedsSudoPassword reports whether root elevation is needed and `sudo -n`
 // cannot authenticate inside a new detached session without prompting.
 func NeedsSudoPassword(specs []backend.CommandSpec) bool {
@@ -99,7 +103,7 @@ func NeedsSudoPrompt(specs []backend.CommandSpec, hasCachedPass bool) bool {
 	if !needsRoot {
 		return false
 	}
-	if !hasSudoBin() && hasDoasBin() {
+	if preferDoas() {
 		cmd := exec.Command("doas", "-n", "true")
 		setDetachedSession(cmd)
 		return cmd.Run() != nil
@@ -112,10 +116,11 @@ func NeedsSudoPrompt(specs []backend.CommandSpec, hasCachedPass bool) bool {
 // ValidateSudoPassword verifies the user's privilege elevation password via
 // `sudo -S -k -v`, or via PTY when `doas` is the available elevation binary.
 func ValidateSudoPassword(ctx context.Context, password string) error {
-	if !hasSudoBin() && hasDoasBin() {
+	if preferDoas() {
 		return validateDoasPassword(ctx, password)
 	}
 	cmd := exec.CommandContext(ctx, "sudo", "-S", "-k", "-p", "", "-v")
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
 	cmd.Stdin = strings.NewReader(password + "\n")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -175,6 +180,11 @@ func isPasswordPromptLine(line string) bool {
 	return strings.Contains(lo, "doas (") && strings.Contains(lo, "password")
 }
 
+func isConfirmPromptLine(line string) bool {
+	lo := strings.ToLower(strings.TrimRight(ansi.Strip(line), " \t:"))
+	return strings.HasSuffix(lo, "[y/n]") || strings.HasSuffix(lo, "(y/n)")
+}
+
 // IsAuthFailure reports whether captured runner output failed due to a sudo authentication failure.
 func IsAuthFailure(lines []string) bool {
 	for _, l := range lines {
@@ -192,14 +202,14 @@ func IsAuthFailure(lines []string) bool {
 }
 
 func createAskpassHelper() (dir, script string, err error) {
-	dir, err = os.MkdirTemp("", "pkgmgr-askpass-*")
+	dir, err = os.MkdirTemp("", "rig-askpass-*")
 	if err != nil {
 		return "", "", err
 	}
 	_ = os.Chmod(dir, 0o700)
 	script = filepath.Join(dir, "askpass.sh")
 	// Read password strictly from environment so plaintext never touches disk.
-	body := "#!/bin/sh\nexec printf '%s\\n' \"$PKGMGR_SUDO_PASS\"\n"
+	body := "#!/bin/sh\nexec printf '%s\\n' \"$RIG_SUDO_PASS\"\n"
 	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
 		_ = os.RemoveAll(dir)
 		return "", "", err
@@ -211,32 +221,38 @@ func createAskpassHelper() (dir, script string, err error) {
 // wrapper script (used for `yay --sudo`, `paru --sudo`, and `PACMAN_AUTH`) and,
 // when sudoPass is non-empty, an environment-only SUDO_ASKPASS script.
 func createSudoAuthScripts(sudoPass string) (dir, askpassPath, sudoWrapPath string, err error) {
-	dir, err = os.MkdirTemp("", "pkgmgr-auth-*")
+	return createSudoAuthScriptsOpts(sudoPass, true, false)
+}
+
+func createSudoAuthScriptsOpts(sudoPass string, nonInteractive bool, bypassOmarchy bool) (dir, askpassPath, sudoWrapPath string, err error) {
+	return createSudoAuthScriptsWithElev(sudoPass, nonInteractive, bypassOmarchy, preferDoas())
+}
+
+func createSudoAuthScriptsWithElev(sudoPass string, nonInteractive bool, bypassOmarchy bool, useDoas bool) (dir, askpassPath, sudoWrapPath string, err error) {
+	dir, err = os.MkdirTemp("", "rig-auth-*")
 	if err != nil {
 		return "", "", "", err
 	}
 	_ = os.Chmod(dir, 0o700)
 
-	var wrapBody string
+	elevCmd := "sudo"
+	if useDoas {
+		elevCmd = "doas"
+	}
 	if sudoPass != "" {
 		askpassPath = filepath.Join(dir, "askpass.sh")
-		askBody := "#!/bin/sh\nexec printf '%s\\n' \"$PKGMGR_SUDO_PASS\"\n"
+		askBody := "#!/bin/sh\nexec printf '%s\\n' \"$RIG_SUDO_PASS\"\n"
 		if err := os.WriteFile(askpassPath, []byte(askBody), 0o700); err != nil {
 			_ = os.RemoveAll(dir)
 			return "", "", "", err
 		}
-		if hasSudoBin() || !hasDoasBin() {
-			wrapBody = "#!/bin/sh\nexec sudo -A \"$@\"\n"
-		} else {
-			wrapBody = "#!/bin/sh\nexec doas \"$@\"\n"
+		if elevCmd == "sudo" {
+			elevCmd = "sudo -A"
 		}
-	} else {
-		if hasSudoBin() || !hasDoasBin() {
-			wrapBody = "#!/bin/sh\nexec sudo -n \"$@\"\n"
-		} else {
-			wrapBody = "#!/bin/sh\nexec doas -n \"$@\"\n"
-		}
+	} else if nonInteractive {
+		elevCmd += " -n"
 	}
+	wrapBody := formatSudoWrapperScript(elevCmd, bypassOmarchy)
 
 	sudoWrapPath = filepath.Join(dir, "sudo-wrap.sh")
 	if err := os.WriteFile(sudoWrapPath, []byte(wrapBody), 0o700); err != nil {
@@ -244,6 +260,68 @@ func createSudoAuthScripts(sudoPass string) (dir, askpassPath, sudoWrapPath stri
 		return "", "", "", err
 	}
 	return dir, askpassPath, sudoWrapPath, nil
+}
+
+func formatSudoWrapperScript(elevCmd string, bypassOmarchy bool) string {
+	if !bypassOmarchy {
+		return "#!/bin/sh\nexec " + elevCmd + " \"$@\"\n"
+	}
+	// Preserve any leading sudo/doas flags (e.g. -A, -n, -v, -u root) before
+	// inserting `env OMARCHY_ALLOW_DIRECT_PACMAN=1` ahead of the target command.
+	return `#!/bin/sh
+n=$#
+inserted=0
+end_opts=0
+while [ "$n" -gt 0 ]; do
+  if [ "$inserted" -eq 0 ] && [ "$end_opts" -eq 0 ]; then
+    case "$1" in
+      --)
+        set -- "$@" "$1"
+        shift
+        n=$((n - 1))
+        end_opts=1
+        if [ "$n" -gt 0 ]; then
+          set -- "$@" env OMARCHY_ALLOW_DIRECT_PACMAN=1
+          inserted=1
+        fi
+        continue
+        ;;
+      -C|-D|-g|-p|-R|-T|-U|-u|--close-from|--chdir|--group|--host|--prompt|--chroot|--command-timeout|--other-user|--user)
+        set -- "$@" "$1"
+        shift
+        n=$((n - 1))
+        if [ "$n" -gt 0 ]; then
+          set -- "$@" "$1"
+          shift
+          n=$((n - 1))
+        fi
+        continue
+        ;;
+      -*|*=*)
+        set -- "$@" "$1"
+        shift
+        n=$((n - 1))
+        continue
+        ;;
+      *)
+        set -- "$@" env OMARCHY_ALLOW_DIRECT_PACMAN=1
+        inserted=1
+        ;;
+    esac
+  fi
+  set -- "$@" "$1"
+  shift
+  n=$((n - 1))
+done
+exec ` + elevCmd + ` "$@"
+`
+}
+
+// CreateOmarchyBypassWrapper creates a temporary 0700 sudo wrapper script
+// that passes OMARCHY_ALLOW_DIRECT_PACMAN=1 past sudo's env_reset for interactive helpers.
+func CreateOmarchyBypassWrapper() (dir, wrapPath string, err error) {
+	d, _, wp, err := createSudoAuthScriptsOpts("", false, true)
+	return d, wp, err
 }
 
 // BuildExecCmd creates an *exec.Cmd ready for interactive `tea.ExecProcess` or
@@ -259,14 +337,23 @@ func BuildExecCmdWithAuth(ctx context.Context, spec backend.CommandSpec, nonInte
 	return buildExecCmdWithWrappers(ctx, spec, nonInteractive, askpassPath, "", sudoPass)
 }
 
+// BuildExecCmdWithWrapper creates an *exec.Cmd using an explicit sudo wrapper script.
+func BuildExecCmdWithWrapper(ctx context.Context, spec backend.CommandSpec, nonInteractive bool, sudoWrapPath string) *exec.Cmd {
+	return buildExecCmdWithWrappers(ctx, spec, nonInteractive, "", sudoWrapPath, "")
+}
+
 func buildExecCmdWithWrappers(ctx context.Context, spec backend.CommandSpec, nonInteractive bool, askpassPath string, sudoWrapPath string, sudoPass string) *exec.Cmd {
+	return buildExecCmdInternal(ctx, spec, nonInteractive, askpassPath, sudoWrapPath, sudoPass, preferDoas())
+}
+
+func buildExecCmdInternal(ctx context.Context, spec backend.CommandSpec, nonInteractive bool, askpassPath string, sudoWrapPath string, sudoPass string, useDoas bool) *exec.Cmd {
 	var cmd *exec.Cmd
 	if spec.NeedsRoot && os.Geteuid() != 0 {
 		elevBin := "sudo"
-		if !hasSudoBin() && hasDoasBin() {
+		if useDoas {
 			elevBin = "doas"
 		}
-		args := make([]string, 0, len(spec.Args)+3)
+		args := make([]string, 0, len(spec.Args)+5)
 		if nonInteractive {
 			if elevBin == "sudo" {
 				if askpassPath != "" {
@@ -278,19 +365,28 @@ func buildExecCmdWithWrappers(ctx context.Context, spec backend.CommandSpec, non
 				args = append(args, "-n")
 			}
 		}
+		if spec.BypassOmarchyGuard {
+			args = append(args, "env", "OMARCHY_ALLOW_DIRECT_PACMAN=1")
+		}
 		args = append(args, spec.Name)
 		args = append(args, spec.Args...)
 		cmd = exec.CommandContext(ctx, elevBin, args...)
 	} else {
 		args := append([]string(nil), spec.Args...)
-		if nonInteractive && spec.NeedsSudoAuth && os.Geteuid() != 0 {
+		if spec.NeedsSudoAuth && os.Geteuid() != 0 {
 			base := filepath.Base(spec.Name)
 			if base == "yay" || base == "paru" {
-				if askpassPath != "" {
-					args = append([]string{"--sudoflags", "-A"}, args...)
-				} else {
-					// Fail immediately instead of blocking 5 minutes on sudo passwd_timeout.
-					args = append([]string{"--sudoflags", "-n"}, args...)
+				if nonInteractive {
+					if !useDoas {
+						if askpassPath != "" {
+							args = append([]string{"--sudoflags", "-A"}, args...)
+						} else {
+							// Fail immediately instead of blocking 5 minutes on sudo passwd_timeout.
+							args = append([]string{"--sudoflags", "-n"}, args...)
+						}
+					} else if sudoPass == "" {
+						args = append([]string{"--sudoflags", "-n"}, args...)
+					}
 				}
 				if sudoWrapPath != "" {
 					args = append([]string{"--sudo", sudoWrapPath}, args...)
@@ -300,10 +396,13 @@ func buildExecCmdWithWrappers(ctx context.Context, spec backend.CommandSpec, non
 		cmd = exec.CommandContext(ctx, spec.Name, args...)
 	}
 	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
-	if askpassPath != "" && sudoPass != "" {
-		cmd.Env = append(cmd.Env, "SUDO_ASKPASS="+askpassPath, "PKGMGR_SUDO_PASS="+sudoPass)
+	if spec.BypassOmarchyGuard {
+		cmd.Env = append(cmd.Env, "OMARCHY_ALLOW_DIRECT_PACMAN=1")
 	}
-	if nonInteractive && sudoWrapPath != "" && spec.NeedsSudoAuth && os.Geteuid() != 0 {
+	if askpassPath != "" && sudoPass != "" && !useDoas {
+		cmd.Env = append(cmd.Env, "SUDO_ASKPASS="+askpassPath, "RIG_SUDO_PASS="+sudoPass)
+	}
+	if sudoWrapPath != "" && spec.NeedsSudoAuth && os.Geteuid() != 0 && (nonInteractive || spec.BypassOmarchyGuard) {
 		cmd.Env = append(cmd.Env, "PACMAN_AUTH="+sudoWrapPath)
 	}
 	cmd.Env = append(cmd.Env, spec.Env...)
@@ -354,20 +453,40 @@ func RunNonInteractiveWithAuth(
 	sudoPass string,
 	emit func(ProgressEvent),
 ) TxResult {
+	return runNonInteractiveWithAuthElev(ctx, specs, store, tracker, runID, operation, targets, planned, cancel, sudoPass, preferDoas(), emit)
+}
+
+func runNonInteractiveWithAuthElev(
+	ctx context.Context,
+	specs []backend.CommandSpec,
+	store *history.Store,
+	tracker *history.RunTracker,
+	runID string,
+	operation string,
+	targets []string,
+	planned []string,
+	cancel context.CancelFunc,
+	sudoPass string,
+	useDoas bool,
+	emit func(ProgressEvent),
+) TxResult {
 	start := time.Now()
 	var res TxResult
 	seenApplied := make(map[string]struct{})
 
 	var askpassDir, askpassPath, sudoWrapPath string
 	needAuth := false
+	bypassOmarchy := false
 	for _, s := range specs {
 		if s.NeedsRoot || s.NeedsSudoAuth {
 			needAuth = true
-			break
+		}
+		if s.BypassOmarchyGuard {
+			bypassOmarchy = true
 		}
 	}
-	if needAuth && os.Geteuid() != 0 {
-		if dir, ap, wrap, err := createSudoAuthScripts(sudoPass); err == nil {
+	if (needAuth || bypassOmarchy) && os.Geteuid() != 0 {
+		if dir, ap, wrap, err := createSudoAuthScriptsWithElev(sudoPass, true, bypassOmarchy, useDoas); err == nil {
 			askpassDir = dir
 			askpassPath = ap
 			sudoWrapPath = wrap
@@ -418,7 +537,14 @@ func RunNonInteractiveWithAuth(
 			closeAfterStart = pw
 		}
 
-		cmd := buildExecCmdWithWrappers(stepCtx, spec, true, askpassPath, sudoWrapPath, sudoPass)
+		cmd := buildExecCmdInternal(stepCtx, spec, true, askpassPath, sudoWrapPath, sudoPass, useDoas)
+		if ptyErr != nil {
+			if spec.Stdin != "" {
+				cmd.Stdin = strings.NewReader(spec.Stdin)
+			} else if spec.AutoConfirmPrompts {
+				cmd.Stdin = strings.NewReader(strings.Repeat("y\n", 16))
+			}
+		}
 		if ptyErr == nil {
 			attachPTY(cmd, slave)
 		} else {
@@ -470,6 +596,39 @@ func RunNonInteractiveWithAuth(
 		}
 		_ = closeAfterStart.Close()
 
+		var stdinFeedOnce sync.Once
+		feedSpecStdin := func() {
+			if spec.Stdin != "" && masterFile != nil {
+				stdinFeedOnce.Do(func() {
+					_, _ = masterFile.WriteString(spec.Stdin)
+				})
+			}
+		}
+		usingDoasPrompt := useDoas && (spec.NeedsRoot || spec.NeedsSudoAuth) && os.Geteuid() != 0 && sudoPass != ""
+		if !usingDoasPrompt {
+			feedSpecStdin()
+		} else if spec.Stdin != "" && masterFile != nil {
+			// If doas has nopass/persist for this command, no password prompt appears;
+			// feed spec.Stdin once after a brief settle when no prompt has arrived.
+			go func() {
+				timer := time.NewTimer(300 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-stepCtx.Done():
+				case <-stepDone:
+				case <-timer.C:
+					select {
+					case <-stepDone:
+						return
+					default:
+					}
+					if passFeedCount.Load() == 0 {
+						feedSpecStdin()
+					}
+				}
+			}()
+		}
+
 		readDone := make(chan struct{})
 		go func() {
 			defer close(readDone)
@@ -489,9 +648,29 @@ func RunNonInteractiveWithAuth(
 				if emit != nil && ev.Line != "" {
 					emit(ev)
 				}
+				if isConfirmPromptLine(line) && masterFile != nil {
+					if spec.AutoConfirmPrompts {
+						// Wait briefly after the prompt flushes so tcflush(TCIFLUSH) in pacman
+						// completes before "y\n" enters the PTY input buffer.
+						select {
+						case <-stepCtx.Done():
+						case <-stepDone:
+						case <-time.After(30 * time.Millisecond):
+							_, _ = masterFile.WriteString("y\n")
+						}
+						return
+					}
+					if usingDoasPrompt && spec.Stdin != "" {
+						feedSpecStdin()
+						return
+					}
+				}
 				if isPasswordPromptLine(line) {
 					if sudoPass != "" && masterFile != nil && passFeedCount.Add(1) == 1 {
 						_, _ = masterFile.WriteString(sudoPass + "\n")
+						if usingDoasPrompt {
+							feedSpecStdin()
+						}
 					} else if authPromptDetected.CompareAndSwap(false, true) {
 						if emit != nil {
 							emit(ProgressEvent{
@@ -642,7 +821,8 @@ func scanLinesOrCR(data []byte, atEOF bool) (advance int, token []byte, err erro
 	}
 	if !atEOF {
 		trimmed := strings.TrimRight(ansi.Strip(string(data)), " \t")
-		if strings.HasSuffix(trimmed, ":") && isPasswordPromptLine(trimmed) {
+		if (strings.HasSuffix(trimmed, ":") && isPasswordPromptLine(trimmed)) ||
+			isConfirmPromptLine(trimmed) {
 			return len(data), data, nil
 		}
 		return 0, nil, nil
@@ -651,6 +831,11 @@ func scanLinesOrCR(data []byte, atEOF bool) (advance int, token []byte, err erro
 }
 
 func extractLastError(lines []string, fallback string) string {
+	joined := strings.ToLower(strings.Join(lines, "\n"))
+	if strings.Contains(joined, "omarchy_allow_direct_pacman=1") ||
+		strings.Contains(joined, "omarchy updates should normally") {
+		return "Blocked by Omarchy update hook — run 'omarchy update' (or bypass explicitly)"
+	}
 	for i := len(lines) - 1; i >= 0; i-- {
 		lower := strings.ToLower(lines[i])
 		if isDiagnosticErrorLine(lower) ||

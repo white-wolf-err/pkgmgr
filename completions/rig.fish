@@ -1,9 +1,9 @@
-# Fish shell completion for pkgmgr with tabular descriptions and fzf helper.
+# Fish shell completion for rig with tabular descriptions and fzf helper.
 
-function __pkgmgr_complete
+function __rig_complete
     set -l tokens (commandline -opc)
     set -l cur (commandline -ct)
-    set -l bin pkgmgr
+    set -l bin rig
     if test (count $tokens) -ge 1 -a -n "$tokens[1]"
         set bin $tokens[1]
     end
@@ -12,23 +12,23 @@ function __pkgmgr_complete
         set args $tokens[2..-1]
     end
     set -a args "$cur"
-    set -lx PKGMGR_COMPLETE_SHELL fish
+    set -lx RIG_COMPLETE_SHELL fish
     command $bin __complete $args 2>/dev/null
 end
 
-function __pkgmgr_fzf_complete
+function __rig_fzf_complete
     if not command -q fzf
         commandline -f complete
         return
     end
     set -l tokens (commandline -opc)
     set -l cur (commandline -ct)
-    set -l bin pkgmgr
+    set -l bin rig
     if test (count $tokens) -ge 1 -a -n "$tokens[1]"
         set bin $tokens[1]
     end
     set -l base (string replace -r '.*/' '' -- "$bin")
-    if test "$base" != "pkgmgr"
+    if test "$base" != "rig"
         commandline -f complete
         return
     end
@@ -46,7 +46,7 @@ function __pkgmgr_fzf_complete
         set -a fzf_opts --query="$cur"
     end
 
-    set -l chosen (begin; set -lx PKGMGR_COMPLETE_SHELL fzf; command $bin __complete $args 2>/dev/null; end | fzf $fzf_opts | string split -f1 \t)
+    set -l chosen (begin; set -lx RIG_COMPLETE_SHELL fzf; command $bin __complete $args 2>/dev/null; end | fzf $fzf_opts | string split -f1 \t)
     commandline -f repaint
     if test (count $chosen) -gt 0
         if test -n "$cur"
@@ -57,9 +57,9 @@ function __pkgmgr_fzf_complete
     end
 end
 
-complete -c pkgmgr -e
-complete -c pkgmgr -f -k -a '(__pkgmgr_complete)'
+complete -c rig -e
+complete -c rig -f -k -a '(__rig_complete)'
 
 if status is-interactive; and command -q fzf
-    bind \cx\cp __pkgmgr_fzf_complete
+    bind \cx\cp __rig_fzf_complete
 end

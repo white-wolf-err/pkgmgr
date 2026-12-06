@@ -12,11 +12,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 const (
@@ -41,11 +42,12 @@ type Options struct {
 
 // Provider implements backend.PackageProvider for the Arch User Repository (AUR).
 type Provider struct {
-	opts       Options
-	mu         sync.RWMutex
-	helperPref string
-	metaByName map[string]MetaEntry
-	aurNames   map[string]struct{}
+	opts             Options
+	mu               sync.RWMutex
+	helperPref       string
+	metaByName       map[string]MetaEntry
+	aurNames         map[string]struct{}
+	helperIndexTried bool
 }
 
 // NewProvider initializes an AUR Provider with safe defaults.
@@ -155,9 +157,81 @@ func (p *Provider) HasCachedMeta() bool {
 // HasPackage reports whether pkgName is a known AUR package from the cached/loaded index.
 func (p *Provider) HasPackage(pkgName string) bool {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
+	empty := len(p.aurNames) == 0
 	_, ok := p.aurNames[pkgName]
+	p.mu.RUnlock()
+	if !empty {
+		return ok
+	}
+	p.ensureIndexLoaded(context.Background(), true)
+	p.mu.RLock()
+	_, ok = p.aurNames[pkgName]
+	p.mu.RUnlock()
 	return ok
+}
+
+func (p *Provider) populateMetaIndex(entries []MetaEntry) {
+	byName := make(map[string]MetaEntry, len(entries))
+	names := make(map[string]struct{}, len(entries))
+	for _, e := range entries {
+		byName[e.Name] = e
+		names[e.Name] = struct{}{}
+	}
+	p.mu.Lock()
+	p.metaByName = byName
+	p.aurNames = names
+	p.mu.Unlock()
+}
+
+func (p *Provider) ensureIndexFromDisk() bool {
+	p.mu.RLock()
+	hasMeta := len(p.metaByName) > 0
+	hasNames := len(p.aurNames) > 0
+	p.mu.RUnlock()
+	if hasMeta && hasNames {
+		return true
+	}
+	cachePath := p.metaCachePath()
+	if cachePath != "" {
+		if entries, err := readMetaFile(cachePath); err == nil && len(entries) > 0 {
+			p.populateMetaIndex(entries)
+			return true
+		}
+	}
+	return hasNames
+}
+
+func (p *Provider) ensureIndexLoaded(ctx context.Context, allowHelper bool) {
+	if p.ensureIndexFromDisk() {
+		return
+	}
+	if !allowHelper {
+		return
+	}
+	p.mu.Lock()
+	if len(p.aurNames) > 0 || p.helperIndexTried {
+		p.mu.Unlock()
+		return
+	}
+	p.helperIndexTried = true
+	p.mu.Unlock()
+
+	if helper := p.HelperBinary(); helper != "" {
+		if out, _, code, err := p.runCmd(ctx, helper, "-Sl", "aur", "--color", "never"); err == nil && code == 0 {
+			pkgs := parseHelperSl(out)
+			if len(pkgs) > 0 {
+				names := make(map[string]struct{}, len(pkgs))
+				for _, pk := range pkgs {
+					names[pk.Key.Name] = struct{}{}
+				}
+				p.mu.Lock()
+				if len(p.aurNames) == 0 {
+					p.aurNames = names
+				}
+				p.mu.Unlock()
+			}
+		}
+	}
 }
 
 func (p *Provider) runCmd(ctx context.Context, name string, args ...string) (string, string, int, error) {
@@ -203,18 +277,18 @@ func (p *Provider) etagPath() string {
 func (p *Provider) loadMetaEntries(ctx context.Context) ([]MetaEntry, error) {
 	cachePath := p.metaCachePath()
 	if cachePath != "" {
-		if st, err := os.Stat(cachePath); err == nil && time.Since(st.ModTime()) < p.opts.MetaTTL {
+		if st, err := os.Stat(cachePath); err == nil && st.Size() > 0 && time.Since(st.ModTime()) < p.opts.MetaTTL {
 			if entries, err := readMetaFile(cachePath); err == nil && len(entries) > 0 {
 				return entries, nil
 			}
 		}
 	}
 
-	if err := p.refreshMetaFile(ctx, cachePath); err == nil && cachePath != "" {
-		if entries, err := readMetaFile(cachePath); err == nil && len(entries) > 0 {
+	if cachePath != "" {
+		if entries, err := p.refreshMetaFile(ctx, cachePath); err == nil && len(entries) > 0 {
 			return entries, nil
 		}
-	} else if cachePath == "" {
+	} else {
 		// No cache dir configured: stream directly from HTTP endpoint.
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, p.opts.MetaURL, nil)
 		if reqErr == nil {
@@ -246,44 +320,71 @@ func readMetaFile(path string) ([]MetaEntry, error) {
 	return parseMetaGzip(f)
 }
 
-func (p *Provider) refreshMetaFile(ctx context.Context, cachePath string) error {
+func (p *Provider) refreshMetaFile(ctx context.Context, cachePath string) ([]MetaEntry, error) {
 	if cachePath == "" {
-		return fmt.Errorf("cache dir not set")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.opts.MetaURL, nil)
-	if err != nil {
-		return err
+		return nil, fmt.Errorf("cache dir not set")
 	}
 	etagFile := p.etagPath()
-	if etagFile != "" {
+	var ifNoneMatch string
+	if st, err := os.Stat(cachePath); err == nil && st.Size() > 0 && etagFile != "" {
 		if raw, err := os.ReadFile(etagFile); err == nil {
-			if et := strings.TrimSpace(string(raw)); et != "" {
-				req.Header.Set("If-None-Match", et)
+			ifName := strings.TrimSpace(string(raw))
+			if ifName != "" {
+				ifNoneMatch = ifName
 			}
 		}
 	}
 
+	entries, notModified, err := p.fetchMetaWithETag(ctx, cachePath, etagFile, ifNoneMatch)
+	if err != nil {
+		return nil, err
+	}
+	if notModified {
+		if cached, readErr := readMetaFile(cachePath); readErr == nil && len(cached) > 0 {
+			now := time.Now()
+			_ = os.Chtimes(cachePath, now, now)
+			return cached, nil
+		}
+		// Cached gzip on disk was missing or corrupt despite 304: clear ETag and re-fetch unconditionally.
+		if etagFile != "" {
+			_ = os.Remove(etagFile)
+		}
+		entries, _, err = p.fetchMetaWithETag(ctx, cachePath, etagFile, "")
+		if err != nil {
+			return nil, err
+		}
+	}
+	return entries, nil
+}
+
+func (p *Provider) fetchMetaWithETag(ctx context.Context, cachePath, etagFile, ifNoneMatch string) ([]MetaEntry, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.opts.MetaURL, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if ifNoneMatch != "" {
+		req.Header.Set("If-None-Match", ifNoneMatch)
+	}
+
 	resp, err := p.opts.HTTPClient.Do(req)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotModified {
-		now := time.Now()
-		_ = os.Chtimes(cachePath, now, now)
-		return nil
+		return nil, true, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("aur meta HTTP %d", resp.StatusCode)
+		return nil, false, fmt.Errorf("aur meta HTTP %d", resp.StatusCode)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err != nil {
-		return err
+		return nil, false, err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(cachePath), ".aur-meta-*.json.gz.tmp")
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 	tmpName := tmp.Name()
 	cleanup := true
@@ -295,17 +396,25 @@ func (p *Provider) refreshMetaFile(ctx context.Context, cachePath string) error 
 
 	if _, err := io.Copy(tmp, resp.Body); err != nil {
 		_ = tmp.Close()
-		return err
+		return nil, false, err
 	}
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return err
+		return nil, false, err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return nil, false, err
+	}
+	// Validate gzip + JSON integrity before replacing cache or updating ETag.
+	entries, err := readMetaFile(tmpName)
+	if err != nil || len(entries) == 0 {
+		if err == nil {
+			err = fmt.Errorf("empty aur metadata payload")
+		}
+		return nil, false, err
 	}
 	if err := os.Rename(tmpName, cachePath); err != nil {
-		return err
+		return nil, false, err
 	}
 	cleanup = false
 
@@ -314,7 +423,7 @@ func (p *Provider) refreshMetaFile(ctx context.Context, cachePath string) error 
 			_ = os.WriteFile(etagFile, []byte(et), 0o600)
 		}
 	}
-	return nil
+	return entries, false, nil
 }
 
 // ListAvailable loads AUR catalog entries from packages-meta-ext-v1.json.gz (with
@@ -406,6 +515,7 @@ func (p *Provider) ListInstalled(ctx context.Context) ([]backend.Package, error)
 	if !p.Available(ctx) {
 		return nil, nil
 	}
+	p.ensureIndexLoaded(ctx, true)
 	foreignOut, _, code, _ := p.runCmd(ctx, "pacman", p.pacmanConfArgs("-Qm")...)
 	if code != 0 || strings.TrimSpace(foreignOut) == "" {
 		return nil, nil
@@ -433,6 +543,9 @@ func (p *Provider) ListInstalled(ctx context.Context) ([]backend.Package, error)
 		}
 	}
 	p.mu.RUnlock()
+	sort.Slice(pkgs, func(i, j int) bool {
+		return pkgs[i].Key.Name < pkgs[j].Key.Name
+	})
 	return pkgs, nil
 }
 
@@ -442,6 +555,7 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 	if !p.Available(ctx) {
 		return nil, nil
 	}
+	p.ensureIndexFromDisk()
 
 	var updates []backend.UpdateItem
 	if helper := p.HelperBinary(); helper != "" {
@@ -487,6 +601,7 @@ func (p *Provider) ListUpdates(ctx context.Context) ([]backend.UpdateItem, error
 
 // Inspect returns rich AUR metadata (from cached meta index, helper `-Si --aur`, or RPC v5).
 func (p *Provider) Inspect(ctx context.Context, key backend.PkgKey) (backend.Package, error) {
+	p.ensureIndexFromDisk()
 	p.mu.RLock()
 	e, ok := p.metaByName[key.Name]
 	p.mu.RUnlock()
@@ -621,10 +736,18 @@ func (p *Provider) DryRun(ctx context.Context, actions []backend.TxAction, _ boo
 			for _, line := range strings.Split(out, "\n") {
 				parts := strings.Split(strings.TrimSpace(line), "\t")
 				if len(parts) >= 2 && parts[0] != "" {
+					var sz int64
+					if len(parts) >= 3 {
+						sz, _ = strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
+					}
+					if sz > 0 {
+						res.NetInstalledDeltaBytes -= sz
+					}
 					res.Items = append(res.Items, backend.DryRunItem{
-						Key:    backend.PkgKey{Backend: "aur", Repo: "aur", Scope: "system", Name: parts[0]},
-						Version: parts[1],
-						Action: "remove",
+						Key:       backend.PkgKey{Backend: "aur", Repo: "aur", Scope: "system", Name: parts[0]},
+						Version:   parts[1],
+						SizeBytes: sz,
+						Action:    "remove",
 					})
 				}
 			}
@@ -757,12 +880,72 @@ func (p *Provider) BuildSystemUpgrade(interactive bool) ([]backend.CommandSpec, 
 	}}, nil
 }
 
-func (p *Provider) BuildCleanupOrphans([]string, bool) ([]backend.CommandSpec, error) {
-	return nil, fmt.Errorf("orphan cleanup handled by pacman backend")
+func (p *Provider) BuildCleanupOrphans(_ []string, interactive bool) ([]backend.CommandSpec, error) {
+	helper := p.HelperBinary()
+	if helper == "" {
+		return nil, fmt.Errorf("no AUR helper (paru or yay) available on PATH")
+	}
+	if p.isRoot() {
+		return nil, fmt.Errorf("AUR orphan cleanup (%s) cannot run as root", helper)
+	}
+	flag := "-Yc"
+	if helper == "paru" {
+		flag = "-c"
+	}
+	args := []string{flag}
+	if !interactive {
+		args = append(args, "--color", "never", "--noconfirm")
+	}
+	return []backend.CommandSpec{{
+		Name:          helper,
+		Args:          args,
+		NeedsRoot:     false,
+		NeedsSudoAuth: true,
+		Description:   "Clean unneeded dependencies (" + helper + " " + flag + ")",
+		AllowCancel:   true,
+	}}, nil
 }
 
-func (p *Provider) BuildCleanupCache(bool) ([]backend.CommandSpec, error) {
-	return nil, fmt.Errorf("cache cleanup handled by pacman backend")
+func (p *Provider) BuildCleanupCache(interactive bool) ([]backend.CommandSpec, error) {
+	return p.BuildCleanupCacheMode(backend.CacheCleanSmart, interactive)
+}
+
+func (p *Provider) BuildCleanupCacheMode(mode backend.CacheCleanMode, interactive bool) ([]backend.CommandSpec, error) {
+	helper := p.HelperBinary()
+	if helper == "" {
+		return nil, fmt.Errorf("no AUR helper (paru or yay) available on PATH")
+	}
+	if p.isRoot() {
+		return nil, fmt.Errorf("AUR cache cleanup (%s) cannot run as root", helper)
+	}
+	cleanFlag := "-Sc"
+	desc := "Clean uninstalled AUR build cache (" + helper + " -Sc --aur)"
+	if mode == backend.CacheCleanFull {
+		cleanFlag = "-Scc"
+		desc = "Purge entire AUR build cache (" + helper + " -Scc --aur)"
+	}
+	// Scope both yay and paru strictly to AUR cache dirs so they never duplicate
+	// pacman cache cleanup or prompt for sudo.
+	args := []string{cleanFlag, "--aur"}
+	autoConfirm := false
+	if !interactive {
+		args = append(args, "--color", "never")
+		if helper == "paru" && mode == backend.CacheCleanFull {
+			// paru -Scc --noconfirm defaults [y/N] to N; answer prompts dynamically over PTY.
+			autoConfirm = true
+		} else {
+			args = append(args, "--noconfirm")
+		}
+	}
+	return []backend.CommandSpec{{
+		Name:               helper,
+		Args:               args,
+		AutoConfirmPrompts: autoConfirm,
+		NeedsRoot:          false,
+		NeedsSudoAuth:      false,
+		Description:        desc,
+		AllowCancel:        true,
+	}}, nil
 }
 
 func (p *Provider) ProtectedPackages(context.Context) (map[string]string, error) {

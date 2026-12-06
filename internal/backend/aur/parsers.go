@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 // MetaEntry mirrors one object in AUR's packages-meta-ext-v1.json.gz / RPC v5 info.
@@ -68,6 +68,20 @@ func parseMetaGzip(r io.Reader) ([]MetaEntry, error) {
 		if e.Name != "" {
 			entries = append(entries, e)
 		}
+	}
+	tok, err = dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("read aur json array end: %w", err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != ']' {
+		return nil, fmt.Errorf("expected closing ] in aur metadata, got %v", tok)
+	}
+	// Drain any remaining bytes through gzip.Reader so CRC32/ISIZE trailer errors surface.
+	if _, err := io.Copy(io.Discard, gz); err != nil {
+		return nil, fmt.Errorf("verify aur gzip stream: %w", err)
+	}
+	if err := gz.Close(); err != nil {
+		return nil, fmt.Errorf("close aur gzip stream: %w", err)
 	}
 	return entries, nil
 }

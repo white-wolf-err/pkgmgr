@@ -9,17 +9,17 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
-	"github.com/white-wolf-err/pkgmgr/internal/runner"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/history"
+	"github.com/white-wolf-err/rig/internal/runner"
 )
 
 // TestLivePacmanContainerFlow exercises real pacman commands inside an ephemeral
 // Arch Linux container (never run directly on a developer workstation unless
-// PKGMGR_ALLOW_LIVE_CONTAINER_TEST=1 is set).
+// RIG_ALLOW_LIVE_CONTAINER_TEST=1 is set).
 func TestLivePacmanContainerFlow(t *testing.T) {
-	if os.Getenv("PKGMGR_ALLOW_LIVE_CONTAINER_TEST") != "1" {
-		t.Skip("set PKGMGR_ALLOW_LIVE_CONTAINER_TEST=1 inside ephemeral Podman container")
+	if os.Getenv("RIG_ALLOW_LIVE_CONTAINER_TEST") != "1" {
+		t.Skip("set RIG_ALLOW_LIVE_CONTAINER_TEST=1 inside ephemeral Podman container")
 	}
 
 	ctx := context.Background()
@@ -142,7 +142,31 @@ func TestLivePacmanContainerFlow(t *testing.T) {
 		t.Fatalf("repo rollback did not restore original order: %+v err=%v", restoredRepos, err)
 	}
 
-	// 5. Verify history log recorded both install and removal.
+	// 5. Exercise full cache purge (pacman -Scc) over runner PTY (catches tcflush hangs & stale download-* dirs).
+	dummyPkg := "/var/cache/pacman/pkg/rig-test-dummy-1.0-1-any.pkg.tar.zst"
+	staleDownloadDir := "/var/cache/pacman/pkg/download-rigStale1"
+	if err := os.MkdirAll(staleDownloadDir, 0o700); err != nil {
+		t.Fatalf("mkdir stale download dir: %v", err)
+	}
+	if err := os.WriteFile(dummyPkg, []byte("dummy"), 0o644); err != nil {
+		t.Fatalf("write dummy pkg: %v", err)
+	}
+	fullCacheSpecs, err := p.BuildCleanupCacheMode(backend.CacheCleanFull, false)
+	if err != nil {
+		t.Fatalf("BuildCleanupCacheMode full failed: %v", err)
+	}
+	cacheRes := runner.RunNonInteractive(ctx, fullCacheSpecs, store, []string{"clean-cache"}, nil)
+	if !cacheRes.Success {
+		t.Fatalf("non-interactive full cache purge failed: %s\n%s", cacheRes.ErrorSummary, strings.Join(cacheRes.Lines, "\n"))
+	}
+	if _, err := os.Stat(dummyPkg); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be deleted by pacman -Scc, stat err=%v\noutput:\n%s", dummyPkg, err, strings.Join(cacheRes.Lines, "\n"))
+	}
+	if _, err := os.Stat(staleDownloadDir); !os.IsNotExist(err) {
+		t.Fatalf("expected stale dir %s to be removed cleanly, stat err=%v\noutput:\n%s", staleDownloadDir, err, strings.Join(cacheRes.Lines, "\n"))
+	}
+
+	// 6. Verify history log recorded both install and removal.
 	logBytes, err := os.ReadFile(store.LogPath())
 	if err != nil || !strings.Contains(string(logBytes), "install:tree") || !strings.Contains(string(logBytes), "remove:tree") {
 		t.Fatalf("unexpected history log:\n%s\nerr=%v", string(logBytes), err)

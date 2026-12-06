@@ -14,9 +14,9 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/config"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/config"
+	"github.com/white-wolf-err/rig/internal/history"
 )
 
 func openTestPTY(t *testing.T) (*os.File, *os.File) {
@@ -48,7 +48,7 @@ func TestMainLogsUnexpectedSIGHUPAndSIGTERM(t *testing.T) {
 		t.Skip("pacman binary not present on host")
 	}
 
-	binPath := filepath.Join(t.TempDir(), "pkgmgr-test")
+	binPath := filepath.Join(t.TempDir(), "rig-test")
 	build := exec.Command("go", "build", "-o", binPath, ".")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build failed: %v\n%s", err, string(out))
@@ -86,7 +86,7 @@ func TestMainLogsUnexpectedSIGHUPAndSIGTERM(t *testing.T) {
 			}
 			if err := cmd.Start(); err != nil {
 				_ = slave.Close()
-				t.Fatalf("start pkgmgr: %v", err)
+				t.Fatalf("start rig: %v", err)
 			}
 			_ = slave.Close()
 
@@ -124,7 +124,7 @@ func TestMainLogsUnexpectedSIGHUPAndSIGTERM(t *testing.T) {
 			}
 			_ = cmd.Wait()
 
-			store, err := history.NewStore(filepath.Join(stateDir, "pkgmgr"))
+			store, err := history.NewStore(filepath.Join(stateDir, "rig"))
 			if err != nil {
 				t.Fatalf("history.NewStore: %v", err)
 			}
@@ -180,7 +180,7 @@ func TestResolveSourceFlagsAndArchChecks(t *testing.T) {
 }
 
 func TestCLIHelpAndValidationExitCodes(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "pkgmgr-test")
+	bin := filepath.Join(t.TempDir(), "rig-test")
 	build := exec.Command("go", "build", "-o", bin, ".")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build failed: %v\n%s", err, string(out))
@@ -212,5 +212,94 @@ func TestCLIHelpAndValidationExitCodes(t *testing.T) {
 	}
 	if !strings.Contains(string(compOut), "install\t") || !strings.Contains(string(compOut), "info\t") {
 		t.Fatalf("unexpected __complete in output:\n%s", string(compOut))
+	}
+
+	// Verify `rig search --orphans` passes validation without requiring positional query text.
+	if out, err := exec.Command(bin, "search", "--orphans").CombinedOutput(); err != nil && strings.Contains(string(out), "usage: rig search") {
+		t.Fatalf("expected `rig search --orphans` to pass arg validation, got err=%v out=%s", err, string(out))
+	}
+}
+
+func TestDryRunTUIPreservesLiveActiveRunFile(t *testing.T) {
+	if !backend.DetectSystem().HasPacman {
+		t.Skip("pacman binary not present on host")
+	}
+
+	binPath := filepath.Join(t.TempDir(), "rig-test")
+	build := exec.Command("go", "build", "-o", binPath, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, string(out))
+	}
+
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	store, err := history.NewStore(filepath.Join(stateDir, "rig"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteActiveRun(history.ActiveRunState{
+		PID:       os.Getpid(),
+		SessionID: "sess-live",
+		Event:     "session_start",
+		Operation: "session",
+		Mode:      "non_interactive",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	env := append(os.Environ(),
+		"XDG_CONFIG_HOME="+filepath.Join(root, "config"),
+		"XDG_CACHE_HOME="+filepath.Join(root, "cache"),
+		"XDG_STATE_HOME="+stateDir,
+		"XDG_RUNTIME_DIR="+filepath.Join(root, "run"),
+	)
+	master, slave := openTestPTY(t)
+	defer master.Close()
+
+	cmd := exec.Command(binPath, "--dry-run", "--allow-root")
+	cmd.Env = env
+	cmd.Stdin = slave
+	cmd.Stdout = slave
+	cmd.Stderr = slave
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+	if err := cmd.Start(); err != nil {
+		_ = slave.Close()
+		t.Fatalf("start rig: %v", err)
+	}
+	_ = slave.Close()
+
+	rendered := make(chan struct{})
+	go func() {
+		buf := make([]byte, 4096)
+		var acc strings.Builder
+		sent := false
+		for {
+			n, err := master.Read(buf)
+			if n > 0 && !sent {
+				acc.Write(buf[:n])
+				if strings.Contains(acc.String(), "Install") {
+					sent = true
+					close(rendered)
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-rendered:
+	case <-time.After(10 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatalf("timed out waiting for TUI render")
+	}
+	time.Sleep(100 * time.Millisecond)
+	_, _ = master.Write([]byte("q"))
+	_ = cmd.Wait()
+
+	raw, err := os.ReadFile(store.ActiveRunPath())
+	if err != nil || !strings.Contains(string(raw), "sess-live") {
+		t.Fatalf("expected --dry-run TUI to leave live active_run.json intact; err=%v raw=%q", err, string(raw))
 	}
 }

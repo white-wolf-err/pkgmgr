@@ -1,5 +1,5 @@
-APP_NAME    ?= pkgmgr
-PKG_CMD     ?= ./cmd/pkgmgr
+APP_NAME    ?= rig
+PKG_CMD     ?= ./cmd/rig
 BIN_DIR     ?= bin
 DIST_DIR    ?= dist
 INSTALL_DIR ?= $(HOME)/.local/bin
@@ -9,9 +9,9 @@ COMMIT      ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "none")
 BUILD_DATE  ?= $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
 
 LDFLAGS     := -s -w \
-	-X github.com/white-wolf-err/pkgmgr/internal/appmeta.Version=$(VERSION) \
-	-X github.com/white-wolf-err/pkgmgr/internal/appmeta.Commit=$(COMMIT) \
-	-X github.com/white-wolf-err/pkgmgr/internal/appmeta.BuildDate=$(BUILD_DATE)
+	-X github.com/white-wolf-err/rig/internal/appmeta.Version=$(VERSION) \
+	-X github.com/white-wolf-err/rig/internal/appmeta.Commit=$(COMMIT) \
+	-X github.com/white-wolf-err/rig/internal/appmeta.BuildDate=$(BUILD_DATE)
 
 .PHONY: all deps fmt vet test build install release-artifacts clean
 

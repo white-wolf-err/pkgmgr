@@ -10,8 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 func gzipBytes(t *testing.T, raw string) []byte {
@@ -52,6 +53,12 @@ func TestParseMetaGzipAndRPC(t *testing.T) {
 	rpcEntry, ok, err := parseAURRPCInfo(strings.NewReader(rpcRaw))
 	if err != nil || !ok || rpcEntry.Name != "paru" || rpcEntry.NumVotes != 1279 {
 		t.Fatalf("parseAURRPCInfo failed: ok=%v err=%v entry=%+v", ok, err, rpcEntry)
+	}
+
+	// Truncated JSON array missing closing ']' must fail validation.
+	truncated := `[{"ID":1,"Name":"yay-bin","Version":"13.1.0-1"}`
+	if _, err := parseMetaGzip(bytes.NewReader(gzipBytes(t, truncated))); err == nil {
+		t.Fatalf("expected parseMetaGzip to reject truncated JSON array missing closing ]")
 	}
 }
 
@@ -206,5 +213,114 @@ func TestProviderMetaCacheETagAndBuildTx(t *testing.T) {
 	})
 	if pNonArch.Available(ctx) {
 		t.Fatalf("expected AUR unavailable on non-Arch distro")
+	}
+
+	// AUR orphan and smart/full cache cleanup commands for yay and paru.
+	yayOrph, err := p.BuildCleanupOrphans(nil, false)
+	p.SetHelperPref("yay")
+	yayOrph, err = p.BuildCleanupOrphans(nil, false)
+	if err != nil || len(yayOrph) != 1 || !strings.Contains(yayOrph[0].CommandLine(), "yay -Yc --color never --noconfirm") || !yayOrph[0].NeedsSudoAuth {
+		t.Fatalf("unexpected yay BuildCleanupOrphans: %+v err=%v", yayOrph, err)
+	}
+	yaySmart, err := p.BuildCleanupCacheMode(backend.CacheCleanSmart, false)
+	if err != nil || len(yaySmart) != 1 || yaySmart[0].NeedsSudoAuth || !strings.Contains(yaySmart[0].CommandLine(), "yay -Sc --aur --color never --noconfirm") {
+		t.Fatalf("unexpected yay smart cache clean: %+v err=%v", yaySmart, err)
+	}
+	yayFull, err := p.BuildCleanupCacheMode(backend.CacheCleanFull, false)
+	if err != nil || len(yayFull) != 1 || yayFull[0].NeedsSudoAuth || !strings.Contains(yayFull[0].CommandLine(), "yay -Scc --aur --color never --noconfirm") {
+		t.Fatalf("unexpected yay full cache clean: %+v err=%v", yayFull, err)
+	}
+
+	p.SetHelperPref("paru")
+	paruOrph, err := p.BuildCleanupOrphans(nil, false)
+	if err != nil || len(paruOrph) != 1 || !strings.Contains(paruOrph[0].CommandLine(), "paru -c --color never --noconfirm") || !paruOrph[0].NeedsSudoAuth {
+		t.Fatalf("unexpected paru BuildCleanupOrphans: %+v err=%v", paruOrph, err)
+	}
+	paruSmart, err := p.BuildCleanupCacheMode(backend.CacheCleanSmart, false)
+	if err != nil || len(paruSmart) != 1 || paruSmart[0].NeedsSudoAuth || !strings.Contains(paruSmart[0].CommandLine(), "paru -Sc --aur --color never --noconfirm") {
+		t.Fatalf("unexpected paru smart cache clean: %+v err=%v", paruSmart, err)
+	}
+	paruFull, err := p.BuildCleanupCacheMode(backend.CacheCleanFull, false)
+	if err != nil || len(paruFull) != 1 || paruFull[0].NeedsSudoAuth ||
+		!strings.Contains(paruFull[0].CommandLine(), "paru -Scc --aur --color never") ||
+		strings.Contains(paruFull[0].CommandLine(), "--noconfirm") ||
+		!paruFull[0].AutoConfirmPrompts || paruFull[0].Stdin != "" {
+		t.Fatalf("unexpected paru full cache clean: %+v err=%v", paruFull, err)
+	}
+}
+
+func TestFreshProviderLazyLoadsIndexAndHandlesETagRecovery(t *testing.T) {
+	payload := `[{"ID":1,"Name":"yay-bin","PackageBase":"yay-bin","Version":"13.1.0-1","Description":"AUR helper","NumVotes":372,"Popularity":3.45,"Maintainer":"jguer"}]`
+	gz := gzipBytes(t, payload)
+
+	serveCorrupt := false
+	var sawIfNoneMatch []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawIfNoneMatch = append(sawIfNoneMatch, r.Header.Get("If-None-Match"))
+		if serveCorrupt {
+			w.Header().Set("ETag", `"bad"`)
+			_, _ = w.Write([]byte("not-valid-gzip"))
+			return
+		}
+		if r.Header.Get("If-None-Match") == `"v1"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"v1"`)
+		_, _ = w.Write(gz)
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	p1 := NewProvider(Options{
+		CacheDir:           cacheDir,
+		MetaURL:            srv.URL,
+		MetaTTL:            time.Hour,
+		Caps:               backend.SystemCapabilities{OS: backend.OSRelease{ID: "arch"}, HasPacman: true},
+		AllowWithoutHelper: true,
+		GetEUID:            func() int { return 1000 },
+	})
+	if _, err := p1.loadMetaEntries(context.Background()); err != nil {
+		t.Fatalf("initial loadMetaEntries failed: %v", err)
+	}
+
+	// Brand-new Provider (simulating CLI cache-hit process where ListAvailable was not called)
+	// must lazy-load cached aur-meta.json.gz on HasPackage and Inspect.
+	p2 := NewProvider(Options{
+		CacheDir:           cacheDir,
+		MetaURL:            "http://127.0.0.1:0/unreachable",
+		RPCBaseURL:         "",
+		Caps:               backend.SystemCapabilities{OS: backend.OSRelease{ID: "arch"}, HasPacman: true},
+		AllowWithoutHelper: true,
+		GetEUID:            func() int { return 1000 },
+	})
+	if !p2.HasPackage("yay-bin") || p2.HasPackage("not-an-aur-pkg") {
+		t.Fatalf("expected fresh provider to lazy-load disk aur-meta.json.gz in HasPackage")
+	}
+	info, err := p2.Inspect(context.Background(), backend.PkgKey{Backend: "aur", Repo: "aur", Scope: "system", Name: "yay-bin"})
+	if err != nil || !info.DetailLoaded || info.Maintainer != "jguer" {
+		t.Fatalf("expected fresh provider Inspect to resolve from cached aur-meta.json.gz, got %+v err=%v", info, err)
+	}
+
+	// Corrupt payload on server must NOT overwrite valid cache or ETag.
+	serveCorrupt = true
+	p1.opts.MetaTTL = 0
+	if _, err := p1.refreshMetaFile(context.Background(), p1.metaCachePath()); err == nil {
+		t.Fatalf("expected corrupt HTTP payload to fail refreshMetaFile")
+	}
+	etagBytes, err := os.ReadFile(p1.etagPath())
+	if err != nil || strings.TrimSpace(string(etagBytes)) != `"v1"` {
+		t.Fatalf("expected ETag to remain \"v1\" after corrupt download, got %q err=%v", string(etagBytes), err)
+	}
+
+	// Missing/corrupt cache file on disk with lingering ETag must recover via unconditional fetch.
+	serveCorrupt = false
+	_ = os.WriteFile(p1.metaCachePath(), []byte("corrupt"), 0o600)
+	entries, err := p1.refreshMetaFile(context.Background(), p1.metaCachePath())
+	if err != nil || len(entries) != 1 || entries[0].Name != "yay-bin" {
+		t.Fatalf("expected refreshMetaFile to recover from corrupt disk cache on 304, got len=%d err=%v", len(entries), err)
+	}
+	if sawIfNoneMatch[len(sawIfNoneMatch)-1] != "" {
+		t.Fatalf("expected recovery re-fetch without If-None-Match, got %v", sawIfNoneMatch)
 	}
 }

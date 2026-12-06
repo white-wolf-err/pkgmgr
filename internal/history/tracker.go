@@ -25,21 +25,33 @@ type activeOp struct {
 // RunTracker coordinates crash-safe and signal-safe lifecycle logging across
 // an entire application session and any package or repo transactions within it.
 type RunTracker struct {
-	store        *Store
-	mu           sync.Mutex
-	seq          atomic.Uint64
-	sessionID    string
-	sessionStart time.Time
-	sessionArgs  string
-	sessionMode  string
-	active       *activeOp
-	sessionOpen  bool
-	sessionEnded bool
+	store         *Store
+	mu            sync.Mutex
+	seq           atomic.Uint64
+	sessionID     string
+	sessionStart  time.Time
+	sessionArgs   string
+	sessionMode   string
+	active        *activeOp
+	sessionOpen   bool
+	sessionEnded  bool
+	skipActiveRun bool
 }
 
 // NewTracker creates a RunTracker backed by store (safe even when store is nil).
 func NewTracker(store *Store) *RunTracker {
 	return &RunTracker{store: store}
+}
+
+// SetSkipActiveRun disables active_run.json crash-marker writes (used for read-only
+// --dry-run sessions so they never overwrite a concurrent live session's crash marker).
+func (t *RunTracker) SetSkipActiveRun(skip bool) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.skipActiveRun = skip
+	t.mu.Unlock()
 }
 
 func (t *RunTracker) nextID(prefix string) string {
@@ -73,15 +85,17 @@ func (t *RunTracker) BeginSession(mode, argsSummary string) string {
 			Command:   argsSummary,
 			Success:   true,
 		})
-		_ = t.store.WriteActiveRun(ActiveRunState{
-			PID:       os.Getpid(),
-			SessionID: t.sessionID,
-			Event:     "session_start",
-			StartedAt: t.sessionStart,
-			Operation: "session",
-			Mode:      mode,
-			Command:   argsSummary,
-		})
+		if !t.skipActiveRun {
+			_ = t.store.WriteActiveRun(ActiveRunState{
+				PID:       os.Getpid(),
+				SessionID: t.sessionID,
+				Event:     "session_start",
+				StartedAt: t.sessionStart,
+				Operation: "session",
+				Mode:      mode,
+				Command:   argsSummary,
+			})
+		}
 	}
 	return t.sessionID
 }
@@ -119,18 +133,20 @@ func (t *RunTracker) BeginOperation(operation, mode, command string, targets, pl
 			Packages:  op.planned,
 			Success:   true,
 		})
-		_ = t.store.WriteActiveRun(ActiveRunState{
-			PID:             os.Getpid(),
-			SessionID:       t.sessionID,
-			RunID:           runID,
-			Event:           "tx_start",
-			StartedAt:       now,
-			Operation:       operation,
-			Mode:            mode,
-			Command:         command,
-			Targets:         op.targets,
-			PlannedPackages: op.planned,
-		})
+		if !t.skipActiveRun {
+			_ = t.store.WriteActiveRun(ActiveRunState{
+				PID:             os.Getpid(),
+				SessionID:       t.sessionID,
+				RunID:           runID,
+				Event:           "tx_start",
+				StartedAt:       now,
+				Operation:       operation,
+				Mode:            mode,
+				Command:         command,
+				Targets:         op.targets,
+				PlannedPackages: op.planned,
+			})
+		}
 	}
 	return runID
 }
@@ -156,7 +172,7 @@ func (t *RunTracker) RecordPackageChange(action, pkgName string) {
 	t.active.seen[entry] = struct{}{}
 	t.active.applied = append(t.active.applied, entry)
 
-	if t.store != nil {
+	if t.store != nil && !t.skipActiveRun {
 		_ = t.store.WriteActiveRun(ActiveRunState{
 			PID:             os.Getpid(),
 			SessionID:       t.sessionID,
@@ -232,19 +248,23 @@ func (t *RunTracker) FinishOperation(runID, status string, success bool, exitCod
 			Signal:      sig,
 			ErrorDetail: errDetail,
 		})
-		if sessionOpen {
-			_ = t.store.WriteActiveRun(ActiveRunState{
-				PID:       os.Getpid(),
-				SessionID: sessionID,
-				Event:     "session_start",
-				StartedAt: sessionStart,
-				Operation: "session",
-				Mode:      sessionMode,
-				Command:   sessionArgs,
-			})
-		} else {
-			_ = t.store.ClearActiveRun()
+		t.mu.Lock()
+		if !t.sessionEnded && !t.skipActiveRun {
+			if sessionOpen {
+				_ = t.store.WriteActiveRun(ActiveRunState{
+					PID:       os.Getpid(),
+					SessionID: sessionID,
+					Event:     "session_start",
+					StartedAt: sessionStart,
+					Operation: "session",
+					Mode:      sessionMode,
+					Command:   sessionArgs,
+				})
+			} else {
+				_ = t.store.ClearActiveRun()
+			}
 		}
+		t.mu.Unlock()
 	}
 }
 
@@ -359,6 +379,10 @@ func (t *RunTracker) EndSession(status, sig, errDetail string) {
 		})
 	}
 	if t.store != nil {
-		_ = t.store.ClearActiveRun()
+		t.mu.Lock()
+		if !t.skipActiveRun {
+			_ = t.store.ClearActiveRun()
+		}
+		t.mu.Unlock()
 	}
 }

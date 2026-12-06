@@ -38,7 +38,7 @@ func CheckLockFile(lockPath string) LockInfo {
 	}
 	info.Locked = true
 
-	pid, comm := findLockHolder("/proc", lockPath, []string{"pacman", "paru", "yay", "pamac", "checkupdates"})
+	pid, comm := findLockHolder("/proc", lockPath, []string{"pacman", "paru", "yay", "pamac", "checkupdates", "dnf", "dnf5", "rpm"})
 	info.HolderPID = pid
 	info.HolderComm = comm
 	return info

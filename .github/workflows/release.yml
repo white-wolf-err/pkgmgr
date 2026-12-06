@@ -28,8 +28,8 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/pkgmgr-linux-amd64
-            dist/pkgmgr-linux-amd64.tar.gz
-            dist/pkgmgr-linux-arm64
-            dist/pkgmgr-linux-arm64.tar.gz
+            dist/rig-linux-amd64
+            dist/rig-linux-amd64.tar.gz
+            dist/rig-linux-arm64
+            dist/rig-linux-arm64.tar.gz
             dist/SHA256SUMS

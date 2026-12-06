@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -12,11 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
-	"github.com/white-wolf-err/pkgmgr/internal/cache"
-	"github.com/white-wolf-err/pkgmgr/internal/config"
-	"github.com/white-wolf-err/pkgmgr/internal/history"
-	"github.com/white-wolf-err/pkgmgr/internal/runner"
+	"github.com/white-wolf-err/rig/internal/backend"
+	"github.com/white-wolf-err/rig/internal/cache"
+	"github.com/white-wolf-err/rig/internal/config"
+	"github.com/white-wolf-err/rig/internal/history"
+	"github.com/white-wolf-err/rig/internal/runner"
 )
 
 func buildTestEnv(t *testing.T) (Env, *fakeProvider, *fakeProvider, *fakeProvider, *bytes.Buffer) {
@@ -380,7 +381,7 @@ func TestDynamicCompletionContextAndNoSlowNetwork(t *testing.T) {
 func TestFzfPickerAndFallbackBehavior(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Direct pkgmgr install -i with PickWithFzf hook.
+	// 1. Direct rig install -i with PickWithFzf hook.
 	env, _, _, _, out := buildTestEnv(t)
 	var sawCfg FzfPickConfig
 	var ranSpecs []backend.CommandSpec
@@ -471,7 +472,7 @@ func TestFzfPickerAndFallbackBehavior(t *testing.T) {
 		Prompt:     "Test> ",
 		Query:      "fire",
 		Multi:      true,
-		PreviewCmd: "pkgmgr info {1}",
+		PreviewCmd: "rig info {1}",
 		Items: []FzfCandidate{
 			{Target: "omarchy/firefox", Line: "omarchy/firefox\t[omarchy] 161.0-1 - Omarchy Firefox"},
 		},
@@ -488,7 +489,7 @@ func TestFzfPickerAndFallbackBehavior(t *testing.T) {
 		t.Fatal(err)
 	}
 	argsStr := string(argsRaw)
-	for _, want := range []string{"--multi", "--preview pkgmgr info {1}", "--query fire", "--color=bw"} {
+	for _, want := range []string{"--multi", "--preview rig info {1}", "--query fire", "--color=bw"} {
 		if !strings.Contains(argsStr, want) {
 			t.Fatalf("expected fzf arg %q in %q", want, argsStr)
 		}
@@ -497,10 +498,10 @@ func TestFzfPickerAndFallbackBehavior(t *testing.T) {
 
 func TestCompletionScriptsMatchFilesAndHelpFilters(t *testing.T) {
 	files := map[string]string{
-		"zsh":     filepath.Join("..", "..", "completions", "_pkgmgr"),
-		"bash":    filepath.Join("..", "..", "completions", "pkgmgr.bash"),
-		"fish":    filepath.Join("..", "..", "completions", "pkgmgr.fish"),
-		"nushell": filepath.Join("..", "..", "completions", "pkgmgr.nu"),
+		"zsh":     filepath.Join("..", "..", "completions", "_rig"),
+		"bash":    filepath.Join("..", "..", "completions", "rig.bash"),
+		"fish":    filepath.Join("..", "..", "completions", "rig.fish"),
+		"nushell": filepath.Join("..", "..", "completions", "rig.nu"),
 	}
 	for shell, path := range files {
 		diskBytes, err := os.ReadFile(path)
@@ -634,6 +635,199 @@ func TestReconcileInstalledStateCopiesInstalledSize(t *testing.T) {
 	for _, p := range gotCached {
 		if p.Key.Name == "antigravity-manager-bin" && p.InstalledSize != aurSize {
 			t.Fatalf("CacheStore.Load path missing reconciled AUR InstalledSize: %+v", p)
+		}
+	}
+}
+
+func TestSearchOrphansListUpdatesCacheInvalidationReinstallAndRollback(t *testing.T) {
+	ctx := context.Background()
+	env, pac, _, fp, out := buildTestEnv(t)
+
+	// 1. `rig search --orphans` parses without query and filters strictly to orphans.
+	pac.avail = append(pac.avail, backend.Package{
+		Key:     backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "orphan-lib"},
+		Version: "1.0-1",
+	})
+	pac.installed = append(pac.installed, backend.Package{
+		Key:       backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "orphan-lib"},
+		Version:   "1.0-1",
+		Installed: true,
+		Orphan:    true,
+		Reason:    backend.ReasonDependency,
+	})
+	oSearchOrph, err := ParseArgs([]string{"search", "--orphans"})
+	if err != nil {
+		t.Fatalf("ParseArgs search --orphans failed: %v", err)
+	}
+	if err := Run(ctx, oSearchOrph, env); err != nil {
+		t.Fatalf("Run search --orphans failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "orphan-lib") || strings.Contains(out.String(), "firefox") {
+		t.Fatalf("expected only orphan-lib in `search --orphans` output, got:\n%s", out.String())
+	}
+
+	// 2. `rig list --updates --source all` and `--source updates` return pending updates.
+	pac.updates = []backend.UpdateItem{{
+		Key:            backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "firefox"},
+		CurrentVersion: "160.0-1",
+		NewVersion:     "161.0-1",
+	}}
+	for _, src := range []string{"all", "updates"} {
+		out.Reset()
+		oListUp, err := ParseArgs([]string{"list", "--updates", "--source", src})
+		if err != nil {
+			t.Fatalf("ParseArgs list --updates --source %s failed: %v", src, err)
+		}
+		if err := Run(ctx, oListUp, env); err != nil {
+			t.Fatalf("Run list --updates --source %s failed: %v", src, err)
+		}
+		if !strings.Contains(out.String(), "firefox") || !strings.Contains(out.String(), "1 pending update") {
+			t.Fatalf("expected firefox update for --source %s, got:\n%s", src, out.String())
+		}
+	}
+
+	// 3. Cache hit clears stale Installed/Upgradable after external uninstall or upgrade,
+	// and honors CacheTTLSeconds expiration.
+	err = env.CacheStore.Save(cache.CatalogSnapshot{
+		CreatedAt: time.Now().UTC(),
+		DistroID:  "omarchy",
+		Available: []backend.Package{
+			{
+				Key:              backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "firefox"},
+				Version:          "161.0-1",
+				Installed:        true,
+				InstalledVersion: "160.0-1",
+				Upgradable:       true,
+			},
+			{
+				Key:              backend.PkgKey{Backend: "pacman", Repo: "extra", Scope: "system", Name: "firejail"},
+				Version:          "0.9.72-1",
+				Installed:        true,
+				InstalledVersion: "0.9.72-1",
+				Upgradable:       true,
+			},
+		},
+		Updates: []backend.UpdateItem{{
+			Key:            backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "firefox"},
+			CurrentVersion: "160.0-1",
+			NewVersion:     "161.0-1",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate external upgrade of firefox to 161.0-1 and external removal of firejail.
+	pac.installed = []backend.Package{{
+		Key:              backend.PkgKey{Backend: "pacman", Repo: "omarchy", Scope: "system", Name: "firefox"},
+		Version:          "161.0-1",
+		Installed:        true,
+		InstalledVersion: "161.0-1",
+		Reason:           backend.ReasonExplicit,
+	}}
+	gotAvail, _, _, fromCache, err := loadCatalog(ctx, env, "", nil, false, true)
+	if err != nil || !fromCache {
+		t.Fatalf("expected cache hit, got fromCache=%v err=%v", fromCache, err)
+	}
+	for _, p := range gotAvail {
+		if p.Key.Name == "firefox" && (!p.Installed || p.Upgradable || p.InstalledVersion != "161.0-1") {
+			t.Fatalf("expected externally upgraded firefox to clear Upgradable, got %+v", p)
+		}
+		if p.Key.Name == "firejail" && (p.Installed || p.Upgradable || p.InstalledVersion != "") {
+			t.Fatalf("expected externally removed firejail to clear Installed/Upgradable, got %+v", p)
+		}
+	}
+	// SyncAllFast reconciles updates into avail when fresh.
+	_ = env.CacheStore.Save(cache.CatalogSnapshot{
+		CreatedAt: time.Now().UTC().Add(-2 * time.Minute),
+		DistroID:  "omarchy",
+		Available: gotAvail,
+	})
+	env.Config.General.CacheTTLSeconds = 30
+	pac.installed[0].InstalledVersion = "160.0-1"
+	pac.installed[0].Version = "160.0-1"
+	gotFresh, _, _, fromCacheFresh, err := loadCatalog(ctx, env, "", nil, false, true)
+	if err != nil || fromCacheFresh {
+		t.Fatalf("expected expired CacheTTLSeconds=30 to trigger fresh sync, got fromCache=%v err=%v", fromCacheFresh, err)
+	}
+	for _, p := range gotFresh {
+		if p.Key.Name == "firefox" && p.Key.Repo == "omarchy" && !p.Upgradable {
+			t.Fatalf("expected SyncAllFast to reconcile Upgradable=true from ListUpdates, got %+v", p)
+		}
+	}
+	env.Config.General.CacheTTLSeconds = 86400
+
+	// 4. `runReinstall` ignores Flatpak/Snap package sharing same name without false ambiguity.
+	fp.installed = []backend.Package{{
+		Key:       backend.PkgKey{Backend: "flatpak", Repo: "flathub", Scope: "user", Name: "firefox"},
+		Version:   "161.0",
+		Installed: true,
+	}}
+	env.Hooks = RunnerHooks{
+		NeedsSudo: func([]backend.CommandSpec) bool { return false },
+		RunNonInteractive: func(_ context.Context, _ []backend.CommandSpec, _ *history.Store, _ *history.RunTracker, _ string, _ []string, _ []string, _ string, _ func(runner.ProgressEvent)) runner.TxResult {
+			return runner.TxResult{Success: true}
+		},
+	}
+	out.Reset()
+	oReinst, _ := ParseArgs([]string{"reinstall", "firefox"})
+	if err := Run(ctx, oReinst, env); err != nil {
+		t.Fatalf("expected reinstall firefox to ignore flatpak duplicate, got %v", err)
+	}
+
+	// 5. `repos rollback` prompts sudo + passes WithSudoPassword on permission err and logs to Tracker.
+	attempts := 0
+	pac.rollbackFn = func(rbCtx context.Context, _ string) error {
+		attempts++
+		if attempts == 1 && os.Geteuid() != 0 {
+			return errors.New("elevated install /etc/pacman.conf failed: sudo: a password is required")
+		}
+		return nil
+	}
+	env.Hooks = RunnerHooks{
+		NeedsSudo:    func([]backend.CommandSpec) bool { return true },
+		ReadPassword: func(string) (string, error) { return "pw-rb", nil },
+		ValidateSudo: func(context.Context, string) error { return nil },
+	}
+	out.Reset()
+	oRB, _ := ParseArgs([]string{"repos", "rollback", "20261206-120000"})
+	if err := Run(ctx, oRB, env); err != nil {
+		t.Fatalf("repos rollback with sudo prompt failed: %v", err)
+	}
+	if os.Geteuid() != 0 && attempts != 2 {
+		t.Fatalf("expected rollback retry with sudo password, got %d attempts", attempts)
+	}
+	recs, err := env.History.ReadRecent(5)
+	if err != nil || len(recs) == 0 || recs[0].Event != "repo_rollback" || !recs[0].Success {
+		t.Fatalf("expected repo_rollback recorded in history, got %+v err=%v", recs, err)
+	}
+
+	// 6. Preview command includes --allow-root when requested; fzf Flatpak prefers user scope;
+	// bash completion keeps Flatpak short-name hits.
+	if prev := resolvePreviewCommand(func(string) (string, error) { return "/usr/bin/rig", nil }, "", true); !strings.Contains(prev, "--allow-root") {
+		t.Fatalf("expected --allow-root in fzf preview command, got %q", prev)
+	}
+	cands := buildFzfCandidates([]backend.Package{
+		{Key: backend.PkgKey{Backend: "flatpak", Repo: "flathub (system)", Scope: "system", Name: "org.mozilla.firefox"}},
+		{Key: backend.PkgKey{Backend: "flatpak", Repo: "flathub (user)", Scope: "user", Name: "org.mozilla.firefox"}},
+	}, "pacman", nil, "auto")
+	if len(cands) != 1 || cands[0].Pkg.Key.Scope != "user" {
+		t.Fatalf("expected user scope Flatpak candidate preferred over system, got %+v", cands)
+	}
+
+	if bashBin, bErr := exec.LookPath("bash"); bErr == nil {
+		scriptPath := filepath.Join("..", "..", "completions", "rig.bash")
+		fakeBin := t.TempDir()
+		fakeRig := filepath.Join(fakeBin, "rig")
+		if err := os.WriteFile(fakeRig, []byte("#!/bin/sh\nprintf 'org.mozilla.firefox\\t[flathub] 161.0\\n'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(bashBin, "-c", fmt.Sprintf(
+			`PATH=%q:"$PATH"; source %q; COMP_WORDS=(rig install --flatpak fire); COMP_CWORD=3; _rig_completions; printf '%%s\n' "${COMPREPLY[@]}"`,
+			fakeBin, scriptPath,
+		))
+		gotBash, err := cmd.CombinedOutput()
+		if err != nil || strings.TrimSpace(string(gotBash)) != "org.mozilla.firefox" {
+			t.Fatalf("expected bash completion to retain Flatpak short-name match, err=%v out=%q", err, string(gotBash))
 		}
 	}
 }

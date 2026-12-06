@@ -6,7 +6,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
-BOX_PREFIX="pkgmgr-e2e-$$"
+BOX_PREFIX="rig-e2e-$$"
 BOXES=()
 
 cleanup() {
@@ -38,8 +38,8 @@ run_distrobox_case() {
     echo "==> Creating ephemeral Distrobox container $box ($image)..."
     distrobox create --yes --name "$box" --image "$image" >/dev/null
 
-    echo "==> Initializing $box and verifying non-root pkgmgr under PTY..."
-    python3 - "$box" "$ROOT_DIR/bin/pkgmgr" "$expect_str" <<'PY'
+    echo "==> Initializing $box and verifying non-root rig under PTY..."
+    python3 - "$box" "$ROOT_DIR/bin/rig" "$expect_str" <<'PY'
 import fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
 
 box, bin_path, expect_str = sys.argv[1:4]

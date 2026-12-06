@@ -1,12 +1,13 @@
 package apt
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/rig/internal/backend"
 )
 
 func TestAPTParsersRealFixtures(t *testing.T) {
@@ -74,7 +75,7 @@ Package files:
 		t.Fatalf("unexpected parseAptPolicy: %+v", repos)
 	}
 
-	prefPath := filepath.Join(t.TempDir(), "99-pkgmgr.pref")
+	prefPath := filepath.Join(t.TempDir(), "99-rig.pref")
 	p := NewProvider(Options{PrefPath: prefPath, Caps: backend.SystemCapabilities{HasApt: true}})
 	if err := os.WriteFile(prefPath, []byte("Package: *\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -99,5 +100,170 @@ Package files:
 	}
 	if _, err := p.BuildReinstall(nil, false); err == nil {
 		t.Fatalf("expected error on empty APT reinstall list")
+	}
+
+	// APT orphan simulation + smart/full cache cleanup modes.
+	orphanSpecs, err := p.BuildCleanupOrphans(nil, false)
+	if err != nil || len(orphanSpecs) != 1 || !strings.Contains(orphanSpecs[0].CommandLine(), "apt-get autoremove -y") {
+		t.Fatalf("unexpected APT BuildCleanupOrphans: %+v err=%v", orphanSpecs, err)
+	}
+	smartCache, err := p.BuildCleanupCacheMode(backend.CacheCleanSmart, false)
+	if err != nil || len(smartCache) != 1 || !strings.Contains(smartCache[0].CommandLine(), "apt-get autoclean -y") {
+		t.Fatalf("unexpected APT smart cache clean: %+v err=%v", smartCache, err)
+	}
+	fullCache, err := p.BuildCleanupCacheMode(backend.CacheCleanFull, false)
+	if err != nil || len(fullCache) != 1 || !strings.Contains(fullCache[0].CommandLine(), "apt-get clean") {
+		t.Fatalf("unexpected APT full cache clean: %+v err=%v", fullCache, err)
+	}
+
+	pMock := NewProvider(Options{
+		Caps: backend.SystemCapabilities{HasApt: true, HasAptMark: true},
+		RunCmd: func(_ context.Context, _ []string, name string, args ...string) (string, string, int, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case name == "dpkg-query":
+				return "libunused\t1.0\t128\tamd64\tno\tinstall ok installed\tUnused lib\nbash\t5.2\t7000\tamd64\tyes\tinstall ok installed\tShell\n", "", 0, nil
+			case name == "apt-mark" && joined == "showauto":
+				return "libunused\n", "", 0, nil
+			case name == "apt-mark" && joined == "showmanual":
+				return "bash\n", "", 0, nil
+			case name == "apt-get" && strings.Contains(joined, "autoremove"):
+				return "Remv libunused:amd64 [1.0]\n", "", 0, nil
+			default:
+				return "", "", 0, nil
+			}
+		},
+	})
+	instLive, err := pMock.ListInstalled(context.Background())
+	if err != nil || len(instLive) != 2 || !instLive[0].Orphan || instLive[1].Orphan {
+		t.Fatalf("expected multiarch Remv libunused:amd64 marked Orphan=true in ListInstalled, got %+v err=%v", instLive, err)
+	}
+}
+
+type stubBackupStore struct {
+	dir     string
+	entries []backend.BackupEntry
+	data    map[string][]byte
+}
+
+func (s *stubBackupStore) SaveBackupSnapshot(targetPath, summary string, _ int) (string, string, error) {
+	raw, err := os.ReadFile(targetPath)
+	if err != nil {
+		return "", "", err
+	}
+	if s.data == nil {
+		s.data = make(map[string][]byte)
+	}
+	id := "bk-" + strings.ReplaceAll(summary, " ", "_")
+	if _, dup := s.data[id]; dup {
+		id += "-2"
+	}
+	s.data[id] = raw
+	s.entries = append([]backend.BackupEntry{{ID: id, TargetPath: targetPath, Summary: summary}}, s.entries...)
+	return id, s.dir, nil
+}
+func (s *stubBackupStore) BackupsDir() string                          { return s.dir }
+func (s *stubBackupStore) ListBackups() ([]backend.BackupEntry, error) { return s.entries, nil }
+func (s *stubBackupStore) LoadBackupBytes(id string) (backend.BackupEntry, []byte, error) {
+	for _, e := range s.entries {
+		if e.ID == id {
+			return e, s.data[id], nil
+		}
+	}
+	return backend.BackupEntry{}, nil, os.ErrNotExist
+}
+
+func TestAPTUbuntuSuitesNewestVersionDryRunAndInitialBackup(t *testing.T) {
+	ubuntuPolicy := `Package files:
+ 100 /var/lib/dpkg/status
+     release a=now
+ 500 http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages
+     release v=24.04,o=Ubuntu,a=noble-security,n=noble,l=Ubuntu,c=main,b=amd64
+ 100 http://archive.ubuntu.com/ubuntu noble-backports/main amd64 Packages
+     release v=24.04,o=Ubuntu,a=noble-backports,n=noble,l=Ubuntu,c=main,b=amd64
+ 500 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages
+     release v=24.04,o=Ubuntu,a=noble-updates,n=noble,l=Ubuntu,c=main,b=amd64
+ 500 http://archive.ubuntu.com/ubuntu noble/main amd64 Packages
+     release v=24.04,o=Ubuntu,a=noble,n=noble,l=Ubuntu,c=main,b=amd64
+ 500 https://download.docker.com/linux/ubuntu noble/stable amd64 Packages
+     release o=Docker,a=noble,n=noble,l=Docker CE,c=stable,b=amd64
+`
+	repos := parseAptPolicy(ubuntuPolicy)
+	if len(repos) != 5 {
+		t.Fatalf("expected 5 distinct Ubuntu+Docker repos (not collapsed to 1 noble), got %d: %+v", len(repos), repos)
+	}
+
+	// Verify parseDumpAvail keeps newest version even when apt-cache show prints newest first and older second.
+	showNewestFirst := `Package: jq
+Version: 1.6-2.1+deb12u3
+Installed-Size: 120
+Section: utils
+Size: 64000
+Description: JSON tool
+
+Package: jq
+Version: 1.6-2.1+deb12u2
+Installed-Size: 111
+Section: utils
+Size: 62500
+Description: JSON tool
+`
+	parsed := parseDumpAvail(showNewestFirst, nil)
+	if len(parsed) != 1 || parsed[0].Version != "1.6-2.1+deb12u3" {
+		t.Fatalf("expected newest version 1.6-2.1+deb12u3 kept over older stanza, got %+v", parsed)
+	}
+	if compareDebVersions("1:1.0", "2.0") <= 0 || compareDebVersions("1.0~rc1", "1.0") >= 0 {
+		t.Fatalf("deb version epoch/tilde comparison failed")
+	}
+
+	prefPath := filepath.Join(t.TempDir(), "99-rig.pref")
+	bkStore := &stubBackupStore{dir: t.TempDir()}
+	p := NewProvider(Options{
+		PrefPath:     prefPath,
+		HistoryStore: bkStore,
+		Caps:         backend.SystemCapabilities{HasApt: true, HasAptMark: true},
+		RunCmd: func(_ context.Context, _ []string, name string, args ...string) (string, string, int, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case name == "apt-cache" && joined == "policy":
+				return ubuntuPolicy, "", 0, nil
+			case name == "apt-cache" && strings.HasPrefix(joined, "show "):
+				return showNewestFirst, "", 0, nil
+			case name == "apt-get" && (strings.Contains(joined, "purge --auto-remove") || strings.Contains(joined, "remove --auto-remove")):
+				return "Remv jq [1.6-2.1+deb12u3]\nRemv libjq1 [1.6-2.1+deb12u3]\n", "", 0, nil
+			case name == "dpkg-query" && strings.Contains(joined, "${Installed-Size}"):
+				return "jq\t120\nlibjq1\t200\n", "", 0, nil
+			default:
+				return "", "", 0, nil
+			}
+		},
+	})
+
+	dry, err := p.DryRun(context.Background(), []backend.TxAction{{
+		Op:          backend.OpRemove,
+		RemoveFlags: "-Rns",
+		Pkg:         backend.Package{Key: backend.PkgKey{Backend: "apt", Name: "jq"}},
+	}}, false)
+	if err != nil || len(dry.Items) != 2 || dry.NetInstalledDeltaBytes != -(120+200)*1024 {
+		t.Fatalf("expected --auto-remove DryRun with 2 items and -320 KiB delta, got %+v err=%v", dry, err)
+	}
+
+	diff, err := p.PreviewReorder(context.Background(), []string{"noble-updates", "noble-security", "noble (Ubuntu)", "noble (Docker)", "noble-backports"})
+	if err != nil || !strings.Contains(string(diff.NewContent), "Pin: release a=noble-updates,n=noble") {
+		t.Fatalf("expected disambiguated Pin expression in PreviewReorder, got %+v err=%v", diff, err)
+	}
+	if err := p.ApplyReorder(context.Background(), diff); err != nil {
+		t.Fatalf("ApplyReorder failed: %v", err)
+	}
+	bks, _ := p.ListBackups(context.Background())
+	if len(bks) != 1 {
+		t.Fatalf("expected initial baseline backup recorded on first 99-rig.pref creation, got %+v", bks)
+	}
+	if err := p.RollbackBackup(context.Background(), bks[0].ID); err != nil {
+		t.Fatalf("RollbackBackup failed: %v", err)
+	}
+	restored, _ := os.ReadFile(prefPath)
+	if strings.Contains(string(restored), "Pin-Priority:") {
+		t.Fatalf("expected rollback to restore clean comment-only baseline, got:\n%s", string(restored))
 	}
 }
