@@ -5,12 +5,14 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/term"
 
 	"github.com/white-wolf-err/pkgmgr/internal/appmeta"
 	"github.com/white-wolf-err/pkgmgr/internal/backend"
+	"github.com/white-wolf-err/pkgmgr/internal/backend/arch"
 	"github.com/white-wolf-err/pkgmgr/internal/cache"
 	"github.com/white-wolf-err/pkgmgr/internal/config"
 	"github.com/white-wolf-err/pkgmgr/internal/history"
@@ -109,17 +111,19 @@ func FormatHelp(w io.Writer) string {
 
 	b.WriteString(s.render(s.sec, "Commands:") + "\n")
 	cmds := [][2]string{
-		{"install <pkg...>", "Install packages cleanly (aliases: i, add)"},
-		{"remove <pkg...>", "Remove installed packages (aliases: rm, uninstall)"},
+		{"install <pkg...>", "Install packages cleanly (aliases: i, add; -i/--fzf picks via fzf)"},
+		{"remove <pkg...>", "Remove installed packages (aliases: rm, uninstall; -i/--fzf picks)"},
 		{"update", "Upgrade all packages across backends (aliases: upgrade, up)"},
-		{"search <query>", "Search across enabled repos & layers (alias: find)"},
-		{"info <pkg>", "Show detailed package metadata (alias: show)"},
+		{"search <query>", "Search with fuzzy text or structured filters (alias: find)"},
+		{"info <pkg>", "Show detailed package metadata (alias: show; -i/--fzf picks)"},
 		{"list", "List installed, upgradable, or orphan packages (alias: ls)"},
 		{"orphans", "Remove unused orphan dependencies (alias: autoremove)"},
 		{"clean-cache", "Clean downloaded package cache (alias: clean)"},
-		{"reinstall <pkg...>", "Reinstall specific native packages"},
+		{"reinstall <pkg...>", "Reinstall specific native packages (-i/--fzf picks)"},
 		{"reinstall-all", "Reinstall all native (non-foreign) OS packages"},
+		{"pick", "Interactively pick packages with fzf and install"},
 		{"repos [action]", "Show repo priority order, list backups, or rollback <id>"},
+		{"completion <shell>", "Print shell completion script (zsh, fish, bash, nushell)"},
 	}
 	for _, c := range cmds {
 		b.WriteString(renderCmdRow(s, c[0], c[1]) + "\n")
@@ -138,7 +142,8 @@ func FormatHelp(w io.Writer) string {
 
 	b.WriteString("\n" + s.render(s.sec, "Execution & List Flags:") + "\n")
 	execFlags := [][2]string{
-		{"-i, --interactive", "Choose interactively when multiple sources match & allow prompts"},
+		{"-i, --interactive", "Choose interactively, allow prompts, or pick via fzf"},
+		{"    --fzf", "Select packages interactively using fzf multi-select"},
 		{"-y, --yes", "Non-interactive auto-confirm mode (CLI default)"},
 		{"-n, --dry-run", "Simulate & print commands without modifying the system"},
 		{"    --installed", "List/filter installed packages"},
@@ -168,23 +173,171 @@ func FormatHelp(w io.Writer) string {
 		b.WriteString(renderOptRow(s, f[0], f[1]) + "\n")
 	}
 
+	b.WriteString("\n" + s.render(s.sec, "Search Filter Syntax:") + "\n")
+	b.WriteString("  " + s.render(s.muted, "Combine inline filters with spaces or '/': [repo], repo:<id>, backend:<id>,") + "\n")
+	b.WriteString("  " + s.render(s.muted, "size: 100MB - 500MB, size:>50MB, @installed, @updates, @orphan, @explicit, @foreign") + "\n")
+
 	b.WriteString("\n" + s.render(s.sec, "Examples:") + "\n")
 	examples := [][2]string{
 		{appmeta.Name, "Open interactive TUI"},
 		{appmeta.Name + " --source aur --search yay", "Open TUI filtered to AUR searching yay"},
+		{appmeta.Name + ` search "[aur] / size: 100MB - 500MB"`, "Filter AUR packages between 100MB and 500MB"},
+		{appmeta.Name + ` search "@installed / size:>50MB"`, "List installed packages larger than 50MB"},
 		{appmeta.Name + " install firefox", "Install preferring native OS repo/priority"},
+		{appmeta.Name + " install -i", "Pick package(s) interactively via fzf"},
 		{appmeta.Name + " install -i firefox", "Choose source interactively across repos/layers"},
 		{appmeta.Name + " install --aur yay-bin", "Install explicitly from AUR"},
 		{appmeta.Name + " update --dry-run", "Preview full cross-backend upgrade"},
 		{appmeta.Name + " list --orphans", "List unused orphan packages"},
 		{appmeta.Name + " reinstall-all --dry-run", "Preview reinstallation of all native packages"},
+		{appmeta.Name + " completion zsh", "Output Zsh completion + fzf integration script"},
 	}
 	for _, ex := range examples {
-		pad := max(2, 42-len(ex[0]))
+		pad := max(2, 48-len(ex[0]))
 		b.WriteString("  " + s.render(s.cmd, ex[0]) + strings.Repeat(" ", pad) + s.render(s.muted, "# "+ex[1]) + "\n")
 	}
 
 	return b.String()
+}
+
+type txSummary struct {
+	Status           string // "Success" | "Failed" | "Cancelled"
+	ExitCode         int
+	Elapsed          time.Duration
+	StateBefore      string
+	StateAfter       string
+	InstalledCount   int
+	UpgradedCount    int
+	RemovedCount     int
+	ReinstalledCount int
+	DownloadBytes    int64
+	NetDeltaBytes    int64
+	HasSize          bool
+	SizePlannedOnly  bool
+	AppliedPackages  []string
+	ErrorSummary     string
+	DiagLines        []string
+	RetryInteractive bool
+	AuditLogPath     string
+}
+
+func formatElapsed(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d >= time.Minute {
+		mins := int(d / time.Minute)
+		secs := (d % time.Minute).Seconds()
+		return fmt.Sprintf("%dm%04.1fs", mins, secs)
+	}
+	if d < time.Second {
+		return fmt.Sprintf("%.2fs", d.Seconds())
+	}
+	return fmt.Sprintf("%.1fs", d.Seconds())
+}
+
+func formatSignedBytes(b int64) string {
+	if b > 0 {
+		return "+" + arch.FormatBytes(b)
+	}
+	return arch.FormatBytes(b)
+}
+
+func formatTxSummary(w io.Writer, st styler, sum txSummary) {
+	if w == nil {
+		return
+	}
+	ruleTop := "── Transaction Summary ─────────────────────────────────────────"
+	ruleBot := "────────────────────────────────────────────────────────────────"
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, st.render(st.sec, ruleTop))
+
+	statusStyle := st.ok
+	switch sum.Status {
+	case "Failed":
+		statusStyle = st.err
+	case "Cancelled":
+		statusStyle = st.warn
+	}
+	fmt.Fprintf(w, "  %-13s %s (exit %d)\n",
+		st.render(st.muted, "Status:"),
+		st.render(statusStyle, sum.Status),
+		sum.ExitCode,
+	)
+	fmt.Fprintf(w, "  %-13s %s\n",
+		st.render(st.muted, "Elapsed:"),
+		formatElapsed(sum.Elapsed),
+	)
+	if sum.StateBefore != "" && sum.StateAfter != "" {
+		fmt.Fprintf(w, "  %-13s %s -> %s\n",
+			st.render(st.muted, "State:"),
+			sum.StateBefore,
+			sum.StateAfter,
+		)
+	}
+
+	pkgSummary := fmt.Sprintf("%d installed, %d upgraded, %d removed",
+		sum.InstalledCount, sum.UpgradedCount, sum.RemovedCount)
+	if sum.ReinstalledCount > 0 {
+		pkgSummary += fmt.Sprintf(", %d reinstalled", sum.ReinstalledCount)
+	}
+	fmt.Fprintf(w, "  %-13s %s\n", st.render(st.muted, "Packages:"), pkgSummary)
+
+	if sum.HasSize {
+		label := "Size:"
+		if sum.SizePlannedOnly {
+			label = "Planned Size:"
+		}
+		fmt.Fprintf(w, "  %-13s Download %s · Net Delta %s\n",
+			st.render(st.muted, label),
+			arch.FormatBytes(sum.DownloadBytes),
+			formatSignedBytes(sum.NetDeltaBytes),
+		)
+	}
+
+	if len(sum.AppliedPackages) > 0 {
+		const maxShown = 12
+		shown := sum.AppliedPackages
+		suffix := ""
+		if len(shown) > maxShown {
+			suffix = fmt.Sprintf(" (+%d more)", len(shown)-maxShown)
+			shown = shown[:maxShown]
+		}
+		fmt.Fprintf(w, "  %-13s %s%s\n",
+			st.render(st.muted, "Applied:"),
+			strings.Join(shown, ", "),
+			suffix,
+		)
+	}
+
+	if sum.Status != "Success" {
+		if sum.ErrorSummary != "" {
+			fmt.Fprintf(w, "  %-13s %s\n",
+				st.render(st.muted, "Error:"),
+				st.render(statusStyle, sum.ErrorSummary),
+			)
+		}
+		if len(sum.DiagLines) > 0 {
+			fmt.Fprintf(w, "  %s\n", st.render(st.muted, "Diagnostics (output tail):"))
+			for _, dl := range sum.DiagLines {
+				fmt.Fprintf(w, "    %s\n", dl)
+			}
+		}
+		if sum.RetryInteractive {
+			fmt.Fprintf(w, "  %-13s %s\n",
+				st.render(st.muted, "Tip:"),
+				st.render(st.warn, "Retry with -i / --interactive to answer prompts or resolve conflicts."),
+			)
+		}
+	}
+
+	if sum.AuditLogPath != "" {
+		fmt.Fprintf(w, "  %-13s %s\n",
+			st.render(st.muted, "Audit Log:"),
+			sum.AuditLogPath,
+		)
+	}
+	fmt.Fprintln(w, st.render(st.muted, ruleBot))
 }
 
 // FormatBackends renders OS, detected backends, AUR status, and XDG paths.

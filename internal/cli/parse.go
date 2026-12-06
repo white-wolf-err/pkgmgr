@@ -25,6 +25,9 @@ const (
 	CmdReinstall    Command = "reinstall"
 	CmdReinstallAll Command = "reinstall-all"
 	CmdRepos        Command = "repos"
+	CmdPick         Command = "pick"
+	CmdCompletion   Command = "completion"
+	CmdComplete     Command = "__complete"
 )
 
 // Options captures all parsed CLI flags, subcommands, and positional targets.
@@ -49,6 +52,7 @@ type Options struct {
 	Yes         bool
 	DryRun      bool
 	Sync        bool
+	Fzf         bool
 	AllowRoot   bool
 	Backends    bool
 	Version     bool
@@ -75,6 +79,21 @@ var valueFlags = map[string]bool{
 // subcommand and validating enum flags cleanly.
 func ParseArgs(argv []string) (Options, error) {
 	opts := Options{Tab: "install"}
+	if idx := findCompleteSubcommand(argv); idx >= 0 {
+		// Parse any leading flags before __complete (such as --config <path>),
+		// then preserve all remaining words raw so partial user flags never error.
+		if idx > 0 {
+			pre, err := ParseArgs(argv[:idx])
+			if err != nil {
+				return opts, err
+			}
+			opts = pre
+		}
+		opts.Command = CmdComplete
+		opts.Args = append([]string(nil), argv[idx+1:]...)
+		return opts, nil
+	}
+
 	var positional []string
 	var flagErrors []string
 
@@ -259,6 +278,8 @@ func applyLongFlag(opts *Options, name, val string, hasEq bool) error {
 		opts.DryRun = b
 	case "sync":
 		opts.Sync = b
+	case "fzf":
+		opts.Fzf = b
 	case "allow-root":
 		opts.AllowRoot = b
 	case "backends":
@@ -344,28 +365,71 @@ func resolveSubcommand(name string) (Command, bool) {
 		return CmdReinstallAll, true
 	case "repos", "repo":
 		return CmdRepos, true
+	case "pick":
+		return CmdPick, true
+	case "completion", "completions":
+		return CmdCompletion, true
+	case "__complete":
+		return CmdComplete, true
 	default:
 		return "", false
 	}
 }
 
+func findCompleteSubcommand(argv []string) int {
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
+		if arg == "--" {
+			return -1
+		}
+		if arg == "__complete" {
+			return i
+		}
+		if strings.HasPrefix(arg, "--") {
+			name := arg[2:]
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				continue
+			}
+			if valueFlags[name] {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if valueFlags[arg[1:]] {
+				i++
+			}
+			continue
+		}
+		return -1
+	}
+	return -1
+}
+
 func validateCommandArgs(opts Options) error {
 	switch opts.Command {
 	case CmdInstall:
-		if len(opts.Args) == 0 {
+		if len(opts.Args) == 0 && !opts.Interactive && !opts.Fzf {
 			return fmt.Errorf("usage: pkgmgr install [options] <pkg...>")
 		}
 	case CmdRemove:
-		if len(opts.Args) == 0 {
+		if len(opts.Args) == 0 && !opts.Interactive && !opts.Fzf {
 			return fmt.Errorf("usage: pkgmgr remove [options] <pkg...>")
 		}
 	case CmdReinstall:
-		if len(opts.Args) == 0 {
+		if len(opts.Args) == 0 && !opts.Interactive && !opts.Fzf {
 			return fmt.Errorf("usage: pkgmgr reinstall [options] <pkg...>")
 		}
 	case CmdInfo:
-		if len(opts.Args) == 0 {
+		if len(opts.Args) == 0 && !opts.Interactive && !opts.Fzf {
 			return fmt.Errorf("usage: pkgmgr info [options] <pkg...>")
+		}
+	case CmdCompletion:
+		if len(opts.Args) != 1 {
+			return fmt.Errorf("usage: pkgmgr completion <zsh|fish|bash|nushell>")
+		}
+		if _, ok := normalizeShellName(opts.Args[0]); !ok {
+			return fmt.Errorf("unsupported shell %q (valid: zsh, fish, bash, nushell)", opts.Args[0])
 		}
 	case CmdSearch:
 		if len(opts.Args) == 0 && opts.Source == "" && !opts.Aur && !opts.Flatpak && !opts.Snap &&

@@ -1,0 +1,127 @@
+#compdef pkgmgr
+
+# Dynamic Zsh completion for pkgmgr with fzf-tab compatibility and fzf widget support.
+_pkgmgr() {
+  local -a args raw_lines entries
+  local line val desc escaped_val
+
+  if (( CURRENT > 1 )); then
+    args=("${(@)words[2,CURRENT]}")
+  else
+    args=("")
+  fi
+
+  local bin="pkgmgr"
+  if (( $+words[1] )) && [[ -n "${words[1]}" ]]; then
+    bin="${words[1]}"
+  fi
+
+  raw_lines=("${(@f)$(PKGMGR_COMPLETE_SHELL=zsh command "$bin" __complete "${args[@]}" 2>/dev/null)}")
+  if (( ${#raw_lines} == 0 )); then
+    return 1
+  fi
+
+  for line in "${raw_lines[@]}"; do
+    [[ -z "$line" ]] && continue
+    if [[ "$line" == *$'\t'* ]]; then
+      val="${line%%$'\t'*}"
+      desc="${line#*$'\t'}"
+      escaped_val="${val//:/\\:}"
+      entries+=("${escaped_val}:${desc}")
+    else
+      escaped_val="${line//:/\\:}"
+      entries+=("${escaped_val}")
+    fi
+  done
+
+  if (( ${#entries} == 0 )); then
+    return 1
+  fi
+
+  # _describe produces fzf-tab compatible candidate + description metadata
+  # and falls back cleanly when fzf-tab or a TTY is unavailable.
+  _describe -t pkgmgr-candidates 'pkgmgr' entries
+}
+
+# Interactive fzf package selection widget (Ctrl-X Ctrl-P when fzf is installed).
+_pkgmgr_fzf_complete() {
+  emulate -L zsh
+  setopt localoptions no_aliases
+
+  if ! (( $+commands[fzf] )); then
+    zle complete-word
+    return
+  fi
+
+  local -a buf_words args selected
+  local trailing_space=0
+  [[ "$LBUFFER" == *[[:space:]] ]] && trailing_space=1
+  buf_words=(${(z)LBUFFER})
+
+  if (( ${#buf_words} == 0 )) || [[ "${buf_words[1]:t}" != "pkgmgr" ]]; then
+    zle complete-word
+    return
+  fi
+
+  if (( ${#buf_words} > 1 )); then
+    args=("${(@)buf_words[2,-1]}")
+  fi
+  if (( trailing_space )); then
+    args+=("")
+  fi
+
+  local query=""
+  if (( ! trailing_space && ${#args} > 0 )); then
+    query="${args[-1]}"
+  fi
+
+  local bin="${buf_words[1]}"
+  local -a fzf_opts
+  fzf_opts=(
+    --multi
+    --height=70%
+    --layout=reverse
+    --border
+    --delimiter=$'\t'
+    --with-nth=1,2
+    --tiebreak=begin,length
+    --preview="$bin info {1}"
+    --preview-window=right:55%:wrap
+  )
+  [[ -n "${NO_COLOR:-}" ]] && fzf_opts+=(--color=bw)
+  [[ -n "$query" ]] && fzf_opts+=(--query="$query")
+
+  selected=("${(@f)$(PKGMGR_COMPLETE_SHELL=fzf command "$bin" __complete "${args[@]}" 2>/dev/null | fzf "${fzf_opts[@]}")}")
+  zle reset-prompt
+
+  if (( ${#selected} == 0 )); then
+    return 0
+  fi
+
+  local -a picked
+  local item
+  for item in "${selected[@]}"; do
+    [[ -z "$item" ]] && continue
+    picked+=("${item%%$'\t'*}")
+  done
+  if (( ${#picked} == 0 )); then
+    return 0
+  fi
+
+  if (( ! trailing_space && ${#args} > 0 )); then
+    LBUFFER="${LBUFFER%${buf_words[-1]}}"
+  fi
+  LBUFFER+="${(j: :)picked} "
+  return 0
+}
+
+if [[ -o interactive ]] && (( $+functions[zle] )) && (( $+commands[fzf] )); then
+  zle -N _pkgmgr_fzf_complete
+  bindkey '^X^P' _pkgmgr_fzf_complete
+fi
+
+if [[ "${funcstack[1]:-}" == "_pkgmgr" ]]; then
+  _pkgmgr "$@"
+elif (( $+functions[compdef] )); then
+  compdef _pkgmgr pkgmgr
+fi

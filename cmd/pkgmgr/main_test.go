@@ -198,4 +198,19 @@ func TestCLIHelpAndValidationExitCodes(t *testing.T) {
 	if out, err := exec.Command(bin, "--tab", "invalidtab").CombinedOutput(); err == nil || !strings.Contains(string(out), "install, remove, updates, repos") {
 		t.Fatalf("expected --tab validation error, got err=%v out=%s", err, string(out))
 	}
+
+	for _, sh := range []string{"zsh", "bash", "fish", "nushell", "nu"} {
+		out, err := exec.Command(bin, "completion", sh).CombinedOutput()
+		if err != nil || len(out) == 0 {
+			t.Fatalf("completion %s failed: err=%v out=%s", sh, err, string(out))
+		}
+	}
+
+	compOut, err := exec.Command(bin, "__complete", "in").CombinedOutput()
+	if err != nil {
+		t.Fatalf("__complete in failed: %v\n%s", err, string(compOut))
+	}
+	if !strings.Contains(string(compOut), "install\t") || !strings.Contains(string(compOut), "info\t") {
+		t.Fatalf("unexpected __complete in output:\n%s", string(compOut))
+	}
 }

@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -45,15 +46,49 @@ func main() {
 		fmt.Println(appmeta.FullVersion())
 		return
 	}
+	if opts.Command == cli.CmdCompletion {
+		if err := cli.Run(context.Background(), opts, cli.Env{
+			Out: os.Stdout,
+			Err: os.Stderr,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", appmeta.Name, err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	cfg, cfgPath, err := config.Load(opts.ConfigPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: config warning (%s): %v (using defaults)\n", appmeta.Name, cfgPath, err)
+		if opts.Command != cli.CmdComplete {
+			fmt.Fprintf(os.Stderr, "%s: config warning (%s): %v (using defaults)\n", appmeta.Name, cfgPath, err)
+		}
 	}
 	caps := backend.DetectSystem()
 
 	if opts.Backends {
 		fmt.Fprint(os.Stdout, cli.FormatBackends(os.Stdout, caps, cfg, cfgPath))
+		return
+	}
+
+	if opts.Command == cli.CmdComplete {
+		cacheStore, _ := cache.NewStoreForDistro("", caps.OS.ID)
+		historyStore, _ := history.NewStore("")
+		provider, repoMgr, ok := buildProviders(caps, cfg, cacheStore, historyStore)
+		if !ok {
+			return
+		}
+		_ = cli.Run(context.Background(), opts, cli.Env{
+			Provider:    provider,
+			RepoManager: repoMgr,
+			Caps:        caps,
+			Config:      cfg,
+			ConfigPath:  cfgPath,
+			CacheStore:  cacheStore,
+			History:     historyStore,
+			In:          os.Stdin,
+			Out:         os.Stdout,
+			Err:         os.Stderr,
+		})
 		return
 	}
 
@@ -111,7 +146,12 @@ func main() {
 		})
 		if runErr != nil {
 			fmt.Fprintf(os.Stderr, "%s: %v\n", appmeta.Name, runErr)
-			os.Exit(1)
+			exitCode := 1
+			var coded interface{ ExitCode() int }
+			if errors.As(runErr, &coded) && coded.ExitCode() > 0 {
+				exitCode = coded.ExitCode()
+			}
+			os.Exit(exitCode)
 		}
 		return
 	}
@@ -301,7 +341,7 @@ func buildProviders(caps backend.SystemCapabilities, cfg config.Config, cacheSto
 
 func isMutatingCommand(opts cli.Options) bool {
 	switch opts.Command {
-	case cli.CmdInstall, cli.CmdRemove, cli.CmdUpdate, cli.CmdOrphans, cli.CmdCleanCache, cli.CmdReinstall, cli.CmdReinstallAll:
+	case cli.CmdInstall, cli.CmdPick, cli.CmdRemove, cli.CmdUpdate, cli.CmdOrphans, cli.CmdCleanCache, cli.CmdReinstall, cli.CmdReinstallAll:
 		return true
 	case cli.CmdRepos:
 		return len(opts.Args) > 0 && strings.EqualFold(opts.Args[0], "rollback")

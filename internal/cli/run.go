@@ -199,6 +199,13 @@ func Run(ctx context.Context, opts Options, env Env) error {
 	}
 	st := newStyler(env.Out)
 
+	if opts.Command == CmdCompletion {
+		return runCompletion(opts, env)
+	}
+	if opts.Command == CmdComplete {
+		return runComplete(ctx, opts, env)
+	}
+
 	var repos []backend.RepoInfo
 	if env.RepoManager != nil {
 		repos, _ = env.RepoManager.ListRepos(ctx)
@@ -217,6 +224,9 @@ func Run(ctx context.Context, opts Options, env Env) error {
 
 	switch opts.Command {
 	case CmdInstall:
+		return runInstall(ctx, opts, env, sourceFilter, repos, st)
+	case CmdPick:
+		opts.Fzf = true
 		return runInstall(ctx, opts, env, sourceFilter, repos, st)
 	case CmdRemove:
 		return runRemove(ctx, opts, env, sourceFilter, repos, st)
@@ -411,6 +421,26 @@ func runInstall(ctx context.Context, opts Options, env Env, sourceFilter string,
 		return err
 	}
 	primaryID := primaryBackendID(env.Provider)
+	if len(opts.Args) == 0 || opts.Fzf {
+		pool := filterBySource(avail, sourceFilter)
+		chosenTargets, pErr := pickPackagesInteractive(
+			ctx,
+			"Select package(s) to install",
+			"Install> ",
+			strings.Join(opts.Args, " "),
+			pool,
+			primaryID,
+			loadedRepos,
+			opts,
+			env,
+			st,
+		)
+		if pErr != nil {
+			return pErr
+		}
+		opts.Args = chosenTargets
+	}
+
 	explicitPrefix := env.Config.Priorities.ExplicitRepoPrefix
 	var actions []backend.TxAction
 	var targets []string
@@ -484,7 +514,8 @@ func runInstall(ctx context.Context, opts Options, env Env, sourceFilter string,
 		planned = append(planned, chosen.Key.Name)
 	}
 
-	if dry, dErr := env.Provider.DryRun(ctx, actions, explicitPrefix); dErr == nil {
+	dry, dErr := env.Provider.DryRun(ctx, actions, explicitPrefix)
+	if dErr == nil {
 		for _, w := range dry.Warnings {
 			fmt.Fprintf(env.Err, "%s %s\n", st.render(st.warn, "Warning :"), w)
 		}
@@ -505,7 +536,15 @@ func runInstall(ctx context.Context, opts Options, env Env, sourceFilter string,
 	if err != nil {
 		return err
 	}
-	if err := executeSpecs(ctx, specs, "install", targets, planned, opts, env, st); err != nil {
+	plan := txPlanInfo{
+		OpName:    "install",
+		Targets:   targets,
+		Planned:   planned,
+		Actions:   actions,
+		DryRun:    dry,
+		HasDryRun: dErr == nil,
+	}
+	if err := executeSpecs(ctx, specs, plan, opts, env, st); err != nil {
 		return err
 	}
 	if !opts.DryRun && env.CacheStore != nil {
@@ -520,6 +559,25 @@ func runRemove(ctx context.Context, opts Options, env Env, sourceFilter string, 
 		return err
 	}
 	primaryID := primaryBackendID(env.Provider)
+	if len(opts.Args) == 0 || opts.Fzf {
+		pool := filterBySource(inst, sourceFilter)
+		chosenTargets, pErr := pickPackagesInteractive(
+			ctx,
+			"Select installed package(s) to remove",
+			"Remove> ",
+			strings.Join(opts.Args, " "),
+			pool,
+			primaryID,
+			repos,
+			opts,
+			env,
+			st,
+		)
+		if pErr != nil {
+			return pErr
+		}
+		opts.Args = chosenTargets
+	}
 	chosen, err := resolveInstalledTargets(opts.Args, inst, sourceFilter, primaryID, repos, env.Config, opts.Interactive, env.In, env.Out, st)
 	if err != nil {
 		return err
@@ -562,7 +620,8 @@ func runRemove(ctx context.Context, opts Options, env Env, sourceFilter string, 
 		planned = append(planned, p.Key.Name)
 	}
 
-	if dry, dErr := env.Provider.DryRun(ctx, actions, env.Config.Priorities.ExplicitRepoPrefix); dErr == nil {
+	dry, dErr := env.Provider.DryRun(ctx, actions, env.Config.Priorities.ExplicitRepoPrefix)
+	if dErr == nil {
 		for _, w := range dry.Warnings {
 			fmt.Fprintf(env.Err, "%s %s\n", st.render(st.warn, "Warning :"), w)
 		}
@@ -581,7 +640,15 @@ func runRemove(ctx context.Context, opts Options, env Env, sourceFilter string, 
 	if err != nil {
 		return err
 	}
-	if err := executeSpecs(ctx, specs, "remove", targets, planned, opts, env, st); err != nil {
+	plan := txPlanInfo{
+		OpName:    "remove",
+		Targets:   targets,
+		Planned:   planned,
+		Actions:   actions,
+		DryRun:    dry,
+		HasDryRun: dErr == nil,
+	}
+	if err := executeSpecs(ctx, specs, plan, opts, env, st); err != nil {
 		return err
 	}
 	if !opts.DryRun && env.CacheStore != nil {
@@ -595,6 +662,9 @@ func runUpdate(ctx context.Context, opts Options, env Env, sourceFilter string, 
 	if isBackendID(sourceFilter) {
 		backendFilter = strings.ToLower(sourceFilter)
 	}
+	var pendingCount int
+	var plannedNames []string
+	var plannedDL int64
 	ups, err := env.Provider.ListUpdates(ctx)
 	if err == nil {
 		var filtered []backend.UpdateItem
@@ -603,7 +673,10 @@ func runUpdate(ctx context.Context, opts Options, env Env, sourceFilter string, 
 				continue
 			}
 			filtered = append(filtered, u)
+			plannedNames = append(plannedNames, u.Key.Name)
+			plannedDL += u.DownloadSize
 		}
+		pendingCount = len(filtered)
 		if len(filtered) > 0 {
 			fmt.Fprintf(env.Out, "%s (%d package(s)):\n", st.render(st.sec, "Pending Updates"), len(filtered))
 			for _, u := range filtered[:min(15, len(filtered))] {
@@ -624,7 +697,15 @@ func runUpdate(ctx context.Context, opts Options, env Env, sourceFilter string, 
 	if err != nil {
 		return err
 	}
-	if err := executeSpecs(ctx, specs, "system-upgrade", []string{"system-upgrade"}, nil, opts, env, st); err != nil {
+	plan := txPlanInfo{
+		OpName:             "system-upgrade",
+		Targets:            []string{"system-upgrade"},
+		Planned:            plannedNames,
+		PendingUpdateCount: pendingCount,
+		DryRun:             backend.DryRunResult{NetDownloadBytes: plannedDL},
+		HasDryRun:          plannedDL > 0,
+	}
+	if err := executeSpecs(ctx, specs, plan, opts, env, st); err != nil {
 		return err
 	}
 	if !opts.DryRun && env.CacheStore != nil {
@@ -685,6 +766,25 @@ func runInfo(ctx context.Context, opts Options, env Env, sourceFilter string, re
 		return err
 	}
 	primaryID := primaryBackendID(env.Provider)
+	if len(opts.Args) == 0 || opts.Fzf {
+		pool := filterBySource(avail, sourceFilter)
+		chosenTargets, pErr := pickPackagesInteractive(
+			ctx,
+			"Select package(s) to inspect",
+			"Info> ",
+			strings.Join(opts.Args, " "),
+			pool,
+			primaryID,
+			loadedRepos,
+			opts,
+			env,
+			st,
+		)
+		if pErr != nil {
+			return pErr
+		}
+		opts.Args = chosenTargets
+	}
 	for idx, raw := range opts.Args {
 		if idx > 0 {
 			fmt.Fprintln(env.Out, strings.Repeat("─", 56))
@@ -876,7 +976,11 @@ func runOrphans(ctx context.Context, opts Options, env Env, st styler) error {
 	if err != nil {
 		return err
 	}
-	return executeSpecs(ctx, specs, "cleanup-orphans", orphans, orphans, opts, env, st)
+	return executeSpecs(ctx, specs, txPlanInfo{
+		OpName:  "cleanup-orphans",
+		Targets: orphans,
+		Planned: orphans,
+	}, opts, env, st)
 }
 
 func runCleanCache(ctx context.Context, opts Options, env Env, st styler) error {
@@ -884,7 +988,10 @@ func runCleanCache(ctx context.Context, opts Options, env Env, st styler) error 
 	if err != nil {
 		return err
 	}
-	return executeSpecs(ctx, specs, "cleanup-cache", []string{"clean-cache"}, nil, opts, env, st)
+	return executeSpecs(ctx, specs, txPlanInfo{
+		OpName:  "cleanup-cache",
+		Targets: []string{"clean-cache"},
+	}, opts, env, st)
 }
 
 func runReinstall(ctx context.Context, opts Options, env Env, repos []backend.RepoInfo, st styler) error {
@@ -897,6 +1004,30 @@ func runReinstall(ctx context.Context, opts Options, env Env, repos []backend.Re
 		return err
 	}
 	primaryID := primaryBackendID(env.Provider)
+	if len(opts.Args) == 0 || opts.Fzf {
+		var nativePool []backend.Package
+		for _, p := range inst {
+			if !p.Foreign && (primaryID == "" || p.Key.Backend == primaryID) {
+				nativePool = append(nativePool, p)
+			}
+		}
+		chosenTargets, pErr := pickPackagesInteractive(
+			ctx,
+			"Select native package(s) to reinstall",
+			"Reinstall> ",
+			strings.Join(opts.Args, " "),
+			nativePool,
+			primaryID,
+			repos,
+			opts,
+			env,
+			st,
+		)
+		if pErr != nil {
+			return pErr
+		}
+		opts.Args = chosenTargets
+	}
 	chosen, err := resolveInstalledTargets(opts.Args, inst, "", primaryID, repos, env.Config, opts.Interactive, env.In, env.Out, st)
 	if err != nil {
 		return err
@@ -916,7 +1047,11 @@ func runReinstall(ctx context.Context, opts Options, env Env, repos []backend.Re
 	if opts.Interactive && !opts.DryRun && !confirmYesNo(fmt.Sprintf("Reinstall %d native package(s)? [y/N]: ", len(names)), env.In, env.Out) {
 		return fmt.Errorf("cancelled")
 	}
-	return executeSpecs(ctx, specs, "reinstall", names, names, opts, env, st)
+	return executeSpecs(ctx, specs, txPlanInfo{
+		OpName:  "reinstall",
+		Targets: names,
+		Planned: names,
+	}, opts, env, st)
 }
 
 func runReinstallAll(ctx context.Context, opts Options, env Env, st styler) error {
@@ -947,7 +1082,24 @@ func runReinstallAll(ctx context.Context, opts Options, env Env, st styler) erro
 	if opts.Interactive && !opts.DryRun && !confirmYesNo("Reinstall ALL native packages? [y/N]: ", env.In, env.Out) {
 		return fmt.Errorf("cancelled")
 	}
-	return executeSpecs(ctx, specs, "reinstall-all", []string{"reinstall-all"}, names, opts, env, st)
+	return executeSpecs(ctx, specs, txPlanInfo{
+		OpName:  "reinstall-all",
+		Targets: []string{"reinstall-all"},
+		Planned: names,
+	}, opts, env, st)
+}
+
+func filterBySource(pkgs []backend.Package, sourceFilter string) []backend.Package {
+	if sourceFilter == "" || strings.EqualFold(sourceFilter, "all") {
+		return pkgs
+	}
+	var out []backend.Package
+	for _, p := range pkgs {
+		if matchesSourceFilter(p, sourceFilter) {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func runRepos(ctx context.Context, opts Options, env Env, repos []backend.RepoInfo, st styler) error {
