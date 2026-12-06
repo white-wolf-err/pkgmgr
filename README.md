@@ -1,160 +1,247 @@
-# `rig` — Fast Cross-Distro Terminal Package Manager
+# `rig`
 
-`rig` is a single static Go binary built with [Bubble Tea v2](https://charm.land/bubbletea/v2) and [Lip Gloss v2](https://charm.land/lipgloss/v2), designed to provide a fast, terminal-adaptive, Vim-first interface across native Linux package managers, AUR helpers, Flatpak remotes, and Snap.
+**Unified Cross-Distro Package Manager TUI & Headless CLI** — fast `fzf`-powered discovery, safe non-destructive transactions, multi-backend system updates, repository priority reordering with one-key rollback, cyber-terminal network telemetry, and native `fzf-tab` shell completions compiled into a single static Go binary.
 
-## Supported Ecosystems
+[![Release](https://img.shields.io/badge/release-v0.4.1-blue?style=flat-square)](https://github.com/white-wolf-err/pkgmgr/releases)
+[![Go Version](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=flat-square&logo=go)](go.mod)
+[![Static Binary](https://img.shields.io/badge/binary-static%20(CGO__ENABLED%3D0)-brightgreen?style=flat-square)](Makefile)
+[![Backends](https://img.shields.io/badge/backends-Arch%20%7C%20AUR%20%7C%20Flatpak%20%7C%20APT%20%7C%20DNF%20%7C%20Zypper%20%7C%20APK%20%7C%20Snap-8?style=flat-square)](docs/backends.md)
 
-- **Arch / Omarchy / CachyOS / EndeavourOS / Manjaro**: `pacman` + AUR (`yay` / `paru` + cached AUR metadata + AUR RPC v5 inspect) + `/etc/pacman.conf` repository priority reordering
-- **Debian / Ubuntu / Mint**: `apt` + `dpkg-query` + `apt-mark` + `/etc/apt/preferences.d/99-rig.pref` `Pin-Priority` management
-- **Fedora / RHEL**: `dnf` & `dnf5` + `rpm` + `/etc/yum.repos.d/*.repo` / DNF5 `/etc/dnf/repos.override.d/99-rig.repo` priority overrides
-- **openSUSE**: `zypper` XML search/updates + `rpm` + `zypper mr -p` priority reordering
-- **Alpine Linux**: `apk` + `/etc/apk/repositories` ordering
-- **Universal Layers**: `flatpak` (user & system remotes + remote priority + unused runtimes) and `snap` (install/refresh/remove + disabled revision cleanup)
+---
 
-## Key Features
+## Table of Contents
 
-- **4 Focused Screens (`1`–`4` / `Tab`)**:
-  - `1 Install` — Instant sharded parallel `fzf` fuzzy search across 145k+ packages, primary repo tiering, filter chips (`All`, `Installed`, `Updates`, `Not Installed`, per-repo, `aur`, `flathub`), live trailing `●` / `↑` status column, multi-select queue, and full `Package Info` card with always-visible `Description:`.
-  - `2 Remove` — Scope filters (`All`, `Explicit`, `Deps`, `Foreign`, `Orphans`), configurable flags (`-Rs` / `-Rns` / `-R`), orphan cleanup, and `CONFIRM` safety lock for protected system/kernel packages.
-  - `3 Updates` — Split pending updates view showing `Current -> New`, sizes, one-key `U` full multi-backend system update, and `a` select-all.
-  - `4 Repos` — Reorder repository/remote priorities (`K`/`J`), inspect unified diffs (`Enter`), validate natively (`pacman-conf`, etc.), save automatic backups, and roll back in one keypress (`b`).
-- **4 Switchable Layout Variations (`v`)**: `modern` (rounded panels + responsive side/stacked tiling), `minimal` (borderless hairline rules), `workbench` (3-column source/count cockpit), and `compact` (dense full-width list).
-- **Dual Mode (Headless CLI + Interactive TUI)**: Run direct non-interactive CLI commands (`install`, `remove`, `update`, `search`, `info`, `list`, `orphans`, `clean-cache`, `reinstall`, `reinstall-all`, `pick`, `repos`, `completion`) or launch the interactive TUI with zero arguments. Pass `-i` / `--interactive` (or `--fzf`) to select packages interactively with `fzf`, choose across multiple sources, or run with true interactive TTY prompts.
-- **Cross-Ecosystem Cleanup (`c` / `orphans` / `clean-cache`)**: Remove unused orphan packages & Flatpak runtimes, clean smart-retention or full caches across native OS repos (`paccache`/`pacman`, `apt-get autoclean`/`clean`, `dnf clean packages`/`all`, `zypper clean`/`--all`, `apk cache clean`/`purge`), AUR (`yay`/`paru -Sc --aur` / `-Scc --aur`), Flatpak (`uninstall --unused`), and disabled Snap revisions (`snap remove --revision`).
-- **Shell Completions & `fzf` Integration**: Built-in dynamic `rig __complete` helper and generated completion scripts (`rig completion <zsh|fish|bash|nushell>` and `completions/`) with repo/source/installed context awareness and `fzf` multi-select support.
-- **Smart Multi-Source Resolution**: Automatically searches all enabled sources on your distro and selects the highest-priority native repository (`PreferredRepo` / `#1` repo) ahead of secondary layers (`native > flatpak/aur > snap`), unless pinned with `--pacman`/`--aur`/`--flatpak`/`--snap` or chosen interactively with `-i`.
-- **Dual Execution & Sudo Elevation**: Clean non-interactive progress streaming by default with automatic `sudo` / `doas` prompt fallback, plus optional interactive PTY execution.
-- **Audit Logs & Crash Recovery (`o`)**: Append-only JSONL (`history.log`), readable text log (`operations.log`), signal tracking (`SIGTERM`/`SIGHUP`/`SIGQUIT`/`SIGINT`), stale PID reconciliation, and in-TUI history viewer with `All | Transactions | Issues` filters.
+- [Highlights](#highlights)
+- [Quick Install](#quick-install)
+- [Interactive TUI Workflow](#interactive-tui-workflow)
+- [Search DSL](#search-dsl)
+- [Headless CLI & Native Routing](#headless-cli--native-routing)
+- [Zsh `fzf-tab` & Multi-Shell Completions](#zsh-fzf-tab--multi-shell-completions)
+- [Safety Guarantees](#safety-guarantees)
+- [Supported Backends](#supported-backends)
+- [Configuration & XDG Layout](#configuration--xdg-layout)
+- [Documentation Index](#documentation-index)
+- [Testing & Verification](#testing--verification)
 
-## Build & Run
+---
 
-```bash
-# Build static binary (CGO_ENABLED=0) to ./bin/rig
-./scripts/build.sh
+## Highlights
 
-# Prettified help & backend diagnostics
-./bin/rig --help
-./bin/rig --backends      # Print detected OS, active backends & XDG paths
+- **Cross-Distro Native Core + Universal Layers**: Drives native `pacman`, `apt`, `dnf`/`dnf5`, `zypper`, and `apk` alongside `AUR` (`yay`/`paru` + ETag-cached metadata), `Flatpak` (`--user` & `--system`), and `Snap` (`snapd`) through one unified interface—**with zero third-party repos or missing tools auto-installed**.
+- **2-Stage Lazy Catalog Sync & Sharded `fzf` Search**: Hydrates your distro-keyed GOB catalog snapshot immediately, loads the native OS catalog first, refreshes AUR/Flatpak/Snap/updates asynchronously, and filters tens of thousands of packages in milliseconds across parallel CPU shards.
+- **4 Switchable TUI Layouts + Terminal Palette Inheritance**: Uses **Bubble Tea v2**, **Lip Gloss v2**, ANSI `0–15` + `NoColor{}`, and live `tea.RequestBackgroundColor` / `OSC 4` color adaptation across **`modern`**, **`minimal`**, **`workbench`**, and **`compact`** layouts (`v` to cycle).
+- **Cyber-Terminal Header Network Monitor**: Non-blocking asynchronous TCP reachability monitor against your host's active distro mirror (no ICMP / raw socket privileges required), featuring 4 switchable HUD modes (`reel`, `minimal`, `telemetry`, `static`) and O(1) body caching so idle header animations never drop frame rate.
+- **Safety-First Transaction Engine**: Dry-run size & cascade previews before execution, Omarchy `00-omarchy-update-guard.hook` detection (default-safe block with explicit opt-in bypass), `HoldPkg` + running-kernel `CONFIRM` protection locks, `/proc` + `/proc/locks` database lock inspection, `SUDO_ASKPASS` runtime elevation without touching `/etc/sudoers`, JSONL audit history, and SHA-256 verified config backups.
+- **High-Speed Headless CLI & Vectorized `fzf-tab` Completion**: Fast `rig info` lookups (`tryFastInfo`), `--installer`/`--native` auto-routing, `Ctrl-X Ctrl-P` multi-select popups, and grouped Zsh `fzf-tab` previews.
 
-# Headless CLI (non-interactive by default; prints end-of-transaction summary)
-./bin/rig search firefox
-./bin/rig search "[aur] / size: 100MB - 500MB"   # Structured inline search filters
-./bin/rig search "@installed / size:>50MB nvim" # Combine status, size, and fuzzy query
-./bin/rig info firefox
-./bin/rig install firefox                  # Prefers native repo priority (or use -i to pick)
-./bin/rig install -i                       # Multi-select package(s) via fzf (with live info preview)
-./bin/rig install -i firefox               # Interactive source selector + interactive TTY prompts
-./bin/rig pick                             # Pick package(s) with fzf and install
-./bin/rig install --aur yay-bin            # Explicit AUR install (--pacman/--apt/--dnf/--zypper/--apk/--flatpak/--snap)
-./bin/rig remove -i                        # Multi-select installed package(s) with fzf to remove
-./bin/rig update --dry-run                 # Full cross-backend upgrade preview
-./bin/rig list --orphans                   # Filter: --installed, --updates, --orphans, --explicit, --foreign
-./bin/rig orphans                          # Remove unused orphans & Flatpak runtimes (or --aur / --flatpak / --pacman ...)
-./bin/rig clean-cache                      # Smart-keep cache cleanup across native, AUR, Flatpak & disabled Snaps
-./bin/rig clean-cache --full               # Full cache purge across all active backends (or scope with --aur / --snap ...)
-./bin/rig reinstall bash pacman            # Reinstall specific native packages
-./bin/rig reinstall-all --dry-run          # Reinstall all native (non-foreign) packages
-./bin/rig repos                            # Inspect repo priority order, backups, or `repos rollback <id>`
-./bin/rig completion zsh                   # Emit completion script (zsh, fish, bash, nushell)
+---
 
-# Interactive TUI (default with no subcommand)
-./bin/rig
-./bin/rig --dry-run
-./bin/rig --source aur --search yay
-./bin/rig --tab updates --variant workbench
-./bin/rig --update        # Start on Updates ready to confirm
-./bin/rig --sync          # Force catalog refresh on startup
-./bin/rig --interactive   # Default to embedded interactive PTY execution
-```
+## Quick Install
 
-## Essential Shortcuts
+### Download Prebuilt Static Binary (`v0.4.1`)
 
-| Key | Action |
-|---|---|
-| `j` / `k` / `↑` / `↓`, `gg` / `G`, `Ctrl-d` / `Ctrl-u` | Navigate lists & jump |
-| `/` or `i` | Enter incremental fuzzy search (`Esc`/`Enter` locks, `Esc` again clears) |
-| `h` / `l` / `←` / `→` | Cycle filter chips |
-| `1`–`4`, `Tab` / `Shift-Tab` | Switch screens (`Install`, `Remove`, `Updates`, `Repos`) |
-| `Space` / `x` / `a` / `U` | Toggle queue, clear queue, toggle all updates, queue full update |
-| `J` / `K` | Scroll `Package Info` (or reorder repos on tab `4`) |
-| `Enter` | Review dry-run transaction / preview repo diff |
-| `v` / `p` / `s` | Cycle UI layout, toggle preview pane, open Settings |
-| `o` / `c` / `b` / `?` | Open History Log, Cleanup, Repo Backups, Help |
-| `Esc` / `q` | Close overlay/filter (`Esc` never exits TUI) / Quit app (`q`) |
-
-## Shell Completions & `fzf` Integration
-
-Static completion files are shipped in [`completions/`](completions/) and can also be generated directly via `rig completion <shell>`:
+Works out of the box on glibc and musl distros (`linux/amd64` and `linux/arm64`) with zero runtime dependencies:
 
 ```bash
-# Zsh (with fzf-tab compatible metadata & Ctrl-X Ctrl-P fzf widget)
-rig completion zsh > "${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions/_rig"
+ARCH=$(uname -m)
+case "$ARCH" in
+  x86_64)  ARCH="amd64" ;;
+  aarch64) ARCH="arm64" ;;
+  *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
+esac
 
-# Fish (tabular candidate + description completion & Ctrl-X Ctrl-P fzf binding)
-rig completion fish > "${XDG_CONFIG_HOME:-$HOME/.config}/fish/completions/rig.fish"
+mkdir -p ~/.local/bin /tmp/rig-install
+curl -fsSL "https://github.com/white-wolf-err/pkgmgr/releases/download/v0.4.1/rig-linux-${ARCH}.tar.gz" \
+  -o "/tmp/rig-install/rig.tar.gz"
+curl -fsSL "https://github.com/white-wolf-err/pkgmgr/releases/download/v0.4.1/SHA256SUMS" \
+  -o "/tmp/rig-install/SHA256SUMS"
 
-# Bash (dynamic COMPREPLY + Ctrl-X Ctrl-P / fzf **<Tab> support)
-rig completion bash > "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/rig"
+(cd /tmp/rig-install && grep "rig-linux-${ARCH}.tar.gz" SHA256SUMS | sed "s/rig-linux-${ARCH}.tar.gz/rig.tar.gz/" | sha256sum -c -)
 
-# Nushell (export extern + structured value/description completer + rig-fzf helper)
-rig completion nushell > "${XDG_CONFIG_HOME:-$HOME/.config}/nushell/rig.nu"
-# Then add `source ~/.config/nushell/rig.nu` to config.nu
+tar -xzf /tmp/rig-install/rig.tar.gz -C /tmp/rig-install
+install -Dm755 "/tmp/rig-install/rig-linux-${ARCH}" ~/.local/bin/rig
+rm -rf /tmp/rig-install
 ```
 
-### `fzf` Interactive Selection & Search Filters
+### Build from Source
 
-- **Direct `fzf` picker inside `rig`**: Run `rig install -i`, `rig remove -i`, `rig reinstall -i`, `rig info -i`, `rig pick`, or pass `--fzf` on any of those subcommands to multi-select packages in `fzf` with a live `rig info {1}` preview pane (automatically falling back to a numbered prompt if `fzf` is not installed).
-- **Inline structured search filters** (both TUI `/` and `rig search`):
-  - `[repo]` / `[backend]` (`[aur]`, `[omarchy]`, `[extra]`, `[flathub]`) or `repo:<id>` / `backend:<id>`
-  - `size: 100MB - 500MB`, `size:>50MB`, `size:<10M`, `size:1.5G..2G`
-  - Status flags: `@installed`, `@updates`, `@not-installed`, `@orphan`, `@explicit`, `@foreign`
+Requires Go matching [`go.mod`](go.mod) (`go 1.27.4`):
 
-## XDG Files
+```bash
+git clone https://github.com/white-wolf-err/pkgmgr.git
+cd pkgmgr
+./scripts/build.sh --test --install   # runs go test -race ./..., builds static ./bin/rig, installs to ~/.local/bin/rig
+```
 
-| Path | Purpose |
-|---|---|
-| `$XDG_CONFIG_HOME/rig/config.toml` | Execution mode, remove flags, AUR helper, layout variant, theme/icons, preferred repo |
-| `$XDG_CACHE_HOME/rig/catalog-<distro>.gob` | Distro-isolated atomic GOB catalog snapshot (avoids cross-distro poisoning in Distrobox) |
-| `$XDG_STATE_HOME/rig/history.log` | Structured JSONL audit history |
-| `$XDG_STATE_HOME/rig/operations.log` | Human-readable transaction & signal log |
-| `$XDG_STATE_HOME/rig/backups/` | Timestamped repo config backups + manifests for rollback |
+---
+
+## Interactive TUI Workflow
+
+Run **`rig`** to launch the interactive TUI (or jump directly to a scoped view with **`rig --installer`**, **`rig --aur`**, **`rig --flatpak`**, or **`rig --update`**):
+
+1. **`1 Install`**: Browse unified catalogs across native repos, AUR, Flatpak, and Snap. Cycle filter chips with `h`/`l`, focus inline search with `/`, inspect wrapped package info (`J`/`K` scroll), multi-queue `[~]` items across backends with `Space`, and press `Enter` to dry-run and confirm.
+2. **`2 Remove`**: Audit installed packages (`All`, `Explicit`, `Deps`, `Foreign`, `Orphans`), cycle removal flags in Settings (`-Rs` / `-Rns` / `-R`), and protect core packages/running kernels behind an explicit `CONFIRM` lock.
+3. **`3 Updates`**: Triage pending updates selectively (`Space` / `a`) or run a full coordinated system upgrade (`U`) across native repos + AUR + Flatpak + Snap.
+4. **`4 Repos`**: Reorder native repository priorities or Flatpak remote `--prio` with `J`/`K`, preview validated unified diffs (`Enter`), and roll back timestamped backups (`b`).
+
+### Essential Keybindings
+
+> **`Esc` never quits `rig`.** It unfocuses search, clears queries/filters, and backs out of overlays cleanly. Press `q` or `Ctrl-c` to exit.
+
+| Keys | Action | Keys | Action |
+|---|---|---|---|
+| `1`–`4` / `Tab` / `H`/`L` | Switch tabs | `j`/`k`, `gg`/`G`, `Ctrl-d`/`Ctrl-u` | Navigate & page lists |
+| `/` or `i` | Focus incremental search | `h` / `l` | Cycle filter chips / cleanup scopes |
+| `Space` / `x` / `u` | Toggle queue item / clear queue | `a` / `U` | Select all updates / full system upgrade |
+| `Enter` | Preview transaction or repo diff | `J` / `K` | Scroll info (`Repos` tab: move priority) |
+| `c` / `b` / `o` | Cleanup / Backups (`Repos`) / History | `p` or `Ctrl-/` | Toggle Package Info preview pane |
+| `v` / `s` / `?` | Cycle layout / Settings / Help | `R` or `Ctrl-r` | Force fresh catalog sync |
+
+---
+
+## Search DSL
+
+Combine plain fuzzy terms with structured inline clauses (separated by spaces, commas, or `/`):
+
+```text
+[aur] / size: 100MB - 500MB        # AUR packages sized 100 MiB to 500 MiB
+@installed / size:>50MB / browser  # Installed browsers larger than 50 MiB
+repo:extra neovim                  # Match packages specifically in [extra]
+is:updates backend:flatpak         # Upgradable Flatpak packages
+@orphan                            # Orphaned packages ready for cleanup
+```
+
+Supported status tags (`@status` or `is:<status>`): `installed`, `updates` (`upgradable`/`update`), `not-installed` (`uninstalled`), `orphan` (`orphans`), `explicit`, `foreign`, `dep` (`deps`/`dependency`).
+
+Supported size forms: `>`, `>=`, `<`, `<=`, `=`, `10MB+`, `..500MB`, `100MB - 500MB`, `350 - 550MB` (`B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, `T`/`TB`/`TiB`).
+
+---
+
+## Headless CLI & Native Routing
+
+CLI operations run non-interactively by default (add `-i`/`--interactive` for PTY/source selection or `-n`/`--dry-run` to preview without mutating):
+
+```bash
+rig --backends                       # Inspect detected OS, backends, AUR helper, and XDG dirs
+rig --installer                      # Open TUI filtered to host distro's native OS manager
+rig --update                         # Open TUI directly on Updates tab
+
+rig install --installer git neovim   # Install using host distro's native backend (pacman/apt/dnf/zypper/apk)
+rig install --aur yay-bin            # Install explicitly from AUR
+rig install -i                       # Pick packages interactively via fzf multi-select
+rig info firefox                     # Fast colorized package metadata card
+rig search "@installed / size:>100M" # Headless structured search
+rig list --orphans                   # List unused orphan packages
+rig update --dry-run                 # Simulate cross-backend system upgrade
+rig update --bypass-omarchy-hook     # Explicitly bypass Omarchy update guard hook
+rig clean-cache                      # Smart cache prune across active backends
+rig clean-cache --full               # Full purge (pacman -Scc w/ stale dir clean, apt clean, dnf clean all...)
+rig orphans                          # Remove unused native orphans + unused Flatpak runtimes
+rig repos rollback <id>              # Restore config from SHA-256 verified backup
+```
+
+---
+
+## Zsh `fzf-tab` & Multi-Shell Completions
+
+Load fast local catalog completions via [`completions/`](completions/) or `rig completion <zsh|fish|bash|nushell>`:
+
+```zsh
+# In ~/.zshrc — load vectorized Zsh + fzf-tab completion with live package previews:
+source <(rig completion zsh)
+
+# Optional ergonomic aliases supported directly by #compdef rig aur install remove:
+install() { rig install --installer "$@"; }
+aur()     { rig install --aur "$@"; }
+remove()  { rig remove "$@"; }
+compdef _rig rig aur install remove
+```
+
+- **Vectorized `fzf-tab` Grouping**: `RIG_COMPLETE_SHELL=fzf-tab` renders native, AUR, Flatpak, Snap, and flag groups rapidly via Zsh `compadd -Q -U`.
+- **Live Info Previews**: Highlighting any candidate automatically previews `CLICOLOR_FORCE=1 rig info` scoped to the active command/flag (`--aur`, `--installer`, `remove`, etc.).
+- **Multi-Select Popup (`Ctrl-X Ctrl-P`)**: Works across **Zsh**, **Bash**, and **Fish** (`rig-fzf` in **Nushell**).
+
+---
+
+## Safety Guarantees
+
+1. **Zero Partial Upgrades**: Arch installs use `pacman -S --needed <repo/pkg>`, never `pacman -Sy <pkg>`; upgrades use full `pacman -Syu`.
+2. **Omarchy Update Hook Guard**: Automatically detects `00-omarchy-update-guard.hook` and stops full upgrades by default with clear guidance to run `omarchy update` (bypass requires explicit `[b]` in UI or `--bypass-omarchy-hook`).
+3. **Protected Packages & Active Kernel Lock**: Prevents accidental removal of core packages (`HoldPkg`, init, libc, package manager) AND the currently booted kernel (`/usr/lib/modules/$(uname -r)`) without typing `CONFIRM`.
+4. **Clean `sudo` Elevation & Smart Lock Detection**: Never touches `/etc/sudoers` (runtime `SUDO_ASKPASS` helper per session); inspects `/proc` and Linux kernel `/proc/locks` so stale lockfiles (like idle `/var/run/zypp.pid`) don't block runs while live locks are always respected.
+5. **Audit Logs & Crash Recovery**: Appends JSONL (`$XDG_STATE_HOME/rig/history.log`) + human-readable logs (`operations.log`), validates atomic config backups with SHA-256 (`backups/`), and reconciles hard crashes via `active_run.json` + `/proc/<pid>`.
+
+---
+
+## Supported Backends
+
+| Backend | Distros / Layer | Native Repo Priority Management |
+|---|---|---|
+| `arch` | Arch, Omarchy, CachyOS, EndeavourOS, Manjaro | `/etc/pacman.conf` section reorderer (`pacman-conf` validated) |
+| `aur` | Arch hosts (`yay` / `paru` + RPC v5 + ETag gzip meta) | Tiered cleanly after native repos |
+| `flatpak` | Any distro (`--user` & `--system`) | `flatpak remote-modify --prio=<N>` |
+| `apt` | Debian, Ubuntu, Linux Mint | `/etc/apt/preferences.d/99-rig.pref` (`Pin-Priority`) |
+| `dnf` | Fedora, RHEL, Rocky, Alma (`dnf` & `dnf5`) | `priority=<N>` in `.repo` or `/etc/dnf/repos.override.d/99-rig.repo` |
+| `zypper` | openSUSE Tumbleweed / Leap | `zypper --non-interactive mr -p <N>` |
+| `apk` | Alpine Linux | `/etc/apk/repositories` line reorderer |
+| `snap` | Systems with `snapd` | Classic confinement aware + disabled revision cleanup |
+
+See [`docs/backends.md`](docs/backends.md) for exact clean-cache commands and mirror resolution precedence.
+
+---
+
+## Configuration & XDG Layout
+
+Config lives at **`$XDG_CONFIG_HOME/rig/config.toml`** (managed interactively via Settings `s`):
+
+```toml
+[general]
+execution_mode = "non_interactive" # or "interactive"
+remove_flags = "-Rs"               # "-Rs" | "-Rns" | "-R"
+aur_helper = "auto"                # "auto" | "paru" | "yay" | "off"
+icon_mode = "auto"                 # "auto" | "unicode" | "nerd" | "ascii"
+theme_mode = "terminal"            # "terminal" | "high_contrast" | "mono"
+ui_variant = "modern"              # "modern" | "minimal" | "workbench" | "compact"
+
+[priorities]
+preferred_repo = "auto"
+explicit_repo_prefix = true
+
+[network]
+enabled = true
+animation = true
+style = "reel"                     # "reel" | "minimal" | "telemetry" | "static"
+host = ""                          # optional host[:port] override; empty = active mirror
+interval_ms = 5000
+timeout_ms = 1500
+```
+
+---
+
+## Documentation Index
+
+- **[End-User Guide](docs/user-guide.md)** — Full tutorial, keybindings, Search DSL, CLI cookbook, Zsh/`fzf-tab` setup, config, and troubleshooting.
+- **[Architecture Deep-Dive](docs/architecture.md)** — System diagram, subsystem boundaries, canonical `PkgKey`, network HUD design, `bodyRenderKey`, `tryFastInfo`, and crash recovery.
+- **[Backends & Cross-Distro Matrix](docs/backends.md)** — Discovery tools, cache cleanup matrix, repo priority writers, Omarchy guard, and mirror probe resolution.
+- **[Maintainer & Agent Guide (`AGENTS.md`)](AGENTS.md)** — Codebase invariants, strict boundaries, backend extension guide, and CI checks.
+- **[Project Handoff Brief](docs/PROJECT_HANDOFF.md)** — Cold-start onboarding context, release baseline, and historical context.
+
+---
 
 ## Testing & Verification
 
 ```bash
-# Full Go unit & bubbletea/teatest suite with race detector
+# Unit & integration tests with race detector
+go vet ./...
 go test -race ./...
 
-# Ephemeral rootless Podman live integration + PTY smoke tests
-# across Arch (+AUR), Alpine, Debian, Fedora (DNF5), and openSUSE Tumbleweed
+# Rootless Podman cross-distro integration suite (Arch/AUR, Alpine, Debian, Fedora, openSUSE)
 ./scripts/test-podman.sh
 
-# Ephemeral non-root Distrobox end-to-end TUI tests (Alpine & Debian)
+# Non-root Distrobox E2E suite (Alpine, Debian)
 ./scripts/test-distrobox.sh
 
-# Optional read-only host live verification (Arch/AUR + Flatpak)
+# Safe host read-only verification (never alters host packages)
+./bin/rig --dry-run
 RIG_ALLOW_LIVE_HOST_READONLY=1 go test -count=1 -tags integration -v ./internal/backend/aur ./internal/backend/flatpak
 ```
-
-### Trying Distros Interactively Yourself (Rootless Podman / Distrobox)
-
-Since `./bin/rig` is a single `CGO_ENABLED=0` static binary, you can mount it directly into any ephemeral distro container (always use isolated `--config` / `XDG_*` dirs in Distrobox so host caches are untouched):
-
-```bash
-# Arch Linux (pacman):
-podman run --rm -it -v ./bin/rig:/usr/local/bin/rig:ro,Z archlinux:latest sh -c 'pacman -Sy && rig --allow-root --dry-run'
-
-# Debian / Ubuntu (apt):
-podman run --rm -it -v ./bin/rig:/usr/local/bin/rig:ro,Z debian:bookworm-slim sh -c 'apt-get update && rig --allow-root --dry-run'
-
-# Fedora (dnf5):
-podman run --rm -it -v ./bin/rig:/usr/local/bin/rig:ro,Z registry.fedoraproject.org/fedora:latest sh -c 'dnf makecache && rig --allow-root --dry-run'
-
-# openSUSE Tumbleweed (zypper):
-podman run --rm -it -v ./bin/rig:/usr/local/bin/rig:ro,Z opensuse/tumbleweed:latest sh -c 'zypper --non-interactive ref && rig --allow-root --dry-run'
-
-# Alpine Linux (apk):
-podman run --rm -it -v ./bin/rig:/usr/local/bin/rig:ro,Z alpine:latest sh -c 'apk update && rig --allow-root --dry-run'
-```
-
-More architectural and backend notes live in [`docs/architecture.md`](docs/architecture.md) and [`docs/backends.md`](docs/backends.md).
