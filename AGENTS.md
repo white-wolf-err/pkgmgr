@@ -32,6 +32,7 @@ This file documents the architecture, engineering invariants, testing workflow, 
 cmd/rig/              CLI dispatch, root/flock checks, signal traps, Bubble Tea boot
 completions/          Checked-in shell completion scripts (_rig, rig.bash, rig.fish, rig.nu)
 docs/                 user-guide.md, architecture.md, backends.md, handoff.md
+packaging/            nfpm.yaml (builds .deb, .rpm, .apk, and Arch .pkg.tar.zst packages)
 scripts/              build.sh, test-podman.sh, test-distrobox.sh
 internal/
   appmeta/            Single source of truth for app name, repo metadata, and ldflags vars

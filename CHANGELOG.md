@@ -11,6 +11,7 @@ First stable release of **`rig`**.
 - Removed legacy prototype shell scripts (`pacman.sh`, `aur.sh`, `flatpak.sh`, `pkg-remove.sh`) and cleaned leftover build directories so the repository follows standard Go project layout (`cmd/rig`, `internal/...`, `completions/`, `docs/`, `scripts/`).
 - Split large internal files (`internal/app/update.go`, `internal/cli/run.go`, `internal/backend/registry.go`) into cohesive, single-responsibility modules (`update_keys.go`, `update_sync.go`, `update_tx.go`, `sources.go`, `catalog.go`, `repo_manager.go`).
 - Normalized documentation structure (`docs/handoff.md`) and updated installation, CI (`gofmt` check + `make check`), and release metadata to `v1.0.0`.
+- Expanded release packaging (`packaging/nfpm.yaml` + `Makefile`) to ship `.zip`, `.tar.gz`, `.tar.xz`, `.tar.zst`, `.deb`, `.rpm`, `.apk`, and Arch `.pkg.tar.zst` packages alongside static binaries and `SHA256SUMS`.
 
 ## [v0.4.1] - 2026-12-06
 

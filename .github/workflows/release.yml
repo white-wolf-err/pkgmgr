@@ -21,15 +21,21 @@ jobs:
           cache: true
       - name: Verify tests
         run: go test -race ./...
+      - name: Ensure archive tools are available
+        run: |
+          for tool in zip xz zstd; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              sudo apt-get update -qq
+              sudo apt-get install -y zip xz-utils zstd
+              break
+            fi
+          done
       - name: Build release artifacts
         run: make release-artifacts VERSION="${GITHUB_REF_NAME}"
+      - name: Verify artifact checksums
+        run: (cd dist && sha256sum -c SHA256SUMS)
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            dist/rig-linux-amd64
-            dist/rig-linux-amd64.tar.gz
-            dist/rig-linux-arm64
-            dist/rig-linux-arm64.tar.gz
-            dist/SHA256SUMS
+          files: dist/*

@@ -23,9 +23,12 @@ A practical, end-to-end manual for using `rig` — the unified cross-distro pack
 
 ## 1. Installation & Upgrading
 
-### Option A: Prebuilt Static Binary (Recommended)
+### Option A: Prebuilt Static Binary or Distro Package (Recommended)
 
-`rig` ships as a self-contained static binary (`CGO_ENABLED=0`) for `linux/amd64` and `linux/arm64` on [GitHub Releases](https://github.com/white-wolf-err/rig/releases):
+`rig` ships as a self-contained static binary (`CGO_ENABLED=0`) for `linux/amd64` and `linux/arm64` on [GitHub Releases](https://github.com/white-wolf-err/rig/releases) in multiple formats:
+- **Archives**: `.zip`, `.tar.gz`, `.tar.xz`, `.tar.zst` (each includes `rig-linux-<arch>`, `completions/`, `README.md`, and `CHANGELOG.md`)
+- **Native Packages**: `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL/openSUSE), `.apk` (Alpine), `.pkg.tar.zst` (Arch/Omarchy) — automatically installing `/usr/bin/rig` and system shell completions
+- **Raw Binaries + Checksums**: `rig-linux-amd64`, `rig-linux-arm64`, and `SHA256SUMS`
 
 ```bash
 ARCH=$(uname -m)
@@ -37,6 +40,7 @@ esac
 
 VERSION="v1.0.0"
 mkdir -p ~/.local/bin /tmp/rig-install
+# Also published as .zip, .tar.xz, and .tar.zst
 curl -fsSL "https://github.com/white-wolf-err/rig/releases/download/${VERSION}/rig-linux-${ARCH}.tar.gz" \
   -o "/tmp/rig-install/rig.tar.gz"
 curl -fsSL "https://github.com/white-wolf-err/rig/releases/download/${VERSION}/SHA256SUMS" \
@@ -51,6 +55,14 @@ rm -rf /tmp/rig-install
 
 # Make sure ~/.local/bin is in PATH
 rig --version
+```
+
+If you prefer native packages (which install `/usr/bin/rig` plus Zsh/Bash/Fish completions):
+```bash
+sudo pacman -U rig-1.0.0-1-x86_64.pkg.tar.zst    # Arch / Omarchy
+sudo apt install ./rig_1.0.0-1_amd64.deb         # Debian / Ubuntu
+sudo dnf install ./rig-1.0.0-1.x86_64.rpm        # Fedora / RHEL / openSUSE
+sudo apk add --allow-untrusted ./rig_1.0.0-r1_x86_64.apk  # Alpine
 ```
 
 > [!TIP]

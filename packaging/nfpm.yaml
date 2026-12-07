@@ -1,0 +1,39 @@
+name: "rig"
+arch: "${NFPM_ARCH}"
+platform: "linux"
+version: "${PKG_VERSION}"
+release: "1"
+section: "utils"
+priority: "optional"
+maintainer: "white-wolf-err <white-wolf-err@proton.me>"
+description: |
+  Unified cross-distro package manager TUI and headless CLI.
+  Supports pacman/AUR, APT, DNF/DNF5, Zypper, APK, Flatpak, and Snap
+  with fzf-powered discovery, safe non-destructive transactions,
+  repo priority management, and multi-shell completions.
+homepage: "https://github.com/white-wolf-err/rig"
+contents:
+  - src: "${BINARY_PATH}"
+    dst: "/usr/bin/rig"
+    file_info:
+      mode: 0755
+  - src: "completions/_rig"
+    dst: "/usr/share/zsh/site-functions/_rig"
+    file_info:
+      mode: 0644
+  - src: "completions/rig.bash"
+    dst: "/usr/share/bash-completion/completions/rig"
+    file_info:
+      mode: 0644
+  - src: "completions/rig.fish"
+    dst: "/usr/share/fish/vendor_completions.d/rig.fish"
+    file_info:
+      mode: 0644
+  - src: "completions/rig.nu"
+    dst: "/usr/share/doc/rig/rig.nu"
+    file_info:
+      mode: 0644
+  - src: "README.md"
+    dst: "/usr/share/doc/rig/README.md"
+    file_info:
+      mode: 0644

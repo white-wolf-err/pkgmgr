@@ -38,9 +38,12 @@
 
 ## Quick Install
 
-### Download Prebuilt Static Binary (`v1.0.0`)
+### Download Prebuilt Static Binary & Distro Packages (`v1.0.0`)
 
-Works out of the box on glibc and musl distros (`linux/amd64` and `linux/arm64`) with zero runtime dependencies:
+Works out of the box on glibc and musl distros (`linux/amd64` and `linux/arm64`) with zero runtime dependencies. Every release publishes:
+- **Archives** (`.zip`, `.tar.gz`, `.tar.xz`, `.tar.zst` — bundling the static binary, `completions/`, `README.md`, and `CHANGELOG.md`)
+- **Native Distro Packages** (`.deb`, `.rpm`, `.apk`, Arch `.pkg.tar.zst` — installing `/usr/bin/rig` and system shell completions)
+- **Standalone Static Binaries** (`rig-linux-amd64`, `rig-linux-arm64`) + **`SHA256SUMS`**
 
 ```bash
 ARCH=$(uname -m)
@@ -51,6 +54,7 @@ case "$ARCH" in
 esac
 
 mkdir -p ~/.local/bin /tmp/rig-install
+# Also available as .zip, .tar.xz, and .tar.zst
 curl -fsSL "https://github.com/white-wolf-err/rig/releases/download/v1.0.0/rig-linux-${ARCH}.tar.gz" \
   -o "/tmp/rig-install/rig.tar.gz"
 curl -fsSL "https://github.com/white-wolf-err/rig/releases/download/v1.0.0/SHA256SUMS" \
@@ -61,6 +65,19 @@ curl -fsSL "https://github.com/white-wolf-err/rig/releases/download/v1.0.0/SHA25
 tar -xzf /tmp/rig-install/rig.tar.gz -C /tmp/rig-install
 install -Dm755 "/tmp/rig-install/rig-linux-${ARCH}" ~/.local/bin/rig
 rm -rf /tmp/rig-install
+```
+
+Or install directly with your system package manager (`.pkg.tar.zst` on Arch/Omarchy, `.deb` on Debian/Ubuntu, `.rpm` on Fedora/openSUSE, `.apk` on Alpine):
+
+```bash
+# Arch / Omarchy
+sudo pacman -U rig-1.0.0-1-x86_64.pkg.tar.zst
+# Debian / Ubuntu
+sudo apt install ./rig_1.0.0-1_amd64.deb
+# Fedora / openSUSE
+sudo dnf install ./rig-1.0.0-1.x86_64.rpm
+# Alpine
+sudo apk add --allow-untrusted ./rig_1.0.0-r1_x86_64.apk
 ```
 
 ### Build from Source
