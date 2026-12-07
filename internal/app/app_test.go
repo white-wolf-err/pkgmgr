@@ -1675,8 +1675,17 @@ func TestOmarchyGuardConfirmDefaultBlockAndBypassAndProgressCounters(t *testing.
 	}
 
 	// Non-package cleanup launch must NOT show synthetic Processed: 0/1; system-upgrade must show Updating: 398 & Downloaded: 17/398.
-	cln, _ := m.launchNonInteractive([]backend.CommandSpec{{Name: "paccache", Args: []string{"-rk2"}}}, []string{"clean-cache"})
+	cln, _ := m.launchNonInteractive([]backend.CommandSpec{{Name: "true"}}, []string{"clean-cache"})
 	clnM := cln.(Model)
+	t.Cleanup(func() {
+		if clnM.txCancel != nil {
+			clnM.txCancel()
+		}
+		if clnM.progressCh != nil {
+			for range clnM.progressCh {
+			}
+		}
+	})
 	if clnM.progress.TotalPackages != 0 {
 		t.Fatalf("expected TotalPackages=0 for synthetic clean-cache target, got %d", clnM.progress.TotalPackages)
 	}
