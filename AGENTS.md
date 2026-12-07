@@ -20,7 +20,7 @@ This file documents the architecture, engineering invariants, testing workflow, 
 
 - App & Binary Name: **`rig`** (`Name` and `RepoName` defined in `internal/appmeta/meta.go`).
 - Go Module Path: **`github.com/white-wolf-err/rig`** (`go.mod`, Go `1.27.4`).
-- GitHub Remote: **`https://github.com/white-wolf-err/pkgmgr.git`**.
+- GitHub Remote: **`https://github.com/white-wolf-err/rig.git`**.
 - Entrypoint & Build: `cmd/rig/` compiles statically (`CGO_ENABLED=0`) to `./bin/rig` (`Makefile`, `scripts/build.sh`, `.github/workflows/release.yml`).
 - XDG & Runtime Identifiers: `$XDG_CONFIG_HOME/rig/config.toml`, `$XDG_CACHE_HOME/rig/catalog-<distro>.gob`, `$XDG_STATE_HOME/rig/`, `$XDG_RUNTIME_DIR/rig.lock`, `99-rig.pref`, `99-rig.repo`, `RIG_*` env vars, and `completions/` (`_rig`, `rig.bash`, `rig.fish`, `rig.nu`).
 
@@ -31,7 +31,7 @@ This file documents the architecture, engineering invariants, testing workflow, 
 ```text
 cmd/rig/              CLI dispatch, root/flock checks, signal traps, Bubble Tea boot
 completions/          Checked-in shell completion scripts (_rig, rig.bash, rig.fish, rig.nu)
-docs/                 User guide, architecture deep-dive, backends matrix, handoff brief
+docs/                 user-guide.md, architecture.md, backends.md, handoff.md
 scripts/              build.sh, test-podman.sh, test-distrobox.sh
 internal/
   appmeta/            Single source of truth for app name, repo metadata, and ldflags vars
@@ -40,15 +40,17 @@ internal/
   history/            JSONL history.log, text operations.log, active_run.json, SHA-256 backups
   search/             Sharded parallel fzf FuzzyMatchV2 with pooled Slabs, gen-ID cancel, inline DSL
   netstatus/          Pure cyber-terminal network HUD state machine & tick timers
-  cli/                Headless CLI parser, ANSI formatter, smart source resolver (--installer/--native),
-                      tryFastInfo, fzf picker, __complete engine, multi-shell script templates
+  cli/                Headless CLI parser (parse.go), subcommand runner (run.go), source flags
+                      (sources.go), catalog sync/reconcile (catalog.go), resolution (resolve.go),
+                      exec/format/fzf/complete/completion_scripts
   backend/
     types.go          PkgKey, Package, RepoInfo, TxAction, CommandSpec, CacheCleanMode, interfaces
     detect.go         /etc/os-release + binary probing + Omarchy update hook detection
     lock.go           Sentinel PID checks + Linux kernel /proc/locks advisory lock checks
     network.go        ResolveProbeTargetFromPaths + non-blocking TCPProber
     helpers.go        Shared LC_ALL=C/LANG=C command runner, unit parsers, atomic config writer
-    registry.go       MultiProvider & MultiRepoManager cross-backend orchestrator
+    registry.go       MultiProvider cross-backend orchestrator & 2-stage sync
+    repo_manager.go   MultiRepoManager repository priority, diff preview, apply, and rollback
     arch/             Arch/Pacman backend + pacman.conf reorderer + kernel protection
     aur/              AUR helper backend (yay/paru) + ETag gzip meta + RPC v5
     flatpak/          Flatpak remotes/apps/updates + remote priority manager
@@ -63,8 +65,9 @@ internal/
     components/       Reusable widgets (widgets.go, netstatus.go cyber-terminal header composer)
     views/            4 core tabs (install.go, remove.go, updates.go, repos.go, columns.go)
     modals/           confirm, progress, interactive PTY, summary, overlays (settings/cleanup/help/history/backups/diff)
-  app/                Root Bubble Tea v2 model, Vim key router, async Update loop,
-                      4 layout variants (layout_variants.go), OSC 4 + bodyRenderKey cache (netstatus.go)
+  app/                Root Bubble Tea v2 model (model.go, keymap.go), Update router (update.go),
+                      key handling (update_keys.go), catalog sync (update_sync.go), tx lifecycle
+                      (update_tx.go), layouts (view.go, layout_variants.go), OSC 4 + cache (netstatus.go)
 ```
 
 ### Non-Negotiable Engineering Invariants
@@ -103,13 +106,12 @@ internal/
 ## 5. Build & Verification Commands
 
 ```bash
-# Vet, build static binary (CGO_ENABLED=0), and inspect linkage
-go vet ./...
+# Format check, vet, and race tests
+make check
+
+# Build static binary (CGO_ENABLED=0) and inspect linkage
 ./scripts/build.sh
 ldd ./bin/rig
-
-# Run full Go test suite with race detector (includes completion parity & search/UI tests)
-go test -race ./...
 
 # Cross-check OS builds (CI runs go vet on linux & darwin)
 GOOS=darwin go vet ./...

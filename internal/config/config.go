@@ -117,7 +117,7 @@ type PrioritiesConfig struct {
 	ExplicitRepoPrefix bool     `toml:"explicit_repo_prefix"`
 }
 
-// Default returns safe baseline settings matching Phase 1 defaults.
+// Default returns safe baseline configuration settings.
 func Default() Config {
 	return Config{
 		General: GeneralConfig{

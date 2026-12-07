@@ -1,6 +1,6 @@
 # Project Handoff & Context Brief (`rig`)
 
-> **Purpose**: Self-contained onboarding brief for any engineer or AI agent starting cold without prior conversation history. It explains **what this project is**, **why it exists**, **how it is built and tested**, **what is shipped through `v0.4.1`**, and **what architectural rules must never break**.
+> **Purpose**: Self-contained onboarding brief for any engineer or AI agent starting cold without prior conversation history. It explains **what this project is**, **why it exists**, **how it is built and tested**, **what is shipped in `v1.0.0`**, and **what architectural rules must never break**.
 >
 > Companion docs in this repository:
 > - [`README.md`](../README.md) — showcase, installation, quick-start, and feature overview
@@ -12,14 +12,14 @@
 
 ## 1. Origin, Naming & Baseline State
 
-- **Origin**: Evolved from four standalone Bash + `fzf` + `gum` + `bat` scripts (`pacman.sh`, `aur.sh`, `flatpak.sh`, `pkg-remove.sh`, still preserved at the repo root as historical reference) used on an **Omarchy** (Arch-based) workstation.
+- **Origin**: Evolved from four standalone Bash + `fzf` + `gum` + `bat` scripts (now retired and replaced by the static `rig` Go binary) originally created on an **Omarchy** (Arch-based) workstation.
 - **Current Product**: A **single, static Go binary (`CGO_ENABLED=0`)** built on the **Charm v2** stack (`charm.land/bubbletea/v2`, `charm.land/lipgloss/v2`, `charm.land/bubbles/v2`, `charm.land/cvt`) providing:
   - A **Vim-first 4-tab TUI** (`1 Install`, `2 Remove`, `3 Updates`, `4 Repos`) with 4 switchable layout variants (`modern`, `minimal`, `workbench`, `compact`) and a live **cyber-terminal network telemetry HUD** in the header.
   - A **full headless CLI** (`install`, `remove`, `update`, `search`, `info`, `list`, `orphans`, `clean-cache`, `reinstall`, `reinstall-all`, `repos`, `pick`, `completion`, `__complete`) with `--installer` / `--native` auto-routing and `fzf`/`fzf-tab` completion integration.
 - **Identity & Release Baseline**:
   - Binary & app name: **`rig`** (`internal/appmeta/meta.go`: `Name = "rig"`, `RepoOwner = "white-wolf-err"`, `RepoName = "rig"`; Go module path: `github.com/white-wolf-err/rig`).
-  - GitHub Remote: `https://github.com/white-wolf-err/pkgmgr.git`
-  - Latest shipped release on `main`: **`v0.4.1`** (commit `4771676`), with automated multi-arch GitHub Release artifacts (`rig-linux-amd64`, `rig-linux-arm64`, `.tar.gz`, `SHA256SUMS`) built via `.github/workflows/release.yml`.
+  - GitHub Remote: `https://github.com/white-wolf-err/rig.git`
+  - Stable Release Baseline: **`v1.0.0`**, with automated multi-arch GitHub Release artifacts (`rig-linux-amd64`, `rig-linux-arm64`, `.tar.gz`, `SHA256SUMS`) built via `.github/workflows/release.yml`.
 
 ---
 
@@ -36,7 +36,7 @@
 
 ---
 
-## 3. Subsystem Map (`v0.4.1`)
+## 3. Subsystem Map (`v1.0.0`)
 
 - **`cmd/rig/main.go`** — Entrypoint, `cli.ParseArgs`, `--allow-root` container guard, `$XDG_RUNTIME_DIR/rig.lock` single-instance `flock`, OS/capability detection, crash-recovery startup (`ReconcileStaleRuns`), signal trapping, and TUI/CLI dispatch.
 - **`internal/appmeta/`** — Centralized binary name, tagline, GitHub metadata, and `-ldflags` build variables.
@@ -44,12 +44,12 @@
 - **`internal/cache/`** — Atomic GOB store keyed per distro (`$XDG_CACHE_HOME/rig/catalog-<distro>.gob`, schema `v5`).
 - **`internal/history/`** — Structured JSONL (`history.log`), plain text (`operations.log`), pre-exec crash marker (`active_run.json` checked via `/proc/<pid>`), and SHA-256 verified config backup snapshots (`backups/`).
 - **`internal/search/`** — Sharded parallel `fzf` `FuzzyMatchV2` engine with pooled `algo.Slab`s, gen-ID/context cancellation, native/preferred-repo tiering, and forgiving inline filter DSL (`[repo]`, `repo:`, `backend:`, `source:`, `from:`, `is:`, `@status`, `size:`).
-- **`internal/backend/`** — Core domain interfaces, `/etc/os-release` probe (`detect.go`), sentinel PID + `/proc/locks` kernel advisory lock checks (`lock.go`), TCP mirror probe & distro mirror resolution (`network.go`), `MultiProvider` / `MultiRepoManager` (`registry.go`), and 8 backend subpackages (`arch`, `aur`, `flatpak`, `apt`, `dnf`, `zypper`, `snap`, `apk`), including `BuildCleanupCacheMode` Smart vs Full cache purging (`download-*` pre-clean on Arch).
+- **`internal/backend/`** — Core domain interfaces, `/etc/os-release` probe (`detect.go`), sentinel PID + `/proc/locks` kernel advisory lock checks (`lock.go`), TCP mirror probe & distro mirror resolution (`network.go`), `MultiProvider` (`registry.go`), `MultiRepoManager` (`repo_manager.go`), and 8 backend subpackages (`arch`, `aur`, `flatpak`, `apt`, `dnf`, `zypper`, `snap`, `apk`), including `BuildCleanupCacheMode` Smart vs Full cache purging (`download-*` pre-clean on Arch).
 - **`internal/netstatus/`** — Pure HUD animation state machine (`machine.go`: `WidgetWidth = 30`, `66ms` ticks, `400ms` degraded latency threshold, `2`-failure offline threshold, `reel`/`minimal`/`telemetry`/`static` modes).
 - **`internal/runner/`** — Non-interactive PTY executor, `cvt` interactive PTY, unified output/size progress parser, `SUDO_ASKPASS` / `doas` auth, and `OMARCHY_ALLOW_DIRECT_PACMAN=1` wrapper.
-- **`internal/cli/`** — Flag/subcommand parser (`parse.go`), ANSI-16 / `CLICOLOR_FORCE=1` formatter (`format.go`), cross-distro resolution (`resolve.go`), fast single-package `info` (`tryFastInfo`) & subcommands (`run.go`), headless runner/summary (`exec.go`), `fzf` picker (`fzf.go`), local fast `__complete` engine (`complete.go`), and completion script generator (`completion_scripts.go`).
+- **`internal/cli/`** — Subcommand parser (`parse.go`), ANSI-16 / `CLICOLOR_FORCE=1` formatter (`format.go`), source resolution (`sources.go`), catalog loading & state reconciliation (`catalog.go`), cross-distro target resolution (`resolve.go`), fast single-package `info` (`tryFastInfo`) & subcommands (`run.go`), headless runner/summary (`exec.go`), `fzf` picker (`fzf.go`), local fast `__complete` engine (`complete.go`), and completion script generator (`completion_scripts.go`).
 - **`completions/`** — Checked-in completions for Zsh (`_rig`, including vectorized `compadd -Q -U`, `#compdef rig aur install remove`, `fzf-tab` preview config, and `Ctrl-X Ctrl-P`), Bash (`rig.bash`), Fish (`rig.fish`), and Nushell (`rig.nu`).
-- **`internal/ui/` & `internal/app/`** — Theme/icons, widgets (`components/netstatus.go`, `widgets.go`), 4 views, modals, 4 layout variants (`layout_variants.go`), `OSC 4` + `BackgroundColorMsg` resolver, and `bodyRenderKey` O(1) header-tick body cache (`netstatus.go`).
+- **`internal/ui/` & `internal/app/`** — Theme/icons, widgets (`components/netstatus.go`, `widgets.go`), 4 views, modals, Bubble Tea v2 root model (`model.go`, `keymap.go`), modular Update handlers (`update.go`, `update_keys.go`, `update_sync.go`, `update_tx.go`), 4 layout variants (`view.go`, `layout_variants.go`), `OSC 4` + `BackgroundColorMsg` resolver, and `bodyRenderKey` O(1) header-tick body cache (`netstatus.go`).
 
 ---
 
@@ -74,5 +74,5 @@
   RIG_ALLOW_LIVE_HOST_READONLY=1 go test -count=1 -tags integration -v ./internal/backend/aur ./internal/backend/flatpak
   ```
 - **GitHub Actions**:
-  - `.github/workflows/ci.yml`: Runs `go vet ./...`, `GOOS=darwin go vet ./...`, `go test -race ./...`, and `./scripts/build.sh`.
+  - `.github/workflows/ci.yml`: Runs `gofmt -l .` check, `go vet ./...`, `GOOS=darwin go vet ./...`, `go test -race ./...`, and `./scripts/build.sh`.
   - `.github/workflows/release.yml`: Triggers on pushed `v*` tags, runs `go test -race ./...`, builds `amd64`/`arm64` static binaries + `.tar.gz` + `SHA256SUMS` via `make release-artifacts`, and publishes a GitHub Release.

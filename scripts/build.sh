@@ -59,7 +59,7 @@ fi
 
 cd "$ROOT_DIR"
 
-VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo "0.1.0-dev")}"
+VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo "1.0.0-dev")}"
 COMMIT="${COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo "none")}"
 BUILD_DATE="${BUILD_DATE:-$(date -u +"%Y-%m-%dT%H:%M:%SZ")}"
 

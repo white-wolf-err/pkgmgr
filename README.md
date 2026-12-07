@@ -2,7 +2,7 @@
 
 **Unified Cross-Distro Package Manager TUI & Headless CLI** — fast `fzf`-powered discovery, safe non-destructive transactions, multi-backend system updates, repository priority reordering with one-key rollback, cyber-terminal network telemetry, and native `fzf-tab` shell completions compiled into a single static Go binary.
 
-[![Release](https://img.shields.io/badge/release-v0.4.1-blue?style=flat-square)](https://github.com/white-wolf-err/pkgmgr/releases)
+[![Release](https://img.shields.io/badge/release-v1.0.0-blue?style=flat-square)](https://github.com/white-wolf-err/rig/releases)
 [![Go Version](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=flat-square&logo=go)](go.mod)
 [![Static Binary](https://img.shields.io/badge/binary-static%20(CGO__ENABLED%3D0)-brightgreen?style=flat-square)](Makefile)
 [![Backends](https://img.shields.io/badge/backends-Arch%20%7C%20AUR%20%7C%20Flatpak%20%7C%20APT%20%7C%20DNF%20%7C%20Zypper%20%7C%20APK%20%7C%20Snap-8?style=flat-square)](docs/backends.md)
@@ -38,7 +38,7 @@
 
 ## Quick Install
 
-### Download Prebuilt Static Binary (`v0.4.1`)
+### Download Prebuilt Static Binary (`v1.0.0`)
 
 Works out of the box on glibc and musl distros (`linux/amd64` and `linux/arm64`) with zero runtime dependencies:
 
@@ -51,9 +51,9 @@ case "$ARCH" in
 esac
 
 mkdir -p ~/.local/bin /tmp/rig-install
-curl -fsSL "https://github.com/white-wolf-err/pkgmgr/releases/download/v0.4.1/rig-linux-${ARCH}.tar.gz" \
+curl -fsSL "https://github.com/white-wolf-err/rig/releases/download/v1.0.0/rig-linux-${ARCH}.tar.gz" \
   -o "/tmp/rig-install/rig.tar.gz"
-curl -fsSL "https://github.com/white-wolf-err/pkgmgr/releases/download/v0.4.1/SHA256SUMS" \
+curl -fsSL "https://github.com/white-wolf-err/rig/releases/download/v1.0.0/SHA256SUMS" \
   -o "/tmp/rig-install/SHA256SUMS"
 
 (cd /tmp/rig-install && grep "rig-linux-${ARCH}.tar.gz" SHA256SUMS | sed "s/rig-linux-${ARCH}.tar.gz/rig.tar.gz/" | sha256sum -c -)
@@ -68,8 +68,8 @@ rm -rf /tmp/rig-install
 Requires Go matching [`go.mod`](go.mod) (`go 1.27.4`):
 
 ```bash
-git clone https://github.com/white-wolf-err/pkgmgr.git
-cd pkgmgr
+git clone https://github.com/white-wolf-err/rig.git
+cd rig
 ./scripts/build.sh --test --install   # runs go test -race ./..., builds static ./bin/rig, installs to ~/.local/bin/rig
 ```
 
@@ -224,7 +224,8 @@ timeout_ms = 1500
 - **[Architecture Deep-Dive](docs/architecture.md)** — System diagram, subsystem boundaries, canonical `PkgKey`, network HUD design, `bodyRenderKey`, `tryFastInfo`, and crash recovery.
 - **[Backends & Cross-Distro Matrix](docs/backends.md)** — Discovery tools, cache cleanup matrix, repo priority writers, Omarchy guard, and mirror probe resolution.
 - **[Maintainer & Agent Guide (`AGENTS.md`)](AGENTS.md)** — Codebase invariants, strict boundaries, backend extension guide, and CI checks.
-- **[Project Handoff Brief](docs/PROJECT_HANDOFF.md)** — Cold-start onboarding context, release baseline, and historical context.
+- **[Project Handoff Brief](docs/handoff.md)** — Cold-start onboarding context, release baseline, and architecture notes.
+- **[Changelog](CHANGELOG.md)** — Release history from `v0.1.0` through `v1.0.0`.
 
 ---
 

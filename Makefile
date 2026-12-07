@@ -4,7 +4,7 @@ BIN_DIR     ?= bin
 DIST_DIR    ?= dist
 INSTALL_DIR ?= $(HOME)/.local/bin
 
-VERSION     ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "0.1.0-dev")
+VERSION     ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "1.0.0-dev")
 COMMIT      ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "none")
 BUILD_DATE  ?= $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
 
@@ -13,7 +13,7 @@ LDFLAGS     := -s -w \
 	-X github.com/white-wolf-err/rig/internal/appmeta.Commit=$(COMMIT) \
 	-X github.com/white-wolf-err/rig/internal/appmeta.BuildDate=$(BUILD_DATE)
 
-.PHONY: all deps fmt vet test build install release-artifacts clean
+.PHONY: all deps fmt fmt-check vet test check build install release-artifacts clean
 
 all: build
 
@@ -23,11 +23,19 @@ deps:
 fmt:
 	gofmt -s -w .
 
+fmt-check:
+	@unformatted=$$(gofmt -l .); \
+	if [ -n "$$unformatted" ]; then \
+		echo "Unformatted files:"; echo "$$unformatted"; exit 1; \
+	fi
+
 vet:
 	go vet ./...
 
 test:
 	go test -race ./...
+
+check: fmt-check vet test
 
 build:
 	@mkdir -p $(BIN_DIR)

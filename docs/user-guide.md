@@ -25,7 +25,7 @@ A practical, end-to-end manual for using `rig` — the unified cross-distro pack
 
 ### Option A: Prebuilt Static Binary (Recommended)
 
-`rig` ships as a self-contained static binary (`CGO_ENABLED=0`) for `linux/amd64` and `linux/arm64` on [GitHub Releases](https://github.com/white-wolf-err/pkgmgr/releases):
+`rig` ships as a self-contained static binary (`CGO_ENABLED=0`) for `linux/amd64` and `linux/arm64` on [GitHub Releases](https://github.com/white-wolf-err/rig/releases):
 
 ```bash
 ARCH=$(uname -m)
@@ -35,11 +35,11 @@ case "$ARCH" in
   *) echo "Unsupported arch: $ARCH"; exit 1 ;;
 esac
 
-VERSION="v0.4.1"
+VERSION="v1.0.0"
 mkdir -p ~/.local/bin /tmp/rig-install
-curl -fsSL "https://github.com/white-wolf-err/pkgmgr/releases/download/${VERSION}/rig-linux-${ARCH}.tar.gz" \
+curl -fsSL "https://github.com/white-wolf-err/rig/releases/download/${VERSION}/rig-linux-${ARCH}.tar.gz" \
   -o "/tmp/rig-install/rig.tar.gz"
-curl -fsSL "https://github.com/white-wolf-err/pkgmgr/releases/download/${VERSION}/SHA256SUMS" \
+curl -fsSL "https://github.com/white-wolf-err/rig/releases/download/${VERSION}/SHA256SUMS" \
   -o "/tmp/rig-install/SHA256SUMS"
 
 # Verify SHA-256 checksum
@@ -61,8 +61,8 @@ rig --version
 Requires Go matching [go.mod](../go.mod) (`go 1.27.4`):
 
 ```bash
-git clone https://github.com/white-wolf-err/pkgmgr.git
-cd pkgmgr
+git clone https://github.com/white-wolf-err/rig.git
+cd rig
 ./scripts/build.sh --test --install   # runs go test -race ./..., builds static binary, installs to ~/.local/bin/rig
 ```
 

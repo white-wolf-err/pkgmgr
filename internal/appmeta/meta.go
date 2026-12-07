@@ -17,7 +17,7 @@ const (
 
 // Build-time variables injected via -ldflags="-X ...".
 var (
-	Version   = "0.1.0-dev"
+	Version   = "1.0.0-dev"
 	Commit    = "none"
 	BuildDate = "unknown"
 )

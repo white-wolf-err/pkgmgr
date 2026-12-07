@@ -1,11 +1,11 @@
 # Binaries & build outputs
 /bin/
-/build/
 /dist/
 *.exe
 *.test
 *.out
 coverage.txt
+coverage.out
 
 # Editor / OS clutter
 .DS_Store
