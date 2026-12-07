@@ -61,32 +61,30 @@ release-artifacts:
 		nfpm_bin="$$tmp_tools/nfpm"; \
 	fi; \
 	for arch in amd64 arm64; do \
-		out="$(DIST_DIR)/$(APP_NAME)-linux-$$arch"; \
-		echo "Building $$out..."; \
-		CGO_ENABLED=0 GOOS=linux GOARCH=$$arch go build -trimpath -ldflags="$(LDFLAGS)" -o "$$out" $(PKG_CMD); \
+		suffix=""; \
+		if [ "$$arch" = "arm64" ]; then suffix="-arm64"; fi; \
+		bin_out="$(CURDIR)/$(DIST_DIR)/$(APP_NAME)$$suffix"; \
+		echo "Building $$bin_out (GOOS=linux GOARCH=$$arch)..."; \
+		CGO_ENABLED=0 GOOS=linux GOARCH=$$arch go build -trimpath -ldflags="$(LDFLAGS)" -o "$$bin_out" $(PKG_CMD); \
 		stage="$$stage_root/$$arch"; \
-		mkdir -p "$$stage/completions"; \
-		cp "$$out" "$$stage/$(APP_NAME)-linux-$$arch"; \
-		cp README.md CHANGELOG.md "$$stage/"; \
-		cp completions/* "$$stage/completions/"; \
-		tar -C "$$stage" -czf "$(CURDIR)/$(DIST_DIR)/$(APP_NAME)-linux-$$arch.tar.gz" \
-			"$(APP_NAME)-linux-$$arch" completions README.md CHANGELOG.md; \
-		tar -C "$$stage" -cJf "$(CURDIR)/$(DIST_DIR)/$(APP_NAME)-linux-$$arch.tar.xz" \
-			"$(APP_NAME)-linux-$$arch" completions README.md CHANGELOG.md; \
-		tar -C "$$stage" --zstd -cf "$(CURDIR)/$(DIST_DIR)/$(APP_NAME)-linux-$$arch.tar.zst" \
-			"$(APP_NAME)-linux-$$arch" completions README.md CHANGELOG.md; \
-		(cd "$$stage" && zip -q -r "$(CURDIR)/$(DIST_DIR)/$(APP_NAME)-linux-$$arch.zip" \
-			"$(APP_NAME)-linux-$$arch" completions README.md CHANGELOG.md); \
+		mkdir -p "$$stage"; \
+		cp "$$bin_out" "$$stage/$(APP_NAME)"; \
+		chmod 0755 "$$stage/$(APP_NAME)"; \
+		tar -C "$$stage" -czf "$(CURDIR)/$(DIST_DIR)/$(APP_NAME)$$suffix.tar.gz" "$(APP_NAME)"; \
+		tar -C "$$stage" -cJf "$(CURDIR)/$(DIST_DIR)/$(APP_NAME)$$suffix.tar.xz" "$(APP_NAME)"; \
+		tar -C "$$stage" --zstd -cf "$(CURDIR)/$(DIST_DIR)/$(APP_NAME)$$suffix.tar.zst" "$(APP_NAME)"; \
+		(cd "$$stage" && zip -q "$(CURDIR)/$(DIST_DIR)/$(APP_NAME)$$suffix.zip" "$(APP_NAME)"); \
 		nfpm_cfg="$$stage_root/nfpm-$$arch.yaml"; \
 		sed -e "s|\$${NFPM_ARCH}|$$arch|g" \
 			-e "s|\$${PKG_VERSION}|$(PKG_VERSION)|g" \
-			-e "s|\$${BINARY_PATH}|$$out|g" \
+			-e "s|\$${BINARY_PATH}|$$bin_out|g" \
 			packaging/nfpm.yaml > "$$nfpm_cfg"; \
-		for fmt in deb rpm apk archlinux; do \
-			"$$nfpm_bin" package -f "$$nfpm_cfg" -p "$$fmt" -t "$(DIST_DIR)/"; \
-		done; \
+		"$$nfpm_bin" package -f "$$nfpm_cfg" -p deb -t "$(DIST_DIR)/$(APP_NAME)$$suffix.deb"; \
+		"$$nfpm_bin" package -f "$$nfpm_cfg" -p rpm -t "$(DIST_DIR)/$(APP_NAME)$$suffix.rpm"; \
+		"$$nfpm_bin" package -f "$$nfpm_cfg" -p apk -t "$(DIST_DIR)/$(APP_NAME)$$suffix.apk"; \
+		"$$nfpm_bin" package -f "$$nfpm_cfg" -p archlinux -t "$(DIST_DIR)/$(APP_NAME)$$suffix.pkg.tar.zst"; \
 	done
-	@(cd $(DIST_DIR) && LC_ALL=C sha256sum $(APP_NAME)-* $(APP_NAME)_* | sort -k2 > SHA256SUMS)
+	@(cd $(DIST_DIR) && LC_ALL=C sha256sum $(APP_NAME) $(APP_NAME).* $(APP_NAME)-* | sort -k2 > SHA256SUMS)
 	@ls -lh $(DIST_DIR)
 
 clean:

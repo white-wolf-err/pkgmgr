@@ -40,44 +40,56 @@
 
 ### Download Prebuilt Static Binary & Distro Packages (`v1.0.0`)
 
-Works out of the box on glibc and musl distros (`linux/amd64` and `linux/arm64`) with zero runtime dependencies. Every release publishes:
-- **Archives** (`.zip`, `.tar.gz`, `.tar.xz`, `.tar.zst` — bundling the static binary, `completions/`, `README.md`, and `CHANGELOG.md`)
-- **Native Distro Packages** (`.deb`, `.rpm`, `.apk`, Arch `.pkg.tar.zst` — installing `/usr/bin/rig` and system shell completions)
-- **Standalone Static Binaries** (`rig-linux-amd64`, `rig-linux-arm64`) + **`SHA256SUMS`**
+Works out of the box on glibc and musl distros (`linux/amd64` and `linux/arm64`) with zero runtime dependencies. Every release publishes clean, easy-to-remember URLs (no suffix for `x86_64`/`amd64`, `-arm64` for `aarch64`):
+- **Direct Executable Binaries**: `rig` (x86_64) and `rig-arm64` — download, `chmod +x`, and run immediately
+- **Archives**: `rig.zip`, `rig.tar.gz`, `rig.tar.xz`, `rig.tar.zst` (plus `rig-arm64.*`) — each extracts a clean **`rig`** executable
+- **Native Distro Packages**: `rig.deb`, `rig.rpm`, `rig.apk`, `rig.pkg.tar.zst` (plus `rig-arm64.*`) — installing `/usr/bin/rig` and system shell completions
+- **Checksums**: `SHA256SUMS`
+
+#### Direct One-Line Binary Install
 
 ```bash
-ARCH=$(uname -m)
-case "$ARCH" in
-  x86_64)  ARCH="amd64" ;;
-  aarch64) ARCH="arm64" ;;
-  *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
-esac
+SUFFIX=$([ "$(uname -m)" = "aarch64" ] && echo "-arm64" || echo "")
+mkdir -p ~/.local/bin
+curl -fsSL "https://github.com/white-wolf-err/rig/releases/latest/download/rig${SUFFIX}" -o ~/.local/bin/rig
+chmod +x ~/.local/bin/rig
+```
 
+#### Verify & Install from Archive (`.zip` / `.tar.gz` / `.tar.xz` / `.tar.zst`)
+
+```bash
+SUFFIX=$([ "$(uname -m)" = "aarch64" ] && echo "-arm64" || echo "")
 mkdir -p ~/.local/bin /tmp/rig-install
-# Also available as .zip, .tar.xz, and .tar.zst
-curl -fsSL "https://github.com/white-wolf-err/rig/releases/download/v1.0.0/rig-linux-${ARCH}.tar.gz" \
-  -o "/tmp/rig-install/rig.tar.gz"
-curl -fsSL "https://github.com/white-wolf-err/rig/releases/download/v1.0.0/SHA256SUMS" \
+curl -fsSL "https://github.com/white-wolf-err/rig/releases/latest/download/rig${SUFFIX}.tar.gz" \
+  -o "/tmp/rig-install/rig${SUFFIX}.tar.gz"
+curl -fsSL "https://github.com/white-wolf-err/rig/releases/latest/download/SHA256SUMS" \
   -o "/tmp/rig-install/SHA256SUMS"
 
-(cd /tmp/rig-install && grep "rig-linux-${ARCH}.tar.gz" SHA256SUMS | sed "s/rig-linux-${ARCH}.tar.gz/rig.tar.gz/" | sha256sum -c -)
+(cd /tmp/rig-install && grep "  rig${SUFFIX}\.tar\.gz$" SHA256SUMS | sha256sum -c -)
 
-tar -xzf /tmp/rig-install/rig.tar.gz -C /tmp/rig-install
-install -Dm755 "/tmp/rig-install/rig-linux-${ARCH}" ~/.local/bin/rig
+tar -xzf "/tmp/rig-install/rig${SUFFIX}.tar.gz" -C /tmp/rig-install
+install -Dm755 /tmp/rig-install/rig ~/.local/bin/rig
 rm -rf /tmp/rig-install
 ```
 
-Or install directly with your system package manager (`.pkg.tar.zst` on Arch/Omarchy, `.deb` on Debian/Ubuntu, `.rpm` on Fedora/openSUSE, `.apk` on Alpine):
+#### Install via Native Package (`x86_64`; append `-arm64` on `aarch64`)
 
 ```bash
 # Arch / Omarchy
-sudo pacman -U rig-1.0.0-1-x86_64.pkg.tar.zst
+curl -fsSLO https://github.com/white-wolf-err/rig/releases/latest/download/rig.pkg.tar.zst
+sudo pacman -U ./rig.pkg.tar.zst
+
 # Debian / Ubuntu
-sudo apt install ./rig_1.0.0-1_amd64.deb
+curl -fsSLO https://github.com/white-wolf-err/rig/releases/latest/download/rig.deb
+sudo apt install ./rig.deb
+
 # Fedora / openSUSE
-sudo dnf install ./rig-1.0.0-1.x86_64.rpm
+curl -fsSLO https://github.com/white-wolf-err/rig/releases/latest/download/rig.rpm
+sudo dnf install ./rig.rpm
+
 # Alpine
-sudo apk add --allow-untrusted ./rig_1.0.0-r1_x86_64.apk
+curl -fsSLO https://github.com/white-wolf-err/rig/releases/latest/download/rig.apk
+sudo apk add --allow-untrusted ./rig.apk
 ```
 
 ### Build from Source

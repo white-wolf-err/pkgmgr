@@ -19,7 +19,7 @@
 - **Identity & Release Baseline**:
   - Binary & app name: **`rig`** (`internal/appmeta/meta.go`: `Name = "rig"`, `RepoOwner = "white-wolf-err"`, `RepoName = "rig"`; Go module path: `github.com/white-wolf-err/rig`).
   - GitHub Remote: `https://github.com/white-wolf-err/rig.git`
-  - Stable Release Baseline: **`v1.0.0`**, with automated multi-arch GitHub Release artifacts (`rig-linux-amd64`/`arm64` binaries, `.zip`, `.tar.gz`, `.tar.xz`, `.tar.zst`, `.deb`, `.rpm`, `.apk`, `.pkg.tar.zst`, `SHA256SUMS`) built via `.github/workflows/release.yml` and `packaging/nfpm.yaml`.
+  - Stable Release Baseline: **`v1.0.0`**, with automated multi-arch GitHub Release artifacts (`rig` / `rig-arm64` binaries, `.zip`, `.tar.gz`, `.tar.xz`, `.tar.zst`, `.deb`, `.rpm`, `.apk`, `.pkg.tar.zst`, `SHA256SUMS`) built via `.github/workflows/release.yml` and `packaging/nfpm.yaml`.
 
 ---
 
